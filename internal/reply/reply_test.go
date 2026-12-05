@@ -8,6 +8,8 @@ package reply
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -135,5 +137,86 @@ func TestLastAssistantFailsFastOnAuthentication(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("401 retried for %s", elapsed)
+	}
+}
+
+// Progress is any observable work, not only answer text. A turn at a high
+// reasoning effort streams thinking for minutes with a null content, and a live
+// review was refused at its 20-minute window while that thinking was arriving:
+// the reasoning phase was real work the reader could not see.
+func TestLastAssistantWaitsThroughAReasoningOnlyTurn(t *testing.T) {
+	const idle = 120 * time.Millisecond
+	started := time.Now()
+	handler := server(t, func(call int) string {
+		if time.Since(started) > 3*idle {
+			return `{"data":[{"id":"msg_think","type":"assistant","finish":"stop",` +
+				`"reasoning":"ready to answer","text":"{\"version\":1}"}]}`
+		}
+		// No text at all: the only thing that grows is the reasoning stream.
+		return `{"data":[{"id":"msg_think","type":"assistant","finish":"tool-calls","reasoning":"` +
+			strings.Repeat("thinking ", call) + `"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: idle, Poll: 10 * time.Millisecond}
+	text, err := reader.LastAssistant(context.Background())
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("a reasoning phase outlasting the %s window was refused: %v", idle, err)
+	}
+	if string(text) != `{"version":1}` {
+		t.Fatalf("reply: %q", text)
+	}
+	if elapsed < 2*idle {
+		t.Fatalf("returned after %s; the reasoning phase must outlast the %s window", elapsed, idle)
+	}
+}
+
+// The same applies to tool calls: a turn that is issuing tools is working, even
+// before a result arrives and while its content is still empty.
+func TestLastAssistantWaitsThroughGrowingToolActivity(t *testing.T) {
+	const idle = 120 * time.Millisecond
+	started := time.Now()
+	handler := server(t, func(call int) string {
+		if time.Since(started) > 3*idle {
+			return `{"data":[{"id":"msg_tools","type":"assistant","finish":"stop","text":"{\"version\":1}"}]}`
+		}
+		parts := make([]string, 0, call)
+		for index := 0; index < call; index++ {
+			parts = append(parts, fmt.Sprintf(`{"type":"tool","toolCallId":"call_%d","toolName":"read"}`, index))
+		}
+		return `{"data":[{"id":"msg_tools","type":"assistant","finish":"tool-calls","content":[` +
+			strings.Join(parts, ",") + `]}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: idle, Poll: 10 * time.Millisecond}
+	text, err := reader.LastAssistant(context.Background())
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("growing tool activity across the %s window was refused: %v", idle, err)
+	}
+	if string(text) != `{"version":1}` {
+		t.Fatalf("reply: %q", text)
+	}
+	if elapsed < 2*idle {
+		t.Fatalf("returned after %s; the tool phase must outlast the %s window", elapsed, idle)
+	}
+}
+
+// Both provider field names for thinking, and every tool-part shape the runtimes
+// emit, must register as work — an accessor that silently reads only one of them
+// restores the original false stall.
+func TestProgressSignalsReadBothFieldNamesAndToolShapes(t *testing.T) {
+	body := `{"reasoning":"alpha","reasoning_content":"beta","content":[` +
+		`{"type":"tool","toolCallId":"call_1"},{"type":"tool-call"},{"type":"tool_use"},{"type":"text","text":"x"}]}`
+	var decoded message
+	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got := decoded.reasoning(); got != "alphabeta" {
+		t.Fatalf("reasoning() = %q; both field names must count", got)
+	}
+	if got := decoded.toolActivity(); got != 3 {
+		t.Fatalf("toolActivity() = %d; each tool-part shape must count once", got)
+	}
+	if got := decoded.text(); got != "x" {
+		t.Fatalf("text() = %q; a text part is still the answer", got)
 	}
 }

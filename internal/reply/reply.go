@@ -58,13 +58,21 @@ func (f fatalReplyError) Error() string { return f.err.Error() }
 func (f fatalReplyError) Unwrap() error { return f.err }
 
 type message struct {
-	ID      string `json:"id"`
-	Type    string `json:"type"`
-	Text    string `json:"text"`
-	Finish  string `json:"finish"`
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+	ID     string `json:"id"`
+	Type   string `json:"type"`
+	Text   string `json:"text"`
+	Finish string `json:"finish"`
+	// Reasoning is the model's own thinking stream, in either field name a
+	// provider uses. It is not the answer, but it IS work: a turn that is
+	// thinking has not stalled, and a live review was refused at 20 minutes
+	// while its newest turn carried reasoning and a null content.
+	Reasoning        string `json:"reasoning"`
+	ReasoningContent string `json:"reasoning_content"`
+	Content          []struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		ToolCallID string `json:"toolCallId"`
+		ToolName   string `json:"toolName"`
 	} `json:"content"`
 	Error json.RawMessage `json:"error"`
 }
@@ -100,6 +108,24 @@ func errorDetail(raw json.RawMessage) string {
 		return fmt.Sprintf(" (%s): %s", payload.Type, detail)
 	}
 	return ": " + detail
+}
+
+// reasoning is the turn's thinking, whichever field the provider filled.
+func (m message) reasoning() string { return m.Reasoning + m.ReasoningContent }
+
+// toolActivity counts the tool calls a turn has issued. A turn that is calling
+// tools is working, even before any tool result arrives and before it finishes.
+func (m message) toolActivity() int {
+	count := 0
+	for _, part := range m.Content {
+		switch {
+		case part.ToolCallID != "":
+			count++
+		case part.Type == "tool", part.Type == "tool-call", part.Type == "tool_use":
+			count++
+		}
+	}
+	return count
 }
 
 // text is the message's own text, or the text parts of its content.
@@ -228,7 +254,11 @@ func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, str
 	// history, and reading it as the result would accept work the agent has
 	// already moved past.
 	newest := page.Data[0]
-	signature = fmt.Sprintf("%s|%s|%d|%d", newest.ID, newest.Finish, len(newest.text()), len(page.Data))
+	// Progress is any observable work: text, reasoning, an issued tool call, or a
+	// new turn. Measuring only content text made a long reasoning phase — routine
+	// at a high effort setting — indistinguishable from a dead session.
+	signature = fmt.Sprintf("%s|%s|%d|%d|%d|%d", newest.ID, newest.Finish,
+		len(newest.text()), len(newest.reasoning()), newest.toolActivity(), len(page.Data))
 	switch newest.Finish {
 	case "", "tool-calls":
 		// Still in progress: the agent continues after its tools.
