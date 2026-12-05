@@ -195,6 +195,10 @@ func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
 	if !strings.Contains(string(implemented), "facts-marker") {
 		t.Fatal("a later phase did not receive the request facts")
 	}
+	// The substrate is stated so no phase searches for a tool this run lacks.
+	if !strings.Contains(string(implemented), "no coordinator MCP server") {
+		t.Fatal("the prompt does not state what the run supplies")
+	}
 	delivered := mustRead(t, filepath.Join(outcome.RunDir, "steps", "delivered-1", "prompt.txt"))
 	if !strings.Contains(string(delivered), "Implemented and checkpointed.") {
 		t.Fatal("the second brief was not delivered")
