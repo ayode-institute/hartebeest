@@ -270,6 +270,23 @@ func TestEvidenceSchemaStatesTheRealLimits(t *testing.T) {
 	}
 }
 
+// One journal has one writer: a second process appending would chain from a
+// stale digest and break verification.
+func TestJournalRefusesASecondWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	first, err := OpenJournal(path)
+	if err != nil {
+		t.Fatalf("first writer: %v", err)
+	}
+	defer first.Close()
+	if _, err := OpenJournal(path); !errors.Is(err, ErrJournal) {
+		t.Fatalf("second writer = %v; want a refusal", err)
+	}
+	if _, err := OpenJournalRead(path); err != nil {
+		t.Fatalf("a read-only open must not take the writer lock: %v", err)
+	}
+}
+
 // A machine that requires briefs refuses a non-terminal step that leaves none,
 // and a terminal step is never asked for one.
 func TestRequireBriefArms(t *testing.T) {
@@ -605,7 +622,10 @@ func TestStopNamesTheStepThatStopped(t *testing.T) {
 		errors.New("no completed assistant turn")); err == nil {
 		t.Fatal("stop did not report the cause")
 	}
-	entries, err := OpenJournal(path)
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := OpenJournalRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
