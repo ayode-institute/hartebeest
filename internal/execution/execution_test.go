@@ -9,6 +9,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/planner"
+	"github.com/ayode-institute/hartebeest/internal/route"
 )
 
 func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
@@ -584,4 +586,36 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// A refusal must be journaled against the step that refused. A stop recorded
+// under its predecessor's identity sends the next resume to the wrong state and
+// hides which phase actually failed.
+func TestStopNamesTheStepThatStopped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	journal, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	position := newWalk()
+	outcome := &Outcome{}
+	step := route.Step{Agent: "agent-pr-reviewer", Objective: "review"}
+	if _, err := stop(outcome, journal, planningRecord{RunID: "run-1"}, time.Now,
+		"pull-request-reviewed", step, position, "pull-request-reviewed-1", "/tmp/instance",
+		errors.New("no completed assistant turn")); err == nil {
+		t.Fatal("stop did not report the cause")
+	}
+	entries, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := entries.Entries()
+	if len(list) != 1 {
+		t.Fatalf("entries = %d", len(list))
+	}
+	entry := list[0]
+	if entry.StepID != "pull-request-reviewed-1" || entry.State != "pull-request-reviewed" ||
+		entry.Agent != "agent-pr-reviewer" || entry.InstanceRunDir != "/tmp/instance" {
+		t.Fatalf("stop entry names the wrong phase: %+v", entry)
+	}
 }

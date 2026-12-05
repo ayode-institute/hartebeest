@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -155,5 +156,41 @@ func TestMergeEnvironmentKeepsOneValuePerName(t *testing.T) {
 	joined := strings.Join(merged, ",")
 	if joined != "A=1,B=3,C=4" {
 		t.Fatalf("merged environment %q", joined)
+	}
+}
+
+// A refused step must not leave the instance's children running: the gateway and
+// the runtime outlive the Klipspringer process, and a run nobody reads still
+// bills for their calls.
+func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
+	start := func() *exec.Cmd {
+		command := exec.Command("sleep", "300")
+		if err := command.Start(); err != nil {
+			t.Fatalf("start fixture: %v", err)
+		}
+		return command
+	}
+	primary, gateway, runtime := start(), start(), start()
+	t.Cleanup(func() {
+		for _, command := range []*exec.Cmd{primary, gateway, runtime} {
+			_ = command.Process.Kill()
+			_, _ = command.Process.Wait()
+		}
+	})
+	session := &Session{command: primary}
+	session.Ready.Gateway.PID = gateway.Process.Pid
+	session.Ready.OpenCode.PID = runtime.Process.Pid
+
+	if err := session.ForceStop(2 * time.Second); err != nil {
+		t.Fatalf("ForceStop: %v", err)
+	}
+	for name, pid := range map[string]int{
+		"klipspringer": primary.Process.Pid,
+		"gateway":      gateway.Process.Pid,
+		"runtime":      runtime.Process.Pid,
+	} {
+		if anyAlive([]int{pid}) {
+			t.Fatalf("%s (%d) survived ForceStop", name, pid)
+		}
 	}
 }
