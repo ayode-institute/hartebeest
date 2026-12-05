@@ -229,6 +229,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
+	defer journal.Close()
 	now := options.Now
 	if now == nil {
 		now = time.Now
@@ -481,7 +482,7 @@ func Status(runDir string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
+	journal, err := OpenJournalRead(filepath.Join(directory, "journal.jsonl"))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}

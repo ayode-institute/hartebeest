@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -51,15 +52,38 @@ type Entry struct {
 }
 
 // Journal is an append-only, hash-chained record of one route execution.
+//
+// It is single-writer by construction: Append computes each entry's `previous`
+// from the writer's own view of the tail, so a second process appending to the
+// same file would chain from a stale digest and break verification. A live run
+// did exactly that — a second resume against an in-flight run wrote a stop whose
+// `previous` pointed two entries back, and the journal then refused to load.
 type Journal struct {
 	path    string
 	entries []Entry
+	lock    *os.File
 }
 
 // OpenJournal reads and verifies an existing journal. A missing journal is an
 // empty one; a journal whose chain does not verify is refused.
+// OpenJournal opens the journal for writing and takes its exclusive lock.
 func OpenJournal(path string) (*Journal, error) {
+	return openJournal(path, true)
+}
+
+// OpenJournalRead opens the journal for reading only: `status` must never take
+// the writer lock a live run holds.
+func OpenJournalRead(path string) (*Journal, error) {
+	return openJournal(path, false)
+}
+
+func openJournal(path string, write bool) (*Journal, error) {
 	journal := &Journal{path: path}
+	if write {
+		if err := journal.acquire(); err != nil {
+			return nil, err
+		}
+	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return journal, nil
@@ -106,6 +130,36 @@ func digestOf(entry Entry) (string, error) {
 }
 
 // Append records one entry and fsyncs it before returning.
+// acquire takes the journal's exclusive writer lock. The lock is held for the
+// process's lifetime; the kernel releases it if the process dies.
+func (j *Journal) acquire() error {
+	if err := os.MkdirAll(filepath.Dir(j.path), 0700); err != nil {
+		return fmt.Errorf("%w: %v", ErrJournal, err)
+	}
+	lock, err := os.OpenFile(j.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrJournal, err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		return fmt.Errorf("%w: another run holds %s; a journal has one writer", ErrJournal, j.path)
+	}
+	j.lock = lock
+	return nil
+}
+
+// Close releases the writer lock. A journal left open keeps the run exclusively
+// held, which is the point.
+func (j *Journal) Close() error {
+	if j.lock == nil {
+		return nil
+	}
+	lock := j.lock
+	j.lock = nil
+	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	return lock.Close()
+}
+
 func (j *Journal) Append(entry Entry) error {
 	entry.Version = 1
 	if entry.At == "" {
