@@ -254,7 +254,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// R7 at run time: a bounded loop, checked before the state is entered
 		// again, so an exhausted bound stops rather than starting a dead visit.
 		if position.visits[current] >= machineDocument.MaxVisits {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, "", ""),
+			return stop(outcome, journal, planning, now, current, step, position, visitID(current, position.attempts[current]+1), "",
 				fmt.Errorf("state %q has completed %d visit(s); maxVisits is %d",
 					current, position.visits[current], machineDocument.MaxVisits))
 		}
@@ -272,12 +272,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
 			stepPrompt(id, current, step, state, machineDocument, instanceDir, data.Facts, background, position.upstream, position.handoff), 0600); err != nil {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("write step prompt: %w", err))
 		}
 		packet, ok := configuration.Packet(step.Agent)
 		if !ok {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("agent %q has no packet", step.Agent))
 		}
 		report := options.Report
@@ -289,7 +289,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			password = klipspringer.RandomSecret()
 		}
 		if password == "" {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("could not generate a session secret"))
 		}
 		launch := klipspringer.Options{
@@ -311,14 +311,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		envelope, err := klipspringer.Encode(launch)
 		if err != nil {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "launch.json"), envelope, 0600); err != nil {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
-			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		maxDuration := options.MaxDuration
 		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
@@ -329,27 +329,33 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)
 		cancel()
+		if replyErr != nil || stopErr != nil {
+			// A refused or half-closed step must not leave the instance running:
+			// the gateway and the runtime outlive the Klipspringer process, and a
+			// run nobody is reading still bills for their calls.
+			_ = session.ForceStop(5 * time.Second)
+		}
 		where := entryOf(current, step, position, id, instanceDir)
 		if replyErr != nil {
-			return stop(outcome, journal, planning, now, where, replyErr)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, replyErr)
 		}
 		if stopErr != nil {
-			return stop(outcome, journal, planning, now, where, stopErr)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, stopErr)
 		}
 		object, err := reply.ExtractObject(raw)
 		if err != nil {
-			return stop(outcome, journal, planning, now, where, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		records, rawHandoff, err := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)
 		if err != nil {
-			return stop(outcome, journal, planning, now, where, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		handoff, err := parseHandoff(rawHandoff, resolveInRoots(runDir, planning.Cwd))
 		if err != nil {
-			return stop(outcome, journal, planning, now, where, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
-			return stop(outcome, journal, planning, now, where, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		// This state's own evidence is part of the history the router reads.
 		for _, record := range records {
@@ -364,20 +370,20 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		next := ""
 		if machineDocument.IsTerminal(current) {
 			if handoff != nil {
-				return stop(outcome, journal, planning, now, where,
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 					fmt.Errorf("%w: terminal state %q leaves no handoff; there is no phase to address", ErrExecution, current))
 			}
 		} else {
 			decision, next, err = advance(machineDocument, position, current, position.history)
 			if err != nil {
-				return stop(outcome, journal, planning, now, where, err)
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 			}
 			if err := checkHandoffTarget(handoff, next, machineDocument); err != nil {
-				return stop(outcome, journal, planning, now, where, err)
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 			}
 			if next == decision.To {
 				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history}); err != nil {
-					return stop(outcome, journal, planning, now, where, err)
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 				}
 			}
 		}
@@ -437,11 +443,16 @@ func visitID(state string, visit int) string {
 	return fmt.Sprintf("%s-%d", state, visit)
 }
 
-func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func() time.Time, where Entry, cause error) (*Outcome, error) {
+// stop journals the refusal against the step that stopped. The identity is built
+// here from the caller's own visit, never carried in from an earlier step: a
+// stop recorded under its predecessor's name sends the next resume to the wrong
+// state and hides which phase actually failed.
+func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func() time.Time, state string, step route.Step, position *walk, id, instanceDir string, cause error) (*Outcome, error) {
 	reason := cause.Error()
 	if len(reason) > 4096 {
 		reason = reason[:4096]
 	}
+	where := entryOf(state, step, position, id, instanceDir)
 	where.RunID = planning.RunID
 	where.Outcome = "stopped"
 	where.Reason = reason

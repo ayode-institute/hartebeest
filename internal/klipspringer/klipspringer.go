@@ -138,6 +138,15 @@ type Ready struct {
 	Configuration json.RawMessage `json:"configuration"`
 	PID           int             `json:"pid"`
 	Supervisor    json.RawMessage `json:"supervisor"`
+	// Gateway and OpenCode are the child processes the instance owns. They are
+	// recorded so a refusal can terminate them: the graceful path stops the
+	// Klipspringer process, and these survive it.
+	Gateway struct {
+		PID int `json:"pid"`
+	} `json:"gateway"`
+	OpenCode struct {
+		PID int `json:"pid"`
+	} `json:"opencode"`
 
 	Raw []byte `json:"-"`
 }
@@ -286,6 +295,84 @@ func (s *Session) stopContext(ctx context.Context) error {
 	<-s.done
 	s.closeLog()
 	return nil
+}
+
+// ForceStop terminates the instance even when the graceful path did not: a
+// refused step must not leave its gateway and runtime running against a run
+// nobody is reading. It signals the Klipspringer process group and the recorded
+// child PIDs, waits briefly, then kills whatever remains.
+func (s *Session) ForceStop(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	pids := make([]int, 0, 3)
+	if s.command != nil && s.command.Process != nil {
+		pids = append(pids, s.command.Process.Pid)
+	}
+	for _, pid := range []int{s.Ready.Gateway.PID, s.Ready.OpenCode.PID} {
+		if pid > 1 && pid != os.Getpid() {
+			pids = append(pids, pid)
+		}
+	}
+	signal := func(sig syscall.Signal, direct bool) {
+		for _, pid := range pids {
+			if direct {
+				_ = syscall.Kill(pid, sig)
+				continue
+			}
+			_ = syscall.Kill(-pid, sig)
+		}
+	}
+	signal(syscall.SIGTERM, false)
+	signal(syscall.SIGTERM, true)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !anyAlive(pids) {
+			s.closeLog()
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	signal(syscall.SIGKILL, false)
+	signal(syscall.SIGKILL, true)
+	remaining := time.Since(deadline)
+	for time.Since(deadline) < 2*time.Second {
+		if !anyAlive(pids) {
+			s.closeLog()
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.closeLog()
+	return fmt.Errorf("%w: instance processes still alive after %s: %v", ErrLaunch, timeout+remaining, pids)
+}
+
+// anyAlive reports whether any of the given processes is still running. A
+// killed child that has not been reaped is a zombie: kill(pid, 0) still succeeds
+// for it, so liveness is read from the process state instead.
+func anyAlive(pids []int) bool {
+	for _, pid := range pids {
+		if pid <= 1 {
+			continue
+		}
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			continue
+		}
+		// The state is the field after the parenthesised command name, which may
+		// itself contain spaces and parentheses.
+		text := string(data)
+		close := strings.LastIndexByte(text, ')')
+		if close < 0 || close+2 >= len(text) {
+			continue
+		}
+		switch text[close+2] {
+		case 'Z', 'X', 'x':
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Session) closeLog() {
