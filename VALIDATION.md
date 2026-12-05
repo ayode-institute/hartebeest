@@ -1,0 +1,90 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Validation
+
+These are measured results from the seed revision, not a claim about route
+planning, which is not implemented. Re-run them rather than trusting this file.
+
+Environment: Go 1.27.4 on linux/amd64, 2026-12-03.
+
+```sh
+make check
+```
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Formatting | `gofmt -l cmd internal` | no files reported |
+| Vet | `go vet ./...` | clean |
+| Tests | `go test -count=1 ./...` | **63 tests pass**, 0 fail (config 26, packet 10, catalog 10, materialize 6, machine 5, route 4, main 2); 38 refusal sub-arms drive the machine and route rules |
+| Build | `go build ./...` and `make build` | `bin/hartebeest` produced, stamped with the Git tag |
+| Installer | `./install.sh --dry-run`, `./install.sh --check`, `./install.sh` | binary and LICENSE installed under a disposable `KLIP_INSTALL_ROOT`; `hartebeest version` reports the Git tag |
+| Installer contract | `make test-install` | PASS disposable install, prefix confinement, tag stamping and toolchain refusal |
+| Instruction roots | `bin/hartebeest materialize --role <role> --packet <repo>/agents/<role> --pool <repo>/docs/instructions --root <tmp>/<role>` | nine of nine role trees built; every root's instruction links resolve inside it |
+| Catalog freshness | `make catalog-check` | committed `examples/catalog.json` matches a rebuild from `examples/roles` |
+| Machine validity | `go run ./cmd/hartebeest machine validate --machine examples/machine.json` | `valid machine example-delivery v1`, 4 states, digest printed; `make machine-check` runs it in `make check` |
+| Route validation | `go run ./cmd/hartebeest route validate --machine … --route …` | a legal walk is accepted with its step list; every rule R1–R9 has a refusal arm naming the rule and the offending step |
+| Configuration accepted | `bin/hartebeest validate --config examples/agents.json` | `valid`; 3 agents, 3 packets, catalog with 3 agents |
+
+## Instruction roots over a real repository
+
+`materialize` was run over the nine role trees this project exists to serve —
+`agents/<role>` with `--pool docs/instructions`, one root each:
+
+| Revision | Roots built | What was refused |
+| --- | --- | --- |
+| before the citation fix | 1 of 9 | links to documents the dependency inventory classifies as informational, and citations of scripts it does not ship |
+| after the citation fix | **9 of 9** | none |
+
+A root that builds is self-contained by construction: `verify` walks every
+materialized Markdown file and refuses a link that resolves to a missing
+document or outside the root.
+
+## Refusals exercised end to end
+
+Each of these was run against a copy of `examples/`, not only in a unit test.
+
+```text
+$ bin/hartebeest validate --config examples/agents.json      # orchestrator's entry
+                                                             # pointed at the implementer's packet
+hartebeest: examples/agents.json: configuration refused:
+  instructions.orchestrator declares packet role "implementer";
+  an agent may launch only its own role definition
+```
+
+```text
+$ bin/hartebeest validate --config examples/agents.json      # a role.md edited
+                                                             # after its packet was built
+hartebeest: examples/agents.json: configuration refused: instructions.router:
+  packet "/…/examples/roles/router": instruction packet refused:
+  file "role.md": declared sha256 does not match the bytes on disk
+```
+
+The refusal tests cover: undefined special-agent name, absent or empty
+`special-agents`, unknown special agent, special agent without `agent`, unknown
+field inside a special agent, orphan and missing `instructions` entries,
+instruction entry without a packet path, absent `capabilities`, unknown top-level
+node, missing `providers`/`agents`, empty document, trailing document, exact-bytes
+retention, packet role mismatch, packet path escaping or absolute, source-root
+escape, hash mismatch, undeclared source, packet without `role.md`, unknown
+manifest field, wrong manifest version, missing manifest, catalog missing or extra
+agents, stale catalog digests, edited catalog role text, duplicate catalog agents,
+a role tree with no roles, a role without a mission line, a role without its
+contract triple, a partially declared contract in a packet, and a catalog whose
+contract digests differ from the packet's, an unclassified Markdown link outside
+the packet and the pool, and a reference asked to be materialized from outside
+the pool — plus the committed example configuration.
+
+The installer refuses a toolchain older than the version `go.mod` names, before
+anything is built or written; `make test-install` proves that refusal together
+with a disposable prefix and an isolated `PATH`.
+
+## Not exercised at all
+
+Any agent launch, any model call, any route, any state machine, and any
+interaction with Klipspringer or Blesbok. Nothing here is evidence for those.

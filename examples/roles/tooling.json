@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "operation": "select-issue",
+      "targetRole": "router",
+      "allowedCallerRoles": [
+        "orchestrator"
+      ]
+    },
+    {
+      "operation": "implement-step",
+      "targetRole": "implementer",
+      "allowedCallerRoles": [
+        "orchestrator"
+      ]
+    }
+  ]
+}

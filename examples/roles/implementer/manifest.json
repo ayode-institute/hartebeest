@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "role": "implementer",
+  "sources": [
+    {
+      "id": "packet",
+      "root": ".",
+      "dirty": false
+    }
+  ],
+  "entrypoints": [
+    "role"
+  ],
+  "order": [
+    "role",
+    "preconditions.md",
+    "postconditions.md",
+    "invariants.md",
+    "skill"
+  ],
+  "files": [
+    {
+      "id": "role",
+      "source": "packet",
+      "path": "role.md",
+      "sha256": "3999dffb9a794e75647c257392e70725794c6d8af25c6dfacf2c66eab4512a40"
+    },
+    {
+      "id": "preconditions.md",
+      "source": "packet",
+      "path": "preconditions.md",
+      "sha256": "6570f762348a9a5c362c25b4e46e7eab1cd299621cd6b5c0a01fe6745e79801c"
+    },
+    {
+      "id": "postconditions.md",
+      "source": "packet",
+      "path": "postconditions.md",
+      "sha256": "22734e633c48414b893c870cab3f250eb3df834bc9a9be4bd54f612c02825a6c"
+    },
+    {
+      "id": "invariants.md",
+      "source": "packet",
+      "path": "invariants.md",
+      "sha256": "98fce52623f5c91ea407baea9239e278271fec0aebea93223b60c5f66b32bbb2"
+    },
+    {
+      "id": "skill",
+      "source": "packet",
+      "path": "skills/implement-step/SKILL.md",
+      "sha256": "8d6444ee799ba7b130786b039de919df5912e7db7b5439646a9e96deaced66f3"
+    }
+  ],
+  "references": [
+    {
+      "from": "role",
+      "to": "preconditions.md"
+    },
+    {
+      "from": "role",
+      "to": "postconditions.md"
+    },
+    {
+      "from": "role",
+      "to": "invariants.md"
+    },
+    {
+      "from": "role",
+      "to": "skill"
+    }
+  ]
+}

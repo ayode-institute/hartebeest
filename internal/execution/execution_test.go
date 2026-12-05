@@ -1,0 +1,583 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/planner"
+)
+
+func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json"), evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"), evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json")})
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Stopped != "" || len(outcome.Steps) != 3 {
+		t.Fatalf("outcome: %+v", outcome)
+	}
+	for _, step := range outcome.Steps {
+		if step.Status != "completed" || len(step.Evidence) != 1 || step.Evidence[0].SHA256 == "" {
+			t.Fatalf("step %s: %+v", step.StepID, step)
+		}
+	}
+	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
+	if err != nil || completedEntries(journal.Entries()) != 3 {
+		t.Fatalf("journal: %d completed, %v", completedEntries(journal.Entries()), err)
+	}
+	if len(journal.Entries()) != 5 {
+		t.Fatalf("journal should record each routing decision too: %d entries", len(journal.Entries()))
+	}
+	report, err := Status(outcome.RunDir)
+	if err != nil || len(report.Route.Steps) != 4 || len(report.Entries) != 5 {
+		t.Fatalf("status: %+v %v", report, err)
+	}
+	resumed, err := Run(context.Background(), fixture.options(outcome.RoutePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resumed.Steps) != 3 {
+		t.Fatalf("resume steps: %+v", resumed.Steps)
+	}
+	for _, step := range resumed.Steps {
+		if step.Status != "skipped" {
+			t.Fatalf("resume repeated %s: %s", step.StepID, step.Status)
+		}
+	}
+	journal, err = OpenJournal(filepath.Join(resumed.RunDir, "journal.jsonl"))
+	if err != nil || len(journal.Entries()) != 5 {
+		t.Fatalf("resume appended: %d %v", len(journal.Entries()), err)
+	}
+}
+
+// A route is a graph: an implementation that answers "retry" sends the walk back
+// to selection, which is a second visit to a state that already ran, with its own
+// instance and its own evidence.
+// The revision bound is a backstop: an exhausted loop leaves for the declared
+// terminal, so the run ends in a terminal with a reason instead of halting.
+func TestAdvanceSendsAnExhaustedLoopToTheDeclaredTerminal(t *testing.T) {
+	m, err := machine.Parse([]byte(`{"version":1,"id":"loop","start":"a",
+      "states":{
+        "a":{"agents":["r"],"next":["b"],"exit":["e"]},
+        "b":{"agents":["r"],"next":["stop"],"exit":["f"]},
+        "stop":{"agents":["r"],"next":[],"exit":["g"]}},
+      "terminal":["stop"],"maxVisits":3,"onExhausted":"stop"}`))
+	if err != nil {
+		t.Fatalf("machine: %v", err)
+	}
+	position := newWalk()
+	position.visits["b"] = 3
+	if _, next, err := advance(m, position, "a", nil); err != nil || next != "stop" {
+		t.Fatalf("next = %q, %v; want stop", next, err)
+	}
+}
+
+// Without a declared exhaustion terminal the bound still only stops the walk;
+// it never silently takes a different edge.
+func TestAdvanceLeavesTheEdgeAloneWithoutAnExhaustionTerminal(t *testing.T) {
+	m, err := machine.Parse([]byte(`{"version":1,"id":"loop","start":"a",
+      "states":{
+        "a":{"agents":["r"],"next":["b"],"exit":["e"]},
+        "b":{"agents":["r"],"next":[],"exit":["f"]}},
+      "terminal":["b"],"maxVisits":3}`))
+	if err != nil {
+		t.Fatalf("machine: %v", err)
+	}
+	position := newWalk()
+	position.visits["b"] = 3
+	if _, next, err := advance(m, position, "a", nil); err != nil || next != "b" {
+		t.Fatalf("next = %q, %v; want b", next, err)
+	}
+}
+
+func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "loop-selected-1.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "loop-implemented-1.json"),
+		evidenceReply("selected-2", "work.selected", "loop-selected-2.json"),
+		evidenceReply("abandoned-1", "work.abandoned", "loop-abandoned-1.json"),
+	})
+	for name, body := range map[string]string{
+		"loop-selected-1.json":    `{"outcome":"selected"}`,
+		"loop-implemented-1.json": `{"outcome":"retry"}`,
+		"loop-selected-2.json":    `{"outcome":"rejected"}`,
+		"loop-abandoned-1.json":   `{"outcome":"abandoned"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Terminal != "abandoned" {
+		t.Fatalf("terminal = %q; want abandoned", outcome.Terminal)
+	}
+	got := make([]string, 0, len(outcome.Steps))
+	for _, step := range outcome.Steps {
+		got = append(got, step.StepID+"->"+step.To)
+	}
+	want := []string{"selected-1->implemented", "implemented-1->selected", "selected-2->abandoned", "abandoned-1->"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("walk = %v; want %v", got, want)
+	}
+	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasons []string
+	for _, entry := range journal.Entries() {
+		if entry.Outcome == "routed" {
+			reasons = append(reasons, entry.FromState+"->"+entry.ToState+" ("+entry.Reason+")")
+		}
+	}
+	if len(reasons) != 3 || !strings.Contains(reasons[1], "change.checkpointed.outcome equals \"retry\"") {
+		t.Fatalf("routing records = %v", reasons)
+	}
+}
+
+// A downstream phase receives its predecessor's brief, and the prompt no longer
+// hands it the run's bookkeeping directory to explore.
+func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
+	fixture := newFixture(t, []string{
+		handoffReply("selected-1", "work.selected", "artifact-selected.json",
+			`{"to":"implemented","for":"implementer","summary":"The work is selected; implement it.","must":["leave a checkpoint commit"],"mustNot":["reopen the selection"]}`),
+		handoffReply("implemented-1", "change.checkpointed", "artifact-implemented.json",
+			`{"to":"delivered","for":"router","summary":"Implemented and checkpointed.","read":[{"artifact":"artifact-implemented.json","why":"the checkpoint","range":"1-1"}]}`),
+		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+	})
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	implemented := mustRead(t, filepath.Join(outcome.RunDir, "steps", "implemented-1", "prompt.txt"))
+	if !strings.Contains(string(implemented), "## Brief from the previous phase") {
+		t.Fatal("the next step did not receive the brief")
+	}
+	for _, want := range []string{"The work is selected; implement it.", "- leave a checkpoint commit", "- reopen the selection"} {
+		if !strings.Contains(string(implemented), want) {
+			t.Fatalf("brief missing %q", want)
+		}
+	}
+	if strings.Contains(string(implemented), "Run directory:") {
+		t.Fatal("the prompt still hands the step the run's bookkeeping directory")
+	}
+	first := mustRead(t, filepath.Join(outcome.RunDir, "steps", "selected-1", "prompt.txt"))
+	if !strings.Contains(string(first), "(agent: implementer)") {
+		t.Fatal("the routing options do not print the agent a brief's `for` must name")
+	}
+	// The entry state is the phase chosen to read the background; no later phase
+	// is handed the same text again.
+	if !strings.Contains(string(first), "background-marker") {
+		t.Fatal("the entry state did not receive the background")
+	}
+	if strings.Contains(string(implemented), "background-marker") {
+		t.Fatal("a later phase was handed the background again")
+	}
+	if !strings.Contains(string(implemented), "facts-marker") {
+		t.Fatal("a later phase did not receive the request facts")
+	}
+	delivered := mustRead(t, filepath.Join(outcome.RunDir, "steps", "delivered-1", "prompt.txt"))
+	if !strings.Contains(string(delivered), "Implemented and checkpointed.") {
+		t.Fatal("the second brief was not delivered")
+	}
+}
+
+// The plan under review legitimately lives in a per-issue worktree the run was
+// never told about, so a brief may name an absolute path — but it must exist.
+func TestHandoffAcceptsAnArtifactOutsideTheRunAndCheckout(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "plan.md")
+	if err := os.WriteFile(outside, []byte("plan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	document := fmt.Sprintf(`{"to":"plan-reviewed","for":"agent-plan-reviewer","summary":"s","read":[{"artifact":%q,"why":"the plan"}]}`, outside)
+	handoff, err := parseHandoff([]byte(document), resolveInRoots(t.TempDir(), t.TempDir()))
+	if err != nil {
+		t.Fatalf("a worktree artifact was refused: %v", err)
+	}
+	if len(handoff.Read) != 1 || handoff.Read[0].Artifact != outside {
+		t.Fatalf("artifact = %+v", handoff.Read)
+	}
+}
+
+func TestHandoffRefusesAMissingOrDirectoryArtifact(t *testing.T) {
+	resolve := resolveInRoots(t.TempDir())
+	for name, artifact := range map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "absent.md"),
+		"directory": t.TempDir(),
+	} {
+		document := fmt.Sprintf(`{"to":"x","for":"y","summary":"s","read":[{"artifact":%q}]}`, artifact)
+		if _, err := parseHandoff([]byte(document), resolve); err == nil || !strings.Contains(err.Error(), "existing regular file") {
+			t.Fatalf("%s artifact was accepted: %v", name, err)
+		}
+	}
+}
+
+// A repeated artifact wastes the brief's budget but asserts nothing false, so it
+// is normalised rather than refused.
+func TestHandoffDeduplicatesRepeatedArtifacts(t *testing.T) {
+	artifact := filepath.Join(t.TempDir(), "plan.md")
+	if err := os.WriteFile(artifact, []byte("plan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	document := fmt.Sprintf(`{"to":"plan-reviewed","for":"agent-plan-reviewer","summary":"s",`+
+		`"read":[{"artifact":%q,"why":"first"},{"artifact":%q,"why":"again"}]}`, artifact, artifact)
+	handoff, err := parseHandoff([]byte(document), resolveInRoots(t.TempDir()))
+	if err != nil {
+		t.Fatalf("a repeated artifact was refused: %v", err)
+	}
+	if len(handoff.Read) != 1 || handoff.Read[0].Why != "first" {
+		t.Fatalf("read = %+v", handoff.Read)
+	}
+}
+
+// The schema example is rendered from the validator's constants. It once said
+// 1200 characters while the rule said 1000, and a live delivery step spent an
+// hour re-checking its own brief against the two numbers.
+func TestEvidenceSchemaStatesTheRealLimits(t *testing.T) {
+	var builder strings.Builder
+	renderEvidenceSchema(&builder, "s1", []string{"e"}, false)
+	schema := builder.String()
+	if !strings.Contains(schema, "<=1000 characters") {
+		t.Fatalf("schema does not state the summary limit: %s", schema)
+	}
+	if strings.Contains(schema, "1200") {
+		t.Fatal("schema advertises a limit the validator does not enforce")
+	}
+}
+
+// A machine that requires briefs refuses a non-terminal step that leaves none,
+// and a terminal step is never asked for one.
+func TestRequireBriefArms(t *testing.T) {
+	if err := requireBrief(true, nil, false); err == nil {
+		t.Fatal("a required brief was missing and nothing refused it")
+	}
+	if err := requireBrief(true, nil, true); err != nil {
+		t.Fatalf("a terminal step was asked for a brief: %v", err)
+	}
+	if err := requireBrief(false, nil, false); err != nil {
+		t.Fatalf("an optional brief was demanded: %v", err)
+	}
+	if err := requireBrief(true, &Handoff{To: "x", For: "y", Summary: "z"}, false); err != nil {
+		t.Fatalf("a present brief was refused: %v", err)
+	}
+}
+
+func TestRunRefusesABriefForAPhaseItDoesNotRouteTo(t *testing.T) {
+	fixture := newFixture(t, []string{
+		handoffReply("selected-1", "work.selected", "artifact-selected.json",
+			`{"to":"delivered","for":"router","summary":"addressed to a phase this evidence never reaches"}`),
+	})
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || !strings.Contains(err.Error(), "handoff addresses") {
+		t.Fatalf("a misaddressed brief was accepted: %v", err)
+	}
+	if outcome == nil || outcome.Stopped != "selected-1" {
+		t.Fatalf("outcome: %+v", outcome)
+	}
+}
+
+func TestRunRefusesABriefForAnAgentTheTargetDoesNotAdmit(t *testing.T) {
+	fixture := newFixture(t, []string{
+		handoffReply("selected-1", "work.selected", "artifact-selected.json",
+			`{"to":"implemented","for":"router","summary":"addressed to an agent that does not act there"}`),
+	})
+	if _, err := Run(context.Background(), fixture.options(fixture.planning)); err == nil || !strings.Contains(err.Error(), "does not admit") {
+		t.Fatalf("a brief for the wrong agent was accepted: %v", err)
+	}
+}
+
+func TestRunRefusesABriefThatIsATranscript(t *testing.T) {
+	fixture := newFixture(t, []string{
+		handoffReply("selected-1", "work.selected", "artifact-selected.json",
+			`{"to":"implemented","for":"implementer","summary":"`+strings.Repeat("x", 1300)+`"}`),
+	})
+	if _, err := Run(context.Background(), fixture.options(fixture.planning)); err == nil || !strings.Contains(err.Error(), "summary must be") {
+		t.Fatalf("an unbounded summary was accepted: %v", err)
+	}
+}
+
+func TestRunRefusesABriefFromATerminalState(t *testing.T) {
+	fixture := newFixture(t, []string{
+		handoffReply("selected-1", "work.selected", "artifact-selected.json",
+			`{"to":"implemented","for":"implementer","summary":"selected"}`),
+		handoffReply("implemented-1", "change.checkpointed", "artifact-implemented.json",
+			`{"to":"delivered","for":"router","summary":"implemented"}`),
+		handoffReply("delivered-1", "delivery.recorded", "artifact-delivered.json",
+			`{"to":"delivered","for":"router","summary":"a terminal step owes nobody a brief"}`),
+	})
+	if _, err := Run(context.Background(), fixture.options(fixture.planning)); err == nil || !strings.Contains(err.Error(), "terminal state") {
+		t.Fatalf("a terminal step's brief was accepted: %v", err)
+	}
+}
+
+func TestRunStopsWhenEvidenceIsMissing(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		`{"version":1,"step":"implemented-1","evidence":[]}`,
+	})
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || !strings.Contains(err.Error(), "does not report required evidence") {
+		t.Fatalf("missing evidence was accepted: %v", err)
+	}
+	if outcome == nil || outcome.Stopped != "implemented-1" {
+		t.Fatalf("outcome: %+v", outcome)
+	}
+	journal, journalErr := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
+	if journalErr != nil || completedEntries(journal.Entries()) != 1 {
+		t.Fatalf("journal: %d completed %v", completedEntries(journal.Entries()), journalErr)
+	}
+	entries := journal.Entries()
+	if entries[len(entries)-1].Outcome != "stopped" {
+		t.Fatalf("journal: %+v", entries)
+	}
+}
+
+func TestParseEvidenceRefusesAnInventedName(t *testing.T) {
+	object := []byte(`{"version":1,"step":"s1","evidence":[{"name":"a","artifact":"artifact-selected.json"},{"name":"b","artifact":"artifact-selected.json"}]}`)
+	if _, _, err := parseEvidence(object, "s1", []string{"a"}, t.TempDir(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "does not require") {
+		t.Fatalf("an invented evidence name was accepted: %v", err)
+	}
+}
+
+func TestRunStopsOnAnArtifactOutsideTheRoots(t *testing.T) {
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "/etc/hostname")})
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("an outside artifact was accepted: %v", err)
+	}
+	if outcome == nil || outcome.Stopped != "selected-1" {
+		t.Fatalf("outcome: %+v", outcome)
+	}
+}
+
+func TestRunRefusesAChangedConfiguration(t *testing.T) {
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")})
+	route := fixture.planning
+	if err := os.WriteFile(fixture.config, []byte(strings.Replace(string(mustRead(t, fixture.config)), `"route-planner"`, `"route-planner" `, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), fixture.options(route)); err == nil || !strings.Contains(err.Error(), "changed since planning") {
+		t.Fatalf("a changed configuration executed: %v", err)
+	}
+}
+
+type runFixture struct {
+	config   string
+	machine  string
+	target   string
+	sassaby  string
+	fake     string
+	planning string
+	server   *httptest.Server
+}
+
+func newFixture(t *testing.T, replies []string) *runFixture {
+	t.Helper()
+	root := t.TempDir()
+	config := copyExamples(t, root)
+	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t)}
+	var calls atomic.Int64
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		index := int(calls.Add(1)) - 1
+		if index >= len(replies) {
+			index = len(replies) - 1
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"id": "msg_1", "type": "assistant", "text": replies[index], "finish": "stop",
+				"time": map[string]any{"completed": 1.0},
+			}},
+			"cursor": map[string]any{"next": nil},
+		})
+	}))
+	t.Cleanup(fixture.server.Close)
+	for name, outcome := range map[string]string{
+		"artifact-selected.json":    `{"outcome":"selected"}`,
+		"artifact-implemented.json": `{"outcome":"complete"}`,
+		"artifact-delivered.json":   `{"outcome":"delivered"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(outcome+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(fixture.target, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixture.planning = planRoute(t, fixture)
+	return fixture
+}
+
+func (f *runFixture) options(routePath string) Options {
+	return Options{
+		RoutePath:      routePath,
+		AcceptEvidence: true,
+		Klipspringer:   f.fake,
+		Env:            []string{"FAKE_URL=" + f.server.URL, "FAKE_RUN_DIR=" + f.sassaby},
+		ReadyTimeout:   5 * time.Second,
+		IdleTimeout:    5 * time.Second,
+	}
+}
+
+func planRoute(t *testing.T, fixture *runFixture) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"id": "msg_1", "type": "assistant", "text": string(routeDocument(t, fixture.machine)), "finish": "stop",
+				"time": map[string]any{"completed": 1.0},
+			}},
+			"cursor": map[string]any{"next": nil},
+		})
+	}))
+	defer server.Close()
+	outcome, err := planner.Plan(context.Background(), planner.Options{
+		ConfigPath:   fixture.config,
+		MachinePath:  fixture.machine,
+		Cwd:          fixture.target,
+		StateRoot:    t.TempDir(),
+		SassabyRoot:  fixture.sassaby,
+		Prompt:       "Resolve the fixture",
+		Context:      `{"background":"background-marker","facts":"facts-marker"}`,
+		Klipspringer: fixture.fake,
+		Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
+		ReadyTimeout: 5 * time.Second,
+		IdleTimeout:  5 * time.Second,
+	})
+	if err != nil || outcome.Refusal != nil {
+		t.Fatalf("plan: %+v %v", outcome, err)
+	}
+	return outcome.RoutePath
+}
+
+func routeDocument(t *testing.T, machinePath string) []byte {
+	t.Helper()
+	document, err := machine.Load(machinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := map[string]any{
+		"version": 2,
+		"prompt":  "Resolve the fixture",
+		"machine": map[string]any{"id": document.ID, "version": document.Version, "sha256": document.Digest},
+		"entry":   document.Start,
+		"steps": map[string]any{
+			"selected":    map[string]any{"agent": "router", "objective": "Select the work"},
+			"implemented": map[string]any{"agent": "implementer", "objective": "Implement the change"},
+			"delivered":   map[string]any{"agent": "router", "objective": "Record delivery"},
+			"abandoned":   map[string]any{"agent": "router", "objective": "Record abandonment"},
+		},
+		"edges":     []string{"selected->implemented", "selected->abandoned", "implemented->delivered", "implemented->selected"},
+		"terminal":  []string{"delivered", "abandoned"},
+		"rationale": "The selected outcome decides whether the change is implemented.",
+	}
+	encoded, err := json.MarshalIndent(route, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+// completedEntries counts the journal's step completions, ignoring the routing
+// records that document each decision.
+func completedEntries(entries []Entry) int {
+	count := 0
+	for _, entry := range entries {
+		if entry.Outcome == "completed" {
+			count++
+		}
+	}
+	return count
+}
+
+// handoffReply is one evidence object that also carries a brief for the phase
+// its result routes to.
+func handoffReply(step, required, artifact, handoff string) string {
+	return fmt.Sprintf(`{"version":1,"step":%q,"evidence":[{"name":%q,"artifact":%q}],"handoff":%s}`,
+		step, required, artifact, handoff)
+}
+
+func evidenceReply(step, required, artifact string) string {
+	return fmt.Sprintf(`{"version":1,"step":%q,"evidence":[{"name":%q,"artifact":%q}]}`, step, required, artifact)
+}
+
+func copyExamples(t *testing.T, root string) string {
+	t.Helper()
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"agents.json", "catalog.json", "machine.json"} {
+		data, err := os.ReadFile(filepath.Join("../../examples", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyTree(t, "../../examples/roles", filepath.Join(root, "roles")); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(root, "agents.json")
+}
+
+func copyTree(t *testing.T, source, destination string) error {
+	t.Helper()
+	return filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(destination, relative)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0700)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0600)
+	})
+}
+
+func fakeBinary(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake-klipspringer")
+	command := exec.Command("go", "build", "-o", path, "../planner/testdata/fakeklipspringer")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("build fake klipspringer: %v: %s", err, output)
+	}
+	return path
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}

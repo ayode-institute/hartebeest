@@ -1,0 +1,314 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package reply
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// ErrReply classifies a reply that could not be read or extracted.
+var ErrReply = errors.New("reply refused")
+
+// DefaultIdleTimeout bounds the wait for a completed assistant message. It is
+// an inactivity budget, not a total-duration cap: a new assistant message
+// restarts it.
+const DefaultIdleTimeout = 20 * time.Minute
+
+// maxReplyBytes bounds the raw planner reply before extraction.
+const maxReplyBytes = 1 << 20
+
+// Source returns the final assistant message of one agent session.
+// D4 option A is the production implementation; a test supplies its own.
+type Source interface {
+	LastAssistant(context.Context) ([]byte, error)
+}
+
+// HTTP reads the final assistant message through Klipspringer's
+// authenticated OpenCode V2 endpoint (D4 option A).
+type HTTP struct {
+	URL         string
+	SessionID   string
+	Password    string
+	IdleTimeout time.Duration
+	// MaxDuration is an optional total cap. Zero means none: an agent that keeps
+	// producing new completed turns is not cut off by elapsed time.
+	MaxDuration time.Duration
+	Poll        time.Duration
+
+	// Client is optional; tests and callers with a bounded transport may set it.
+	Client *http.Client
+}
+
+type fatalReplyError struct{ err error }
+
+func (f fatalReplyError) Error() string { return f.err.Error() }
+func (f fatalReplyError) Unwrap() error { return f.err }
+
+type message struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Finish  string `json:"finish"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Error json.RawMessage `json:"error"`
+}
+
+// errorDetail renders the runtime's error explanation for a refusal, bounded so a
+// hostile or verbose payload cannot become the error message itself.
+func errorDetail(raw json.RawMessage) string {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return ""
+	}
+	var payload struct {
+		Message  string `json:"message"`
+		Type     string `json:"type"`
+		Response struct {
+			Body string `json:"body"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	detail := payload.Message
+	if detail == "" {
+		detail = payload.Response.Body
+	}
+	if detail == "" {
+		return ""
+	}
+	detail = strings.Join(strings.Fields(detail), " ")
+	if len(detail) > 400 {
+		detail = detail[:400] + "…"
+	}
+	if payload.Type != "" {
+		return fmt.Sprintf(" (%s): %s", payload.Type, detail)
+	}
+	return ": " + detail
+}
+
+// text is the message's own text, or the text parts of its content.
+func (m message) text() string {
+	if strings.TrimSpace(m.Text) != "" {
+		return m.Text
+	}
+	var builder strings.Builder
+	for _, part := range m.Content {
+		if part.Type == "text" {
+			builder.WriteString(part.Text)
+		}
+	}
+	return builder.String()
+}
+
+// LastAssistant waits for the session's final assistant turn. A tool-call turn
+// is progress, not an answer: the agent continues after its tools. Only the
+// newest turn decides the result, and it must have finished with text — a
+// truncated turn and an older, superseded turn are both refusals, never answers.
+func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
+	if strings.TrimSpace(r.URL) == "" || strings.TrimSpace(r.SessionID) == "" {
+		return nil, fmt.Errorf("%w: no session to read", ErrReply)
+	}
+	idle := r.IdleTimeout
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
+	poll := r.Poll
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	client := r.Client
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	started := time.Now()
+	lastProgress := started
+	signature := ""
+	var lastErr error
+	for {
+		text, done, progress, err := r.read(ctx, client)
+		now := time.Now()
+		if progress != signature {
+			signature = progress
+			lastProgress = now
+		}
+		if done {
+			return text, nil
+		}
+		var fatal fatalReplyError
+		if err != nil {
+			lastErr = err
+			if errors.As(err, &fatal) {
+				return nil, err
+			}
+		}
+		if r.MaxDuration > 0 && now.Sub(started) > r.MaxDuration {
+			return nil, fmt.Errorf("%w: no completed assistant turn within the %s hard cap", ErrReply, r.MaxDuration)
+		}
+		if now.Sub(lastProgress) > idle {
+			if lastErr != nil {
+				return nil, fmt.Errorf("%w: no completed assistant turn for %s: %v", ErrReply, idle, lastErr)
+			}
+			return nil, fmt.Errorf("%w: no completed assistant turn for %s", ErrReply, idle)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+// read returns the newest text-bearing, non-tool-call turn (if any), plus a
+// progress signature that changes whenever the session produces a new turn or
+// more streamed text.
+func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, string, error) {
+	endpoint := strings.TrimRight(r.URL, "/") + "/api/session/" + url.PathEscape(r.SessionID) + "/message?limit=32&order=desc&type=assistant"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: request: %v", ErrReply, err)}
+	}
+	request.SetBasicAuth("opencode", r.Password)
+	request.Header.Set("Accept", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, false, "", fmt.Errorf("%w: transport: %v", ErrReply, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: session authentication refused (HTTP %d)", ErrReply, response.StatusCode)}
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, false, "", fmt.Errorf("%w: message read failed (HTTP %d)", ErrReply, response.StatusCode)
+	}
+	if kind, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || kind != "application/json" {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message read answered with %q", ErrReply, response.Header.Get("Content-Type"))}
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxReplyBytes+1))
+	if err != nil {
+		return nil, false, "", fmt.Errorf("%w: message read: %v", ErrReply, err)
+	}
+	if len(body) > maxReplyBytes {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message exceeds %d bytes", ErrReply, maxReplyBytes)}
+	}
+	var page struct {
+		Data []message `json:"data"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message shape: %v", ErrReply, err)}
+	}
+	if len(page.Data) > 32 {
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message page is %d turns; the limit is 32", ErrReply, len(page.Data))}
+	}
+	signature := "empty"
+	if len(page.Data) == 0 {
+		return nil, false, signature, nil
+	}
+	for _, candidate := range page.Data {
+		if candidate.Type != "assistant" || !strings.HasPrefix(candidate.ID, "msg_") {
+			return nil, false, "", fatalReplyError{fmt.Errorf("%w: a message is not a clean assistant turn", ErrReply)}
+		}
+	}
+	// The answer is the newest turn, never an older one: a previous turn is
+	// history, and reading it as the result would accept work the agent has
+	// already moved past.
+	newest := page.Data[0]
+	signature = fmt.Sprintf("%s|%s|%d|%d", newest.ID, newest.Finish, len(newest.text()), len(page.Data))
+	switch newest.Finish {
+	case "", "tool-calls":
+		// Still in progress: the agent continues after its tools.
+		return nil, false, signature, nil
+	case "stop":
+		if strings.TrimSpace(newest.text()) == "" {
+			return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's final turn completed without text", ErrReply)}
+		}
+		return []byte(newest.text()), true, signature, nil
+	case "length":
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn was truncated at the model's output limit (finish=length); the step did not finish", ErrReply)}
+	case "error":
+		// The runtime carries the gateway's own explanation on the message. A
+		// refusal that says only finish="error" sends the next reader digging
+		// through gateway traces for a sentence that was already here.
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn ended with an error%s", ErrReply, errorDetail(newest.Error))}
+	default:
+		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's newest turn ended with finish=%q, which is not a completed answer", ErrReply, newest.Finish)}
+	}
+}
+
+// ExtractObject returns exactly one JSON object from the planner reply. A
+// fenced block is accepted when it wraps the whole reply; prose outside the
+// object is refused rather than stripped, because a reply that needed trimming
+// is not the contract the planner was given.
+func ExtractObject(reply []byte) ([]byte, error) {
+	if len(reply) == 0 {
+		return nil, fmt.Errorf("%w: the reply is empty", ErrReply)
+	}
+	if len(reply) > maxReplyBytes {
+		return nil, fmt.Errorf("%w: the reply is %d bytes; the limit is %d", ErrReply, len(reply), maxReplyBytes)
+	}
+	text := strings.TrimSpace(string(reply))
+	if strings.HasPrefix(text, "```") {
+		firstNewline := strings.IndexByte(text, '\n')
+		if firstNewline < 0 {
+			return nil, fmt.Errorf("%w: an unterminated code fence", ErrReply)
+		}
+		text = strings.TrimSpace(text[firstNewline+1:])
+		if !strings.HasSuffix(text, "```") {
+			return nil, fmt.Errorf("%w: an unterminated code fence", ErrReply)
+		}
+		text = strings.TrimSpace(strings.TrimSuffix(text, "```"))
+	}
+	start := strings.IndexByte(text, '{')
+	if start < 0 {
+		return nil, fmt.Errorf("%w: the reply contains no JSON object", ErrReply)
+	}
+	if strings.TrimSpace(text[:start]) != "" {
+		return nil, fmt.Errorf("%w: prose precedes the JSON object", ErrReply)
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for position := start; position < len(text); position++ {
+		switch character := text[position]; {
+		case inString:
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch character {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+		case character == '"':
+			inString = true
+		case character == '{':
+			depth++
+		case character == '}':
+			depth--
+			if depth == 0 {
+				if trailing := strings.TrimSpace(text[position+1:]); trailing != "" {
+					return nil, fmt.Errorf("%w: content follows the JSON object", ErrReply)
+				}
+				return []byte(text[start : position+1]), nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("%w: the JSON object is not closed", ErrReply)
+}

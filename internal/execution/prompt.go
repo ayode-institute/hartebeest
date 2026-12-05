@@ -1,0 +1,193 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/route"
+)
+
+// stepPrompt is the exact input one step's agent receives: the objective, the
+// state that must be left, the evidence that ends it, the brief its predecessor
+// wrote for this phase, and the edges its result will choose between.
+func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff) []byte {
+	terminal := len(state.Next) == 0
+	var builder strings.Builder
+
+	builder.WriteString(step.Objective)
+	builder.WriteString("\n\n---\n\n")
+	fmt.Fprintf(&builder, "You are executing one step of an accepted route. Step %s is in state %q; you act as %q. ", id, stateName, step.Agent)
+	builder.WriteString("Do the objective above and nothing else. A following step needs its own instance, so stop when this step's evidence exists.\n\n")
+	fmt.Fprintf(&builder, "Write every artifact you produce in your instance directory: %s\n", instanceDir)
+	builder.WriteString("A later step reads them there. Do not explore the run's own bookkeeping directories; the brief below tells you what matters.\n\n")
+
+	if strings.TrimSpace(background) != "" {
+		builder.WriteString("## Background (the material this phase was chosen to read)\n\n")
+		builder.WriteString(background)
+		builder.WriteString("\n\n")
+	}
+	if strings.TrimSpace(facts) != "" {
+		builder.WriteString("## Request facts\n\n")
+		builder.WriteString(facts)
+		builder.WriteString("\n\n")
+	}
+	if brief != nil {
+		renderBrief(&builder, brief)
+	}
+	if len(upstream) > 0 {
+		builder.WriteString("## Evidence the previous step produced\n\n")
+		for _, record := range upstream {
+			fmt.Fprintf(&builder, "- %s: %s (sha256 %s, %d bytes)\n", record.Name, record.Artifact, record.SHA256, record.Bytes)
+		}
+		builder.WriteString("\n")
+	}
+
+	builder.WriteString("## How your result is routed\n\n")
+	if terminal {
+		builder.WriteString("This is the route's terminal state: nothing follows it, so this step leaves no handoff.\n\n")
+	} else {
+		builder.WriteString("This step does not decide where the route goes next. The router reads your evidence and takes exactly one of the edges below; an edge whose condition is unmet cannot be taken.\n\n")
+		for _, edge := range state.Next {
+			if len(edge.When) == 0 {
+				fmt.Fprintf(&builder, "- -> %s (unconditional)", edge.To)
+			} else {
+				fmt.Fprintf(&builder, "- -> %s when %s", edge.To, renderGuards(edge.When))
+			}
+			// The agent is printed so the brief's `for` is copyable exactly; a
+			// live run wrote "agent-planning (planner)" and was refused for it.
+			if target, ok := document.States[edge.To]; ok {
+				fmt.Fprintf(&builder, "  (agent: %s)", strings.Join(target.Agents, " | "))
+			}
+			builder.WriteString("\n")
+		}
+		builder.WriteString("\nIf your evidence satisfies no edge, the route stops. If it satisfies more than one, the route stops as ambiguous. Write evidence that says plainly which of these applies.\n\n")
+	}
+
+	builder.WriteString("This step is complete only when every required evidence item is produced and named:\n")
+	for _, name := range state.Exit {
+		fmt.Fprintf(&builder, "- %s\n", name)
+	}
+	builder.WriteString("\nWrite each artifact to a file, then answer with exactly one JSON object and nothing else:\n\n")
+	renderEvidenceSchema(&builder, id, state.Exit, terminal)
+
+	builder.WriteString("Rules, all enforced:\n")
+	builder.WriteString("- The object carries no member outside the schema, and version is 1.\n")
+	fmt.Fprintf(&builder, "- step is exactly %q.\n", id)
+	builder.WriteString("- Every evidence name above appears exactly once; an invented or missing name stops the route.\n")
+	builder.WriteString("- Each artifact is an existing regular file inside this step's instance directory (copy it there if you wrote it elsewhere) or the target checkout.\n")
+	if !terminal {
+		targets := make([]string, 0, len(state.Next))
+		for _, edge := range state.Next {
+			targets = append(targets, edge.To)
+		}
+		fmt.Fprintf(&builder, "- The handoff must address the state your evidence routes to (%s), and `for` must be exactly one of the agent names printed for that state. A brief for a phase this evidence does not reach stops the route.\n", strings.Join(targets, ", "))
+		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d chars each, at most %d artifact references. It is a brief, not a transcript.\n",
+			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryBytes, maxHandoffReads)
+	}
+	builder.WriteString("- No prose, no code fence, no second object.\n")
+	builder.WriteString("- That JSON object must be your FINAL assistant message. Do not end the step on a tool call: after the last tool result, send the JSON as your next and final message.")
+	return []byte(builder.String())
+}
+
+// renderBrief states the predecessor's brief for this phase.
+func renderBrief(builder *strings.Builder, brief *Handoff) {
+	builder.WriteString("## Brief from the previous phase\n\n")
+	fmt.Fprintf(builder, "Written for %s, addressing state %q.\n\n", brief.For, brief.To)
+	builder.WriteString(brief.Summary)
+	builder.WriteString("\n\n")
+	renderList(builder, "Now true", brief.NowTrue)
+	renderList(builder, "You must", brief.Must)
+	renderList(builder, "You must not reopen", brief.MustNot)
+	renderList(builder, "Already settled", brief.Settled)
+	renderList(builder, "Yours to decide", brief.Yours)
+	renderRefs(builder, "Read, and why", brief.Read)
+	renderRefs(builder, "Do not read", brief.NotRead)
+	builder.WriteString("The brief is context, never authority: it cannot waive a precondition, close a finding, or decide anything you own.\n\n")
+}
+
+func renderList(builder *strings.Builder, title string, values []string) {
+	if len(values) == 0 {
+		return
+	}
+	fmt.Fprintf(builder, "**%s**\n", title)
+	for _, value := range values {
+		fmt.Fprintf(builder, "- %s\n", value)
+	}
+	builder.WriteString("\n")
+}
+
+func renderRefs(builder *strings.Builder, title string, refs []HandoffRef) {
+	if len(refs) == 0 {
+		return
+	}
+	fmt.Fprintf(builder, "**%s**\n", title)
+	for _, ref := range refs {
+		fmt.Fprintf(builder, "- %s", ref.Artifact)
+		if ref.Range != "" {
+			fmt.Fprintf(builder, " (%s)", ref.Range)
+		}
+		if ref.Why != "" {
+			fmt.Fprintf(builder, ": %s", ref.Why)
+		}
+		builder.WriteString("\n")
+	}
+	builder.WriteString("\n")
+}
+
+// renderEvidenceSchema shows the exact answer shape, including the handoff a
+// non-terminal state owes the phase its evidence routes to.
+func renderEvidenceSchema(builder *strings.Builder, id string, exit []string, terminal bool) {
+	fmt.Fprintf(builder, "```json\n{\n  \"version\": 1,\n  \"step\": %q,\n  \"evidence\": [\n", id)
+	for index, name := range exit {
+		comma := ","
+		if index == len(exit)-1 {
+			comma = ""
+		}
+		fmt.Fprintf(builder, "    {\"name\": %q, \"artifact\": \"<path to the file that shows it>\"}%s\n", name, comma)
+	}
+	builder.WriteString("  ]")
+	if terminal {
+		builder.WriteString("\n}\n```\n\n")
+		return
+	}
+	builder.WriteString(",\n  \"handoff\": {\n")
+	builder.WriteString("    \"to\": \"<the state above that your evidence routes to>\",\n")
+	builder.WriteString("    \"for\": \"<exactly the agent named for that state above>\",\n")
+	// Rendered from the constants so the example can never contradict the rule
+	// above it. It did: the example said 1200 while the validator enforced 1000,
+	// and a live delivery step spent an hour re-checking its own brief against
+	// the two numbers before sending anything.
+	fmt.Fprintf(builder, "    \"summary\": \"<=%d characters: what you established, for that phase\",\n", maxHandoffSummary)
+	builder.WriteString("    \"nowTrue\": [\"what is now true because of this step\"],\n")
+	builder.WriteString("    \"must\": [\"what that phase must satisfy\"],\n")
+	builder.WriteString("    \"mustNot\": [\"what it must not reopen\"],\n")
+	builder.WriteString("    \"read\": [{\"artifact\": \"<path>\", \"why\": \"<why>\", \"range\": \"<optional lines>\"}],\n")
+	builder.WriteString("    \"doNotRead\": [{\"artifact\": \"<path>\", \"why\": \"<why>\"}],\n")
+	builder.WriteString("    \"alreadySettled\": [\"a decision this phase must not relitigate\"],\n")
+	builder.WriteString("    \"yoursToDecide\": [\"only what that phase legitimately owns\"]\n")
+	builder.WriteString("  }\n}\n```\n\n")
+}
+
+// renderGuards states one edge's condition in the terms the agent must satisfy.
+func renderGuards(guards []machine.Guard) string {
+	parts := make([]string, 0, len(guards))
+	for _, guard := range guards {
+		if len(guard.Equals) > 0 {
+			parts = append(parts, fmt.Sprintf("%s.%s equals %s", guard.Evidence, guard.Field, strings.TrimSpace(string(guard.Equals))))
+			continue
+		}
+		values := make([]string, 0, len(guard.In))
+		for _, value := range guard.In {
+			values = append(values, strings.TrimSpace(string(value)))
+		}
+		parts = append(parts, fmt.Sprintf("%s.%s is one of [%s]", guard.Evidence, guard.Field, strings.Join(values, ", ")))
+	}
+	return strings.Join(parts, " and ")
+}

@@ -1,0 +1,560 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package execution walks one accepted route, one agent instance per state visit.
+//
+// A state is complete only when its required evidence is named by the agent and
+// every artifact exists and hashes; a missing artifact or an absent evidence name
+// stops the route at that state. Where the walk goes next is not planned: the
+// machine's guards are evaluated against the evidence just produced, and exactly
+// one edge fires. Every transition is journaled, and a resumed run replays the
+// journal — re-selecting each recorded edge from its recorded evidence — so a
+// resume continues the walk instead of restarting it.
+package execution
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/config"
+	"github.com/ayode-institute/hartebeest/internal/klipspringer"
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/reply"
+	"github.com/ayode-institute/hartebeest/internal/request"
+	"github.com/ayode-institute/hartebeest/internal/route"
+	"github.com/ayode-institute/hartebeest/internal/router"
+)
+
+// ErrExecution classifies every route-execution refusal.
+var ErrExecution = errors.New("route execution refused")
+
+// maxPlanningRecordBytes bounds the planning receipt read back.
+const maxPlanningRecordBytes = 1 << 20
+
+// Options is one execution. The route names the run directory; the planning
+// receipt in that directory supplies the configuration, machine and checkout.
+type Options struct {
+	RoutePath string
+
+	Klipspringer string
+	OpenCode     string
+	Blesbok      string
+	ProviderID   string
+
+	ReadyTimeout time.Duration
+	IdleTimeout  time.Duration
+	MaxDuration  time.Duration
+
+	Env      []string
+	Password string
+	Report   string
+
+	// AcceptEvidence is the operator's acceptance at invocation: every step's
+	// evidence is checked mechanically, and the operator has authorized the
+	// route to advance on it. There is no implicit mode.
+	AcceptEvidence bool
+
+	Now func() time.Time
+}
+
+// StepResult records what happened to one visit of one state.
+type StepResult struct {
+	StepID         string
+	State          string
+	Agent          string
+	From           string
+	To             string
+	Status         string
+	Evidence       []EvidenceRecord
+	InstanceRunDir string
+}
+
+// Outcome is the result of one execution, including a stopped run.
+type Outcome struct {
+	RunDir      string
+	RoutePath   string
+	JournalPath string
+	Steps       []StepResult
+	Stopped     string
+	Terminal    string
+}
+
+// Report is the read-only view `status` prints.
+type Report struct {
+	RunID   string
+	Route   *route.Route
+	Entries []Entry
+}
+
+type planningRecord struct {
+	Version            int    `json:"version"`
+	RunID              string `json:"runId"`
+	ConfigPath         string `json:"configPath"`
+	MachinePath        string `json:"machinePath"`
+	Cwd                string `json:"cwd"`
+	StateRoot          string `json:"stateRoot"`
+	SassabyRoot        string `json:"sassabyRoot"`
+	Report             string `json:"report,omitempty"`
+	PlannerAgent       string `json:"plannerAgent"`
+	Context            string `json:"context,omitempty"`
+	MaxDurationSeconds int64  `json:"maxDurationSeconds,omitempty"`
+}
+
+type manifest struct {
+	Inputs []struct {
+		Name   string `json:"name"`
+		Path   string `json:"path"`
+		SHA256 string `json:"sha256"`
+		Bytes  int64  `json:"bytes"`
+	} `json:"inputs"`
+}
+
+// walk is the state the router carries between visits.
+type walk struct {
+	history  []router.Evidence
+	upstream []EvidenceRecord
+	handoff  *Handoff
+	visits   map[string]int
+	attempts map[string]int
+}
+
+func newWalk() *walk {
+	return &walk{visits: map[string]int{}, attempts: map[string]int{}}
+}
+
+// replay folds the journal into the walk's current position. A completed entry
+// re-selects its edge from its own recorded evidence, so the resume follows the
+// same branches the run took; a stopped entry leaves the walk parked on that
+// state, to be retried.
+func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, string, []StepResult, error) {
+	position := newWalk()
+	var replayed []StepResult
+	current := accepted.Entry
+	previous := ""
+	for index, entry := range entries {
+		switch entry.Outcome {
+		case "completed", "stopped":
+		case "routed":
+			// A routing record is derived: the completed entry before it already
+			// re-selects the same edge from the same evidence.
+			if entry.FromState != previous || entry.ToState != current {
+				return nil, "", nil, fmt.Errorf("%w: journal entry %d routed %q -> %q, but the walk went %q -> %q",
+					ErrExecution, index+1, entry.FromState, entry.ToState, previous, current)
+			}
+			continue
+		default:
+			return nil, "", nil, fmt.Errorf("%w: journal entry %d has outcome %q", ErrExecution, index+1, entry.Outcome)
+		}
+		position.attempts[entry.State]++
+		if entry.State != current {
+			return nil, "", nil, fmt.Errorf("%w: journal entry %d concerns %q, but the walk is at %q",
+				ErrExecution, index+1, entry.State, current)
+		}
+		if entry.Outcome == "stopped" {
+			continue
+		}
+		replayed = append(replayed, StepResult{
+			StepID: entry.StepID, State: entry.State, Agent: entry.Agent,
+			Status: "skipped", Evidence: entry.Evidence, InstanceRunDir: entry.InstanceRunDir,
+		})
+		position.visits[entry.State]++
+		position.upstream = entry.Evidence
+		position.handoff = entry.Handoff
+		for _, record := range entry.Evidence {
+			position.history = append(position.history, router.Evidence{Name: record.Name, Path: record.Artifact})
+		}
+		if m.IsTerminal(entry.State) {
+			previous, current = entry.State, ""
+			continue
+		}
+		_, next, err := advance(m, position, entry.State, position.history)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("%w: replaying %s: %v", ErrExecution, entry.StepID, err)
+		}
+		previous, current = entry.State, next
+	}
+	return position, current, replayed, nil
+}
+
+// advance selects the edge out of a state and applies the machine's exhaustion
+// bound. A state that has used up maxVisits sends the walk to the declared
+// onExhausted terminal, so a bounded loop ends in a terminal with a reason
+// rather than halting with none.
+func advance(m *machine.Machine, position *walk, from string, history []router.Evidence) (router.Decision, string, error) {
+	decision, err := router.Select(router.Input{Machine: m, From: from, History: history})
+	if err != nil {
+		return decision, "", err
+	}
+	next := decision.To
+	if position.visits[next] >= m.MaxVisits && m.OnExhausted != "" && m.OnExhausted != next {
+		next = m.OnExhausted
+	}
+	return decision, next, nil
+}
+
+// Run executes the accepted route. Completed visits recorded in the journal are
+// replayed, so the same entry point serves a first run and a resume.
+func Run(ctx context.Context, options Options) (*Outcome, error) {
+	if !options.AcceptEvidence {
+		return nil, fmt.Errorf("%w: execution requires the operator's evidence acceptance (--accept evidence)", ErrExecution)
+	}
+	routePath, err := filepath.Abs(options.RoutePath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	runDir := filepath.Dir(routePath)
+	planning, err := loadPlanning(runDir)
+	if err != nil {
+		return nil, err
+	}
+	configuration, machineDocument, accepted, err := loadPlan(runDir, routePath, planning)
+	if err != nil {
+		return nil, err
+	}
+	data, err := request.Parse([]byte(planning.Context))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path()}
+	position, current, replayed, err := replay(machineDocument, accepted, journal.Entries())
+	if err != nil {
+		return outcome, err
+	}
+	outcome.Steps = replayed
+	for current != "" {
+		if ctx.Err() != nil {
+			return outcome, ctx.Err()
+		}
+		step, ok := accepted.StepFor(current)
+		if !ok {
+			return outcome, fmt.Errorf("%w: state %q has no step in the route", ErrExecution, current)
+		}
+		state, ok := machineDocument.States[current]
+		if !ok {
+			return outcome, fmt.Errorf("%w: state %q is not declared by the machine", ErrExecution, current)
+		}
+		// R7 at run time: a bounded loop, checked before the state is entered
+		// again, so an exhausted bound stops rather than starting a dead visit.
+		if position.visits[current] >= machineDocument.MaxVisits {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, "", ""),
+				fmt.Errorf("state %q has completed %d visit(s); maxVisits is %d",
+					current, position.visits[current], machineDocument.MaxVisits))
+		}
+		id := visitID(current, position.attempts[current]+1)
+		instanceDir := filepath.Join(runDir, "steps", id)
+		if err := ensureDirectory(instanceDir); err != nil {
+			return outcome, err
+		}
+		// Background is the material a phase reads once — the issue body and its
+		// thread — so only the entry state receives it; every other phase gets the
+		// compact facts and its predecessor's brief.
+		background := ""
+		if current == accepted.Entry {
+			background = data.Background
+		}
+		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
+			stepPrompt(id, current, step, state, machineDocument, instanceDir, data.Facts, background, position.upstream, position.handoff), 0600); err != nil {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+				fmt.Errorf("write step prompt: %w", err))
+		}
+		packet, ok := configuration.Packet(step.Agent)
+		if !ok {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+				fmt.Errorf("agent %q has no packet", step.Agent))
+		}
+		report := options.Report
+		if report == "" {
+			report = planning.Report
+		}
+		password := options.Password
+		if password == "" {
+			password = klipspringer.RandomSecret()
+		}
+		if password == "" {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir),
+				fmt.Errorf("could not generate a session secret"))
+		}
+		launch := klipspringer.Options{
+			Binary:           defaultName(options.Klipspringer, "klipspringer"),
+			ConfigPath:       filepath.Join(runDir, "agents.projection.json"),
+			InstructionsPath: packet.ManifestPath(),
+			StateRoot:        filepath.Join(instanceDir, "klipspringer"),
+			SassabyRoot:      planning.SassabyRoot,
+			Cwd:              planning.Cwd,
+			ReadyFile:        filepath.Join(instanceDir, "ready.json"),
+			PromptFile:       filepath.Join(instanceDir, "prompt.txt"),
+			Report:           report,
+			OpenCode:         options.OpenCode,
+			Blesbok:          options.Blesbok,
+			ProviderID:       options.ProviderID,
+			LogPath:          filepath.Join(instanceDir, "launch.log"),
+			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
+			ReadyTimeout:     options.ReadyTimeout,
+		}
+		envelope, err := klipspringer.Encode(launch)
+		if err != nil {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+		}
+		if err := os.WriteFile(filepath.Join(instanceDir, "launch.json"), envelope, 0600); err != nil {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+		}
+		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
+		if err != nil {
+			return stop(outcome, journal, planning, now, entryOf(current, step, position, id, instanceDir), err)
+		}
+		maxDuration := options.MaxDuration
+		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
+			maxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
+		}
+		source := &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration}
+		raw, replyErr := source.LastAssistant(ctx)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stopErr := session.Stop(stopCtx)
+		cancel()
+		where := entryOf(current, step, position, id, instanceDir)
+		if replyErr != nil {
+			return stop(outcome, journal, planning, now, where, replyErr)
+		}
+		if stopErr != nil {
+			return stop(outcome, journal, planning, now, where, stopErr)
+		}
+		object, err := reply.ExtractObject(raw)
+		if err != nil {
+			return stop(outcome, journal, planning, now, where, err)
+		}
+		records, rawHandoff, err := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)
+		if err != nil {
+			return stop(outcome, journal, planning, now, where, err)
+		}
+		handoff, err := parseHandoff(rawHandoff, resolveInRoots(runDir, planning.Cwd))
+		if err != nil {
+			return stop(outcome, journal, planning, now, where, err)
+		}
+		if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
+			return stop(outcome, journal, planning, now, where, err)
+		}
+		// This state's own evidence is part of the history the router reads.
+		for _, record := range records {
+			position.history = append(position.history, router.Evidence{Name: record.Name, Path: record.Artifact})
+		}
+
+		// The walk is decided here, from what this state actually produced, and
+		// the brief must address the phase that decision reaches. Both are
+		// checked before the step is recorded complete, so a step whose stated
+		// outcome and routing evidence disagree never counts as a visit.
+		decision := router.Decision{}
+		next := ""
+		if machineDocument.IsTerminal(current) {
+			if handoff != nil {
+				return stop(outcome, journal, planning, now, where,
+					fmt.Errorf("%w: terminal state %q leaves no handoff; there is no phase to address", ErrExecution, current))
+			}
+		} else {
+			decision, next, err = advance(machineDocument, position, current, position.history)
+			if err != nil {
+				return stop(outcome, journal, planning, now, where, err)
+			}
+			if err := checkHandoffTarget(handoff, next, machineDocument); err != nil {
+				return stop(outcome, journal, planning, now, where, err)
+			}
+			if next == decision.To {
+				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history}); err != nil {
+					return stop(outcome, journal, planning, now, where, err)
+				}
+			}
+		}
+		if err := journal.Append(Entry{
+			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+			FromState: where.FromState, ToState: current, Outcome: "completed",
+			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
+			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
+		}); err != nil {
+			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		position.visits[current]++
+		position.attempts[current]++
+		position.upstream = records
+		position.handoff = handoff
+		outcome.Steps = append(outcome.Steps, StepResult{
+			StepID: id, State: current, Agent: step.Agent, From: where.FromState, To: next,
+			Status: "completed", Evidence: records, InstanceRunDir: instanceDir,
+		})
+		if machineDocument.IsTerminal(current) {
+			outcome.Terminal = current
+			current = ""
+			break
+		}
+		reason := decision.Reason()
+		if next != decision.To {
+			// The declared edge was shut by the revision bound: the walk leaves for
+			// the declared exhaustion terminal, whose own preconditions this edge
+			// does not describe.
+			reason = fmt.Sprintf("state %q exhausted maxVisits=%d", current, machineDocument.MaxVisits)
+		}
+		if err := journal.Append(Entry{
+			RunID: planning.RunID, State: current, FromState: current, ToState: next,
+			Outcome: "routed", Reason: reason,
+			At: now().UTC().Format(time.RFC3339Nano),
+		}); err != nil {
+			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		current = next
+	}
+	return outcome, nil
+}
+
+// entryOf builds the journal identity of one visit.
+func entryOf(state string, step route.Step, position *walk, id, instanceDir string) Entry {
+	return Entry{
+		StepID: id, State: state, Agent: step.Agent,
+		FromState: "", ToState: state,
+		Visit:          position.attempts[state] + 1,
+		InstanceRunDir: instanceDir,
+	}
+}
+
+// visitID names one visit: the state, and which visit to it this is. A retried
+// or re-entered state never overwrites the visit before it.
+func visitID(state string, visit int) string {
+	return fmt.Sprintf("%s-%d", state, visit)
+}
+
+func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func() time.Time, where Entry, cause error) (*Outcome, error) {
+	reason := cause.Error()
+	if len(reason) > 4096 {
+		reason = reason[:4096]
+	}
+	where.RunID = planning.RunID
+	where.Outcome = "stopped"
+	where.Reason = reason
+	where.At = now().UTC().Format(time.RFC3339Nano)
+	if err := journal.Append(where); err != nil {
+		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
+	}
+	outcome.Stopped = where.StepID
+	if outcome.Stopped == "" {
+		outcome.Stopped = where.State
+	}
+	return outcome, fmt.Errorf("%w: state %s stopped: %v", ErrExecution, where.State, cause)
+}
+
+// Status reads the route and journal of one run without changing either.
+func Status(runDir string) (*Report, error) {
+	directory, err := filepath.Abs(runDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	planning, err := loadPlanning(directory)
+	if err != nil {
+		return nil, err
+	}
+	_, _, accepted, err := loadPlan(directory, filepath.Join(directory, "route.accepted.json"), planning)
+	if err != nil {
+		return nil, err
+	}
+	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	return &Report{RunID: planning.RunID, Route: accepted, Entries: journal.Entries()}, nil
+}
+
+func loadPlanning(runDir string) (planningRecord, error) {
+	var planning planningRecord
+	data, err := readBounded(filepath.Join(runDir, "planning.json"), maxPlanningRecordBytes)
+	if err != nil {
+		return planning, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := json.Unmarshal(data, &planning); err != nil {
+		return planning, fmt.Errorf("%w: planning receipt: %v", ErrExecution, err)
+	}
+	if planning.Version != 1 || planning.RunID == "" || planning.ConfigPath == "" || planning.MachinePath == "" || planning.Cwd == "" || planning.SassabyRoot == "" {
+		return planning, fmt.Errorf("%w: planning receipt is incomplete", ErrExecution)
+	}
+	return planning, nil
+}
+
+func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config, *machine.Machine, *route.Route, error) {
+	var data manifest
+	raw, err := readBounded(filepath.Join(runDir, "inputs.json"), maxPlanningRecordBytes)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: input manifest: %v", ErrExecution, err)
+	}
+	configuration, err := config.Load(planning.ConfigPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	machineDocument, err := machine.Load(planning.MachinePath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := verifyFrozen(data, "agents.authored.json", configuration.Raw()); err != nil {
+		return nil, nil, nil, err
+	}
+	projection, err := configuration.Projection()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := verifyFrozen(data, "agents.projection.json", projection); err != nil {
+		return nil, nil, nil, err
+	}
+	machineBytes, err := os.ReadFile(machineDocument.Path)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := verifyFrozen(data, "machine.json", machineBytes); err != nil {
+		return nil, nil, nil, err
+	}
+	prompt, err := os.ReadFile(filepath.Join(runDir, "prompt.txt"))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt)})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	return configuration, machineDocument, accepted, nil
+}
+
+func verifyFrozen(data manifest, name string, current []byte) error {
+	sum := sha256.Sum256(current)
+	digest := hex.EncodeToString(sum[:])
+	for _, input := range data.Inputs {
+		if input.Name != name {
+			continue
+		}
+		if input.SHA256 != digest {
+			return fmt.Errorf("%w: %s changed since planning (recorded %s, now %s)", ErrExecution, name, input.SHA256, digest)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: the plan records no %s", ErrExecution, name)
+}
+
+func defaultName(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}

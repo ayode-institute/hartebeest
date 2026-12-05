@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "role": "route-planner",
+  "sources": [
+    {
+      "id": "packet",
+      "root": ".",
+      "dirty": false
+    }
+  ],
+  "entrypoints": [
+    "role"
+  ],
+  "order": [
+    "role",
+    "preconditions.md",
+    "postconditions.md",
+    "invariants.md",
+    "skill"
+  ],
+  "files": [
+    {
+      "id": "role",
+      "source": "packet",
+      "path": "role.md",
+      "sha256": "4e996e7cfe136058bbb650e934b47f91c00187f5ad0fb4f260be5dc4695d3970"
+    },
+    {
+      "id": "preconditions.md",
+      "source": "packet",
+      "path": "preconditions.md",
+      "sha256": "cf135c11aaba26ef1afde1d7e5047b47c4efc4b5333298b6e20578e35c358ce0"
+    },
+    {
+      "id": "postconditions.md",
+      "source": "packet",
+      "path": "postconditions.md",
+      "sha256": "3f623f37f25c7a68f4f1ec7df681bb50f3ee19704e0971815dbe7a605dd310f1"
+    },
+    {
+      "id": "invariants.md",
+      "source": "packet",
+      "path": "invariants.md",
+      "sha256": "df6a78a15a330c265e1eb7d1a9ae5b84e3d1625fcdf8b12d96e97dce1fe46800"
+    },
+    {
+      "id": "skill",
+      "source": "packet",
+      "path": "skills/route-planning/SKILL.md",
+      "sha256": "68882777ba6038330c17e2d04a7aedd95756d0e5b34fa418c08e33d7afd4c0b6"
+    }
+  ],
+  "references": [
+    {
+      "from": "role",
+      "to": "preconditions.md"
+    },
+    {
+      "from": "role",
+      "to": "postconditions.md"
+    },
+    {
+      "from": "role",
+      "to": "invariants.md"
+    },
+    {
+      "from": "role",
+      "to": "skill"
+    }
+  ]
+}

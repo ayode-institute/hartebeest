@@ -1,0 +1,560 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package planner runs one planning session: it freezes the inputs, composes
+// the planning prompt, launches the special planner agent through Klipspringer,
+// captures its reply, and validates that reply against the declared machine.
+//
+// A refused route is a first-class result, not an error: it is recorded with
+// the rule and the offending step, and it never starts a step.
+package planner
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/config"
+	"github.com/ayode-institute/hartebeest/internal/klipspringer"
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/reply"
+	"github.com/ayode-institute/hartebeest/internal/request"
+	"github.com/ayode-institute/hartebeest/internal/route"
+	"github.com/ayode-institute/hartebeest/internal/run"
+)
+
+// ErrPlanner classifies a planning run that could not produce a verdict.
+var ErrPlanner = errors.New("planning refused")
+
+// maxPromptBytes bounds the composed planning prompt; Klipspringer reads a
+// prompt file of at most 8 MiB.
+const maxPromptBytes = 8 << 20
+
+// DefaultReadyTimeout is the startup budget a plan invocation uses when the
+// caller does not set one.
+const DefaultReadyTimeout = klipspringer.DefaultReadyTimeout
+
+// DefaultIdleTimeout is the reply budget a plan invocation uses when the caller
+// does not set one.
+const DefaultIdleTimeout = reply.DefaultIdleTimeout
+
+// ReplySource is the reply reader a planning run uses; a test supplies its own.
+type ReplySource = reply.Source
+
+// ExtractObject returns exactly one JSON object from a planner reply.
+func ExtractObject(data []byte) ([]byte, error) { return reply.ExtractObject(data) }
+
+var (
+	rulePattern  = regexp.MustCompile(`\bR[1-9]\b`)
+	stepPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`step "([^"]+)"`),
+		regexp.MustCompile(`state "([^"]+)"`),
+		regexp.MustCompile(`step (\d+)`),
+	}
+)
+
+// Options is one planning run. Every path is absolute except the binary names,
+// which may be resolved on PATH.
+type Options struct {
+	ConfigPath  string
+	MachinePath string
+	Cwd         string
+	StateRoot   string
+	SassabyRoot string
+	Prompt      string
+	Context     string
+	Report      string
+
+	Klipspringer string
+	OpenCode     string
+	Blesbok      string
+	ProviderID   string
+
+	ReadyTimeout time.Duration
+	IdleTimeout  time.Duration
+	MaxDuration  time.Duration
+
+	Env      []string
+	Password string
+	Reply    ReplySource
+
+	Now func() time.Time
+}
+
+// Outcome is the result of one planning run. Exactly one of Route and Refusal
+// is set; both are recorded in RunDir.
+type Outcome struct {
+	RunDir      string
+	RoutePath   string
+	Route       *route.Route
+	RefusalPath string
+	Refusal     *Refusal
+}
+
+// Refusal records why a reply was not accepted as a route.
+type Refusal struct {
+	Version     int    `json:"version"`
+	Kind        string `json:"kind"`
+	Rule        string `json:"rule,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Message     string `json:"message"`
+	ReplyPath   string `json:"reply,omitempty"`
+	ReplySHA256 string `json:"replySha256,omitempty"`
+	ReplyBytes  int64  `json:"replyBytes,omitempty"`
+	At          string `json:"at"`
+}
+
+type planningRecord struct {
+	Version             int    `json:"version"`
+	RunID               string `json:"runId"`
+	StartedAt           string `json:"startedAt"`
+	CompletedAt         string `json:"completedAt"`
+	Endpoint            string `json:"endpoint"`
+	SessionID           string `json:"sessionId"`
+	ConfigPath          string `json:"configPath"`
+	MachinePath         string `json:"machinePath"`
+	Cwd                 string `json:"cwd"`
+	StateRoot           string `json:"stateRoot"`
+	Report              string `json:"report,omitempty"`
+	SassabyRoot         string `json:"sassabyRoot"`
+	PlannerAgent        string `json:"plannerAgent"`
+	ConfigurationSHA256 string `json:"configurationSha256"`
+	ProjectionSHA256    string `json:"projectionSha256"`
+	CatalogSHA256       string `json:"catalogSha256"`
+	MachineSHA256       string `json:"machineSha256"`
+	PromptSHA256        string `json:"promptSha256"`
+	Context             string `json:"context,omitempty"`
+	ReplySHA256         string `json:"replySha256"`
+	RouteSHA256         string `json:"routeSha256"`
+	MaxDurationSeconds  int64  `json:"maxDurationSeconds,omitempty"`
+}
+
+// Plan executes one planning run. A route refusal is returned in Outcome with a
+// nil error; every other failure returns an error and a recorded failure.json.
+func Plan(ctx context.Context, options Options) (*Outcome, error) {
+	if err := validate(options); err != nil {
+		return nil, err
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	started := now().UTC()
+	configuration, err := config.Load(options.ConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	machineDocument, err := machine.Load(options.MachinePath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	plannerAgent := configuration.RoutePlannerAgent()
+	plannerPacket, ok := configuration.Packet(plannerAgent)
+	if !ok {
+		return nil, fmt.Errorf("%w: the special agent %q has no packet", ErrPlanner, plannerAgent)
+	}
+	projection, err := configuration.Projection()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	catalogBytes, err := readBounded(configuration.CatalogPath())
+	if err != nil {
+		return nil, err
+	}
+	machineBytes, err := readBounded(machineDocument.Path)
+	if err != nil {
+		return nil, err
+	}
+	packetBytes, err := readBounded(plannerPacket.ManifestPath())
+	if err != nil {
+		return nil, err
+	}
+	prompt := []byte(options.Prompt)
+	data, err := request.Parse([]byte(options.Context))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	composed := composePrompt(options.Prompt, data, machineBytes, catalogBytes, machineDocument)
+	if len(composed) > maxPromptBytes {
+		return nil, fmt.Errorf("%w: the composed prompt is %d bytes; the limit is %d", ErrPlanner, len(composed), maxPromptBytes)
+	}
+	directory, err := run.Create(options.StateRoot, options.Cwd)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	record := func(name string, data []byte) (run.Input, error) {
+		input, err := directory.Write(name, data)
+		if err != nil {
+			return run.Input{}, fmt.Errorf("%w: %v", ErrPlanner, err)
+		}
+		return input, nil
+	}
+	authored, err := record("agents.authored.json", configuration.Raw())
+	if err != nil {
+		return nil, err
+	}
+	projected, err := record("agents.projection.json", projection)
+	if err != nil {
+		return nil, err
+	}
+	catalog, err := record("catalog.json", catalogBytes)
+	if err != nil {
+		return nil, err
+	}
+	machineInput, err := record("machine.json", machineBytes)
+	if err != nil {
+		return nil, err
+	}
+	promptInput, err := record("prompt.txt", prompt)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = record("planner.packet.json", packetBytes); err != nil {
+		return nil, err
+	}
+	if _, err = record("planning.prompt", composed); err != nil {
+		return nil, err
+	}
+
+	state := filepath.Join(options.StateRoot, "klipspringer")
+	if err := os.MkdirAll(state, 0700); err != nil {
+		return nil, fmt.Errorf("%w: klipspringer state root: %v", ErrPlanner, err)
+	}
+	password := options.Password
+	if password == "" {
+		password = klipspringer.RandomSecret()
+	}
+	if password == "" {
+		return nil, fmt.Errorf("%w: could not generate a session secret", ErrPlanner)
+	}
+	launch := klipspringer.Options{
+		Binary:           defaultName(options.Klipspringer, "klipspringer"),
+		ConfigPath:       filepath.Join(directory.Path(), "agents.projection.json"),
+		InstructionsPath: plannerPacket.ManifestPath(),
+		StateRoot:        state,
+		SassabyRoot:      options.SassabyRoot,
+		Cwd:              options.Cwd,
+		ReadyFile:        filepath.Join(directory.Path(), "ready.json"),
+		PromptFile:       filepath.Join(directory.Path(), "planning.prompt"),
+		Report:           options.Report,
+		OpenCode:         options.OpenCode,
+		Blesbok:          options.Blesbok,
+		ProviderID:       options.ProviderID,
+		LogPath:          filepath.Join(directory.Path(), "launch.log"),
+		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
+		ReadyTimeout:     options.ReadyTimeout,
+	}
+	envelope, err := klipspringer.Encode(launch)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	if _, err = record("launch.json", envelope); err != nil {
+		return nil, err
+	}
+	session, err := klipspringer.Launch(ctx, launch, filepath.Join(directory.Path(), "launch.json"))
+	if err != nil {
+		return nil, failure(directory, "launch", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = session.Stop(stopCtx)
+	}()
+
+	source := options.Reply
+	if source == nil {
+		source = &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: options.MaxDuration}
+	}
+	reply, err := source.LastAssistant(ctx)
+	if err != nil {
+		return nil, failure(directory, "planner-reply", err)
+	}
+	replyInput, err := record("reply.raw", reply)
+	if err != nil {
+		return nil, err
+	}
+	object, err := ExtractObject(reply)
+	if err != nil {
+		return refusal(directory, "malformed-reply", "", "", err.Error(), replyInput, now)
+	}
+	if _, err = record("reply.json", object); err != nil {
+		return nil, err
+	}
+	if reason, refused := plannerRefusal(object); refused {
+		return refusal(directory, "planner-refused", "", "", reason, replyInput, now)
+	}
+	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt})
+	if err != nil {
+		rule, step := refusalLocation(err.Error())
+		return refusal(directory, "route-refused", rule, step, err.Error(), replyInput, now)
+	}
+	accepted, err := record("route.accepted.json", object)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = directory.WriteJSON("planning.json", planningRecord{
+		Version:             1,
+		RunID:               directory.ID(),
+		StartedAt:           started.Format(time.RFC3339Nano),
+		CompletedAt:         now().UTC().Format(time.RFC3339Nano),
+		Endpoint:            session.URL,
+		SessionID:           session.SessionID,
+		ConfigPath:          configuration.Path(),
+		MachinePath:         machineDocument.Path,
+		Cwd:                 options.Cwd,
+		StateRoot:           options.StateRoot,
+		Report:              options.Report,
+		SassabyRoot:         options.SassabyRoot,
+		PlannerAgent:        plannerAgent,
+		ConfigurationSHA256: authored.SHA256,
+		ProjectionSHA256:    projected.SHA256,
+		CatalogSHA256:       catalog.SHA256,
+		MachineSHA256:       machineInput.SHA256,
+		PromptSHA256:        promptInput.SHA256,
+		Context:             options.Context,
+		ReplySHA256:         replyInput.SHA256,
+		RouteSHA256:         accepted.SHA256,
+		MaxDurationSeconds:  int64(options.MaxDuration / time.Second),
+	}); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	if err = directory.WriteManifest(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	return &Outcome{RunDir: directory.Path(), RoutePath: filepath.Join(directory.Path(), "route.accepted.json"), Route: parsed}, nil
+}
+
+func refusal(directory *run.Dir, kind, rule, step, message string, reply run.Input, now func() time.Time) (*Outcome, error) {
+	recorded := Refusal{
+		Version:     1,
+		Kind:        kind,
+		Rule:        rule,
+		Step:        step,
+		Message:     message,
+		ReplyPath:   reply.Name,
+		ReplySHA256: reply.SHA256,
+		ReplyBytes:  reply.Bytes,
+		At:          now().UTC().Format(time.RFC3339Nano),
+	}
+	if _, err := directory.WriteJSON("refusal.json", recorded); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	if err := directory.WriteManifest(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	return &Outcome{RunDir: directory.Path(), RefusalPath: filepath.Join(directory.Path(), "refusal.json"), Refusal: &recorded}, nil
+}
+
+func failure(directory *run.Dir, kind string, cause error) error {
+	recorded := map[string]any{"version": 1, "kind": kind, "message": cause.Error(), "at": time.Now().UTC().Format(time.RFC3339Nano)}
+	_, _ = directory.WriteJSON("failure.json", recorded)
+	_ = directory.WriteManifest()
+	return fmt.Errorf("%w: %v", ErrPlanner, cause)
+}
+
+func refusalLocation(message string) (string, string) {
+	rule := rulePattern.FindString(message)
+	step := ""
+	for _, pattern := range stepPatterns {
+		if match := pattern.FindStringSubmatch(message); len(match) == 2 {
+			step = match[1]
+			break
+		}
+	}
+	return rule, step
+}
+
+func validate(options Options) error {
+	for name, value := range map[string]string{
+		"config":       options.ConfigPath,
+		"machine":      options.MachinePath,
+		"cwd":          options.Cwd,
+		"state-root":   options.StateRoot,
+		"sassaby-root": options.SassabyRoot,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%w: %s is required", ErrPlanner, name)
+		}
+	}
+	for name, value := range map[string]string{
+		"cwd":          options.Cwd,
+		"state-root":   options.StateRoot,
+		"sassaby-root": options.SassabyRoot,
+	} {
+		if !filepath.IsAbs(value) {
+			return fmt.Errorf("%w: %s must be an absolute path", ErrPlanner, name)
+		}
+	}
+	if strings.TrimSpace(options.Prompt) == "" {
+		return fmt.Errorf("%w: an operator prompt is required", ErrPlanner)
+	}
+	if options.IdleTimeout < 0 || options.ReadyTimeout < 0 {
+		return fmt.Errorf("%w: timeouts cannot be negative", ErrPlanner)
+	}
+	return nil
+}
+
+func readBounded(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrPlanner, path)
+	}
+	if info.Size() > run.MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes; the limit is %d", ErrPlanner, path, info.Size(), run.MaxArtifactBytes)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	return data, nil
+}
+
+func defaultName(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
+}
+
+// composePrompt is the exact input the planner receives: the operator prompt
+// verbatim, the machine and the catalog, the route contract, and one rule about
+// the answer's shape.
+func composePrompt(operator string, data request.Data, machineBytes, catalogBytes []byte, document *machine.Machine) []byte {
+	var builder strings.Builder
+	// The operator prompt is labelled, because R8 requires the route to quote it
+	// byte for byte and a planner that cannot find its boundaries refuses rather
+	// than guess. Three live planning runs refused for exactly that reason.
+	sum := sha256.Sum256([]byte(operator))
+	fmt.Fprintf(&builder, "## Operator prompt (exactly %d bytes, sha256 %x)\n\n", len(operator), sum)
+	builder.WriteString(operator)
+	builder.WriteString("\n\n<!-- end of operator prompt; copy the %d bytes above verbatim -->\n\n---\n\n")
+	if background := strings.TrimSpace(data.Background); background != "" {
+		builder.WriteString("## Background (read once)\n\n")
+		builder.WriteString(background)
+		builder.WriteString("\n\n")
+	}
+	if facts := strings.TrimSpace(data.Facts); facts != "" {
+		builder.WriteString("## Request facts\n\n")
+		builder.WriteString(facts)
+		builder.WriteString("\n\n")
+	}
+	builder.WriteString("You plan exactly one route through the state machine below for the operator prompt above. ")
+	builder.WriteString("You never execute a step: every step names the agent that will act in it. ")
+	builder.WriteString("You do not decide the path. The machine owns the edges and the condition under which each may fire, ")
+	builder.WriteString("and the runtime takes exactly one edge after each state, chosen from the evidence that state actually produced. ")
+	builder.WriteString("Your route names the states in scope, the agent and objective for each, and acknowledges every edge among them. ")
+	builder.WriteString("Dropping an edge is how a route would silently disband a gate, so it is refused; inventing one is refused too. ")
+	builder.WriteString("Do not verify a step agent's preconditions or the contents of its packet: the step's own instance enforces them when it runs.\n\n")
+	builder.WriteString("## State machine\n\n```json\n")
+	builder.Write(machineBytes)
+	builder.WriteString("\n```\n\n")
+	builder.WriteString("## Edges, as the machine declares them\n\n")
+	for _, name := range sortedStateNames(document) {
+		state := document.States[name]
+		for _, edge := range state.Next {
+			fmt.Fprintf(&builder, "- %s -> %s", name, edge.To)
+			if len(edge.When) == 0 {
+				builder.WriteString(" (unconditional)")
+			} else {
+				builder.WriteString(" when ")
+				builder.WriteString(renderGuards(edge.When))
+			}
+			if len(edge.Requires) > 0 {
+				conditions := make([]string, 0, len(edge.Requires))
+				for _, requirement := range edge.Requires {
+					conditions = append(conditions, requirement.Condition+" ("+requirement.Check+")")
+				}
+				builder.WriteString("; entering it requires ")
+				builder.WriteString(strings.Join(conditions, ", "))
+			}
+			builder.WriteString("\n")
+		}
+	}
+	builder.WriteString("\n## Capability catalog\n\n```json\n")
+	builder.Write(catalogBytes)
+	builder.WriteString("\n```\n\n")
+	builder.WriteString("## Route schema\n\n")
+	builder.WriteString("Return exactly one JSON object with these members and no others:\n\n")
+	builder.WriteString("```json\n{\n  \"version\": 2,\n  \"prompt\": \"<the text under ## Operator prompt, byte for byte, without that heading>\",\n")
+	builder.WriteString("  \"machine\": {\"id\": \"<machine id>\", \"version\": <machine version>, \"sha256\": \"<machine digest>\"},\n")
+	builder.WriteString("  \"entry\": \"<the machine's start state>\",\n")
+	builder.WriteString("  \"steps\": {\"<state>\": {\"agent\": \"<an agent the state admits>\", \"objective\": \"<what a visit to this state achieves>\"}},\n")
+	builder.WriteString("  \"edges\": [\"<from>-><to>\"],\n")
+	builder.WriteString("  \"terminal\": [\"<terminal states the walk may end in>\"],\n")
+	builder.WriteString("  \"rationale\": \"<one short paragraph>\"\n}\n```\n\n")
+	fmt.Fprintf(&builder, "The machine is %q version %d with digest %s; the route's machine member must equal it exactly.\n\n", document.ID, document.Version, document.Digest)
+	builder.WriteString("Rules, all enforced:\n")
+	builder.WriteString("- R1: version is 2 and no member outside the schema appears. A list of steps is no longer a route.\n")
+	builder.WriteString("- R3: entry is the machine's start state, every state in steps is declared by the machine, and every state reachable from entry through the machine's edges has a step.\n")
+	builder.WriteString("- R4: each state's agent is admitted by that state, is defined by the configuration, is not the special planner agent, and each objective is non-empty.\n")
+	builder.WriteString("- R5: edges acknowledges exactly the machine's edges among the states in steps, written \"<from>-><to>\" — not fewer, not more.\n")
+	builder.WriteString("- R6: terminal names machine terminal states, and at least one is reachable from entry.\n")
+	fmt.Fprintf(&builder, "- R7: the runtime allows at most %d visit(s) of any one state.\n", document.MaxVisits)
+	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
+	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n\n")
+	builder.WriteString("Answer with exactly one JSON object and nothing else: no prose, no code fence, no second object.\n\n")
+	builder.WriteString("If no legal route exists for the prompt, refuse instead and return exactly:\n\n")
+	builder.WriteString("```json\n{\"version\": 1, \"refusal\": \"<one sentence naming what is missing>\"}\n```")
+	return []byte(builder.String())
+}
+
+// sortedStateNames lists the machine's states in a stable order.
+func sortedStateNames(document *machine.Machine) []string {
+	names := make([]string, 0, len(document.States))
+	for name := range document.States {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// renderGuards states an edge's condition in words.
+func renderGuards(guards []machine.Guard) string {
+	parts := make([]string, 0, len(guards))
+	for _, guard := range guards {
+		if len(guard.Equals) > 0 {
+			parts = append(parts, fmt.Sprintf("%s.%s equals %s", guard.Evidence, guard.Field, strings.TrimSpace(string(guard.Equals))))
+			continue
+		}
+		values := make([]string, 0, len(guard.In))
+		for _, value := range guard.In {
+			values = append(values, strings.TrimSpace(string(value)))
+		}
+		parts = append(parts, fmt.Sprintf("%s.%s is one of [%s]", guard.Evidence, guard.Field, strings.Join(values, ", ")))
+	}
+	return strings.Join(parts, " and ")
+}
+
+// plannerRefusal recognizes the declared refusal shape. A reply that is neither
+// a route nor this refusal is refused by route validation, never interpreted.
+func plannerRefusal(object []byte) (string, bool) {
+	var refusal struct {
+		Version int    `json:"version"`
+		Refusal string `json:"refusal"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(object))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&refusal); err != nil {
+		return "", false
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	if refusal.Version != 1 || strings.TrimSpace(refusal.Refusal) == "" {
+		return "", false
+	}
+	return refusal.Refusal, true
+}

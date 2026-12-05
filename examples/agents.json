@@ -1,0 +1,63 @@
+{
+  "providers": {
+    "example": {
+      "api": "chat-completions",
+      "base_url": "https://provider.example/v1",
+      "api_key_env": "EXAMPLE_PROVIDER_API_KEY",
+      "models": {
+        "default": {
+          "id": "replace-with-your-model",
+          "context_window_tokens": 131072
+        }
+      }
+    }
+  },
+  "agents": {
+    "router": {
+      "selection": "preferred",
+      "choices": [
+        {
+          "provider": "example",
+          "model": "default"
+        }
+      ]
+    },
+    "implementer": {
+      "selection": "preferred",
+      "choices": [
+        {
+          "provider": "example",
+          "model": "default"
+        }
+      ]
+    },
+    "route-planner": {
+      "selection": "preferred",
+      "choices": [
+        {
+          "provider": "example",
+          "model": "default"
+        }
+      ]
+    }
+  },
+  "special-agents": {
+    "route-planner": {
+      "agent": "route-planner"
+    }
+  },
+  "instructions": {
+    "router": {
+      "packet": "roles/router"
+    },
+    "implementer": {
+      "packet": "roles/implementer"
+    },
+    "route-planner": {
+      "packet": "roles/route-planner"
+    }
+  },
+  "capabilities": {
+    "catalog": "catalog.json"
+  }
+}

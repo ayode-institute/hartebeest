@@ -1,0 +1,52 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Command fakeklipspringer is the loopback Klipspringer fixture: it reads the
+// run-config envelope, writes a ready file naming the test server as its
+// endpoint, and stays alive until it is signalled. It performs no inference.
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	envelope := ""
+	arguments := os.Args[1:]
+	for index := 0; index < len(arguments); index++ {
+		if arguments[index] == "--run-config" && index+1 < len(arguments) {
+			envelope = arguments[index+1]
+		}
+	}
+	raw, err := os.ReadFile(envelope)
+	if err != nil {
+		os.Exit(2)
+	}
+	var document struct {
+		Options map[string]string `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		os.Exit(3)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"url":           os.Getenv("FAKE_URL"),
+		"sessionID":     "ses_fixture",
+		"runDir":        os.Getenv("FAKE_RUN_DIR"),
+		"configuration": map[string]any{},
+	})
+	if err != nil {
+		os.Exit(4)
+	}
+	if err := os.WriteFile(document.Options["ready-file"], append(payload, '\n'), 0600); err != nil {
+		os.Exit(5)
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
+	<-signals
+}

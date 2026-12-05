@@ -1,0 +1,60 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Hartebeest contributor instructions
+
+Read README.md and docs/design.md. This is an independent public MIT project.
+Keep private configuration, credentials, instruction snapshots and execution
+records outside Git; examples and tests use generic names and synthetic values.
+
+Hartebeest plans a route and sequences the steps; it does not own a model call, a
+session or a session's evidence. Klipspringer owns execution and evidence, Blesbok
+owns provider routing. Consume Klipspringer as a program through its CLI and ready
+file — never import its `internal/` packages, and never re-implement Blesbok's
+provider or selection semantics.
+
+**One agent, one role definition.** A special agent reads the whole capability
+catalog; an ordinary agent reads exactly one packet, its own. That split is
+enforced by exact coverage, manifest role binding and directory containment, and it
+is the point of the design: never widen it for convenience, never hand a step
+another role's packet, and never inline instruction contents into the configuration.
+Instruction material stays in packets that a generator produced; Hartebeest reads
+them and refuses them, and never writes a manifest or computes a closure.
+
+**Every role carries a contract.** One mission line in `role.md`, plus
+`preconditions.md`, `postconditions.md` and `invariants.md` beside it. The mission is
+derived from `role.md`, never duplicated; the packet declares the triple or none of
+it; the catalog must carry the same bytes. A role whose preconditions cannot be met
+is refused at plan time, and a step whose postconditions cannot be shown is never
+advanced. Keep the sixteen missions disjoint — if a mission needs a sentence with "and also",
+it is two roles or a machine state.
+
+History, advice and guidance are three separate products and three separate roles:
+the archivist records what happened, the advisor recommends what to change, the
+curator keeps what must survive. A role that both records and recommends has
+lost the evidence it is recommending from.
+
+The catalog is derived, so it must be rebuilt when a role changes. `make check`
+fails when the committed catalog and the role tree disagree — that is the check
+working, not a flaky gate.
+
+The `agents` object in the configuration stays byte-identical to Blesbok's schema;
+Hartebeest's own nodes are removed by the launch projection.
+
+Add no workflow knowledge to this repository: role names, skill paths and delivery
+phases arrive through the configuration document and the state machine. A change
+that hardcodes one repository's process is a defect, not a convenience.
+
+Keep every refusal in docs/design.md implemented and tested, and keep its rule
+number and the test name in agreement. The configuration document's accepted bytes
+are authoritative for a run; never re-read a file that has already been validated.
+Treat the route-planner's reply as untrusted data: strict decode, bounded size,
+validated against the machine, and never interpolated into shell text.
+
+Run `make check` before proposing a change. Tests must use no paid inference and no
+network; a test that needs an agent session constructs a loopback fixture.

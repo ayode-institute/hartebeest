@@ -1,0 +1,400 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package config loads and validates a Hartebeest configuration document.
+//
+// A Hartebeest configuration is a Blesbok/Klipspringer agents.json document with
+// three Hartebeest-owned top-level nodes declared beside "providers" and
+// "agents":
+//
+//	special-agents  the ordinary agent that fills a special role (route-planner,
+//	                which plans across the whole fleet and therefore reads the
+//	                entire capability catalog)
+//	instructions    one packet per ordinary agent: the single role definition
+//	                that agent is allowed to launch with
+//	capabilities    the catalog path the special agents read
+//
+// Nothing is inlined. Contents live in packets and in the derived catalog, and
+// every reference is checked before a process starts: a special agent's agent
+// name must exist, every instruction entry must belong to a defined agent and
+// declare that agent as its role, and the catalog must have been built from the
+// same role definitions the packets carry.
+//
+// Provider and model semantics remain Blesbok's authority. This package checks
+// the facts Hartebeest depends on and refuses everything else loudly.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ayode-institute/hartebeest/internal/catalog"
+	"github.com/ayode-institute/hartebeest/internal/packet"
+)
+
+// ErrConfig classifies every document Hartebeest refuses, so a caller can
+// report a load failure without inspecting the message.
+var ErrConfig = errors.New("configuration refused")
+
+// RoutePlanner is the special role that plans a route through the state machine.
+const RoutePlanner = "route-planner"
+
+// MaxDocumentBytes bounds the configuration document Hartebeest will read.
+const MaxDocumentBytes = 8 << 20
+
+// knownSpecialAgents is closed on purpose. A misspelled or not-yet-supported
+// special role is refused rather than ignored, because a configuration that
+// silently loses its planner would look identical to one that has none.
+var knownSpecialAgents = map[string]bool{RoutePlanner: true}
+
+// SpecialAgent names the ordinary agent that fills a special role.
+type SpecialAgent struct {
+	Agent string `json:"agent"`
+}
+
+// InstructionRef names one agent's packet directory.
+type InstructionRef struct {
+	Packet string `json:"packet"`
+}
+
+// CapabilitiesRef names the catalog the special agents read.
+type CapabilitiesRef struct {
+	Catalog string `json:"catalog"`
+}
+
+// document is the accepted shape. Decoding is strict, so an unknown top-level
+// node is refused instead of being dropped.
+type document struct {
+	Providers     map[string]json.RawMessage `json:"providers"`
+	Agents        map[string]json.RawMessage `json:"agents"`
+	SpecialAgents map[string]json.RawMessage `json:"special-agents"`
+	Instructions  map[string]json.RawMessage `json:"instructions"`
+	Capabilities  json.RawMessage            `json:"capabilities"`
+}
+
+// Config is a validated configuration document. Load additionally resolves and
+// checks every referenced packet and the catalog; Parse stops at the document.
+type Config struct {
+	path    string
+	raw     []byte
+	agents  []string
+	special map[string]SpecialAgent
+
+	// Declared by the document, resolved relative to it by Load.
+	instructionDirs map[string]string
+	catalogPath     string
+	catalogFile     string
+
+	packets map[string]*packet.Packet
+	catalog *catalog.Catalog
+}
+
+func refuse(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrConfig, fmt.Sprintf(format, args...))
+}
+
+// Parse validates one configuration document without touching the filesystem.
+// The returned Config retains the exact accepted bytes, because a launch must
+// consume the same document that was validated. Packet and catalog accessors
+// report absence until Load has resolved them.
+func Parse(raw []byte) (*Config, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, refuse("configuration is empty")
+	}
+	if len(raw) > MaxDocumentBytes {
+		return nil, refuse("configuration exceeds %d bytes", MaxDocumentBytes)
+	}
+	var doc document
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, refuse("configuration is not a valid document: %v", err)
+	}
+	if err := expectEndOfDocument(decoder); err != nil {
+		return nil, err
+	}
+	if len(doc.Providers) == 0 {
+		return nil, refuse(`configuration must define at least one provider under "providers"`)
+	}
+	if len(doc.Agents) == 0 {
+		return nil, refuse(`configuration must define at least one agent under "agents"`)
+	}
+	special, err := parseSpecialAgents(doc.SpecialAgents, doc.Agents)
+	if err != nil {
+		return nil, err
+	}
+	instructions, err := parseInstructions(doc.Instructions, doc.Agents)
+	if err != nil {
+		return nil, err
+	}
+	catalogPath, err := parseCapabilities(doc.Capabilities)
+	if err != nil {
+		return nil, err
+	}
+	return &Config{
+		raw:             append([]byte(nil), raw...),
+		agents:          sortedKeys(doc.Agents),
+		special:         special,
+		instructionDirs: instructions,
+		catalogPath:     catalogPath,
+	}, nil
+}
+
+// Load reads, validates and resolves the configuration document at path. Every
+// referenced packet is loaded and checked, and the catalog must match them.
+func Load(path string) (*Config, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, refuse("configuration path is required")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, refuse("cannot read configuration %q: %v", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, refuse("configuration %q is not a regular file", path)
+	}
+	if info.Size() > MaxDocumentBytes {
+		return nil, refuse("configuration %q exceeds %d bytes", path, MaxDocumentBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, refuse("cannot read configuration %q: %v", path, err)
+	}
+	cfg, err := Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, refuse("configuration %q: %v", path, err)
+	}
+	cfg.path = path
+	if err := cfg.resolve(filepath.Dir(absolute)); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// resolve loads every artifact the document references. References are relative
+// to the configuration file, which is the only place a path is written down.
+func (c *Config) resolve(base string) error {
+	c.packets = make(map[string]*packet.Packet, len(c.agents))
+	roles := make(map[string]string, len(c.agents))
+	contracts := make(map[string]map[string]string, len(c.agents))
+	for _, agent := range c.agents {
+		dir := resolvePath(base, c.instructionDirs[agent])
+		p, err := packet.Load(dir)
+		if err != nil {
+			return fmt.Errorf("%w: instructions.%s: %w", ErrConfig, agent, err)
+		}
+		if p.Role() != agent {
+			return refuse("instructions.%s declares packet role %q; an agent may launch only its own role definition",
+				agent, p.Role())
+		}
+		digest, ok := p.RoleDigest()
+		if !ok {
+			return refuse("instructions.%s: packet does not declare %s", agent, packet.RoleFile)
+		}
+		c.packets[agent] = p
+		roles[agent] = digest
+
+		// The role contract travels with the packet. All three files or none:
+		// preconditions without postconditions would let a step begin with no
+		// defined end.
+		contract := make(map[string]string, len(packet.ContractFiles))
+		var missing []string
+		for _, file := range packet.ContractFiles {
+			if declared, ok := p.Digest(file); ok {
+				contract[file] = declared
+			} else {
+				missing = append(missing, file)
+			}
+		}
+		if len(missing) > 0 && len(missing) < len(packet.ContractFiles) {
+			return refuse("instructions.%s: the role contract is all of %s or none; missing %s",
+				agent, strings.Join(packet.ContractFiles, ", "), strings.Join(missing, ", "))
+		}
+		if len(missing) == 0 {
+			contracts[agent] = contract
+		}
+	}
+	cat, err := catalog.Load(resolvePath(base, c.catalogPath))
+	if err != nil {
+		return fmt.Errorf("%w: capabilities: %w", ErrConfig, err)
+	}
+	if err := cat.Verify(roles); err != nil {
+		return fmt.Errorf("%w: capabilities: %w", ErrConfig, err)
+	}
+	if err := cat.VerifyContract(contracts); err != nil {
+		return fmt.Errorf("%w: capabilities: %w", ErrConfig, err)
+	}
+	c.catalog = cat
+	c.catalogFile = resolvePath(base, c.catalogPath)
+	return nil
+}
+
+func resolvePath(base, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(base, path)
+}
+
+func parseSpecialAgents(raw map[string]json.RawMessage, agents map[string]json.RawMessage) (map[string]SpecialAgent, error) {
+	if raw == nil {
+		return nil, refuse(`configuration must define "special-agents" with a "%s" entry`, RoutePlanner)
+	}
+	if len(raw) == 0 {
+		return nil, refuse(`"special-agents" must name at least one special agent; "%s" is required`, RoutePlanner)
+	}
+	parsed := map[string]SpecialAgent{}
+	for _, name := range sortedKeys(raw) {
+		if !knownSpecialAgents[name] {
+			return nil, refuse("unknown special agent %q under \"special-agents\"; known: %s", name, strings.Join(sortedKeys(knownSpecialAgents), ", "))
+		}
+		if len(raw[name]) == 0 || bytes.Equal(bytes.TrimSpace(raw[name]), []byte("null")) {
+			return nil, refuse(`special agent %q must be an object naming an "agent"`, name)
+		}
+		var special SpecialAgent
+		if err := strictDecode(raw[name], &special); err != nil {
+			return nil, refuse("special agent %q is not a valid document: %v", name, err)
+		}
+		if strings.TrimSpace(special.Agent) == "" {
+			return nil, refuse(`special agent %q must name an agent in "agent"`, name)
+		}
+		if _, ok := agents[special.Agent]; !ok {
+			return nil, refuse(`special agent %q names agent %q, which "agents" does not define; defined agents: %s`,
+				name, special.Agent, strings.Join(sortedKeys(agents), ", "))
+		}
+		parsed[name] = special
+	}
+	if _, ok := parsed[RoutePlanner]; !ok {
+		return nil, refuse(`"special-agents" must define "%s"`, RoutePlanner)
+	}
+	return parsed, nil
+}
+
+// parseInstructions enforces one role definition per agent: every listed agent
+// must have a packet, and no packet may be filed under an undefined agent.
+func parseInstructions(raw map[string]json.RawMessage, agents map[string]json.RawMessage) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, refuse(`"instructions" must give every agent its own packet under "instructions"`)
+	}
+	dirs := make(map[string]string, len(raw))
+	for _, agent := range sortedKeys(raw) {
+		if _, ok := agents[agent]; !ok {
+			return nil, refuse(`"instructions" names agent %q, which "agents" does not define; defined agents: %s`,
+				agent, strings.Join(sortedKeys(agents), ", "))
+		}
+		var ref InstructionRef
+		if err := strictDecode(raw[agent], &ref); err != nil {
+			return nil, refuse("instructions.%s is not a valid document: %v", agent, err)
+		}
+		if strings.TrimSpace(ref.Packet) == "" {
+			return nil, refuse(`instructions.%s must name its packet directory in "packet"`, agent)
+		}
+		dirs[agent] = ref.Packet
+	}
+	for _, agent := range sortedKeys(agents) {
+		if _, ok := dirs[agent]; !ok {
+			return nil, refuse(`agent %q has no instruction packet; every agent needs exactly one role definition`, agent)
+		}
+	}
+	return dirs, nil
+}
+
+func parseCapabilities(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", refuse(`configuration must name the catalog its special agents read under "capabilities"`)
+	}
+	var ref CapabilitiesRef
+	if err := strictDecode(raw, &ref); err != nil {
+		return "", refuse("capabilities is not a valid document: %v", err)
+	}
+	if strings.TrimSpace(ref.Catalog) == "" {
+		return "", refuse(`capabilities must name the catalog path in "catalog"`)
+	}
+	return ref.Catalog, nil
+}
+
+func strictDecode(raw []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	return expectEndOfDocument(decoder)
+}
+
+func expectEndOfDocument(decoder *json.Decoder) error {
+	var trailing json.RawMessage
+	err := decoder.Decode(&trailing)
+	switch {
+	case err == nil:
+		return refuse("configuration contains more than one JSON document")
+	case errors.Is(err, io.EOF):
+		return nil
+	default:
+		return refuse("configuration has unreadable trailing content: %v", err)
+	}
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// Path is the file the configuration was loaded from, empty after Parse.
+func (c *Config) Path() string { return c.path }
+
+// Raw is the exact accepted document. Callers that hand the configuration to
+// another program must pass these bytes, not a fresh read of Path.
+func (c *Config) Raw() []byte { return append([]byte(nil), c.raw...) }
+
+// Agents lists the defined agent names in sorted order.
+func (c *Config) Agents() []string { return append([]string(nil), c.agents...) }
+
+// SpecialAgent reports the named special agent and whether it is defined.
+func (c *Config) SpecialAgent(name string) (SpecialAgent, bool) {
+	special, ok := c.special[name]
+	return special, ok
+}
+
+// RoutePlannerAgent is the agent that plans a route through the state machine.
+// Load and Parse guarantee it exists.
+func (c *Config) RoutePlannerAgent() string { return c.special[RoutePlanner].Agent }
+
+// Packet is one agent's single role definition, available after Load.
+func (c *Config) Packet(agent string) (*packet.Packet, bool) {
+	p, ok := c.packets[agent]
+	return p, ok
+}
+
+// Catalog is the capability view the special agents read, available after Load.
+func (c *Config) Catalog() *catalog.Catalog { return c.catalog }
+
+// CatalogPath is the resolved catalog path, available after Load.
+func (c *Config) CatalogPath() string { return c.catalogFile }
+
+// InstructionDir is the resolved packet directory for one agent, available
+// after Load.
+func (c *Config) InstructionDir(agent string) string {
+	if p, ok := c.packets[agent]; ok {
+		return p.Dir()
+	}
+	return ""
+}

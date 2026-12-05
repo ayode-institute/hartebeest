@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "id": "example-delivery",
+  "start": "selected",
+  "states": {
+    "selected": {
+      "agents": ["router"],
+      "next": [
+        {
+          "to": "implemented",
+          "when": [
+            {"evidence": "work.selected", "field": "outcome", "equals": "selected"}
+          ],
+          "requires": [
+            {"condition": "implementer:P2", "check": "checkout-present"}
+          ]
+        },
+        {
+          "to": "abandoned",
+          "when": [
+            {"evidence": "work.selected", "field": "outcome", "equals": "rejected"}
+          ]
+        }
+      ],
+      "exit": ["work.selected"]
+    },
+    "implemented": {
+      "agents": ["implementer"],
+      "next": [
+        {
+          "to": "delivered",
+          "when": [
+            {"evidence": "change.checkpointed", "field": "outcome", "equals": "complete"}
+          ]
+        },
+        {
+          "to": "selected",
+          "when": [
+            {"evidence": "change.checkpointed", "field": "outcome", "equals": "retry"}
+          ]
+        }
+      ],
+      "exit": ["change.checkpointed"]
+    },
+    "delivered": {
+      "agents": ["router"],
+      "next": [],
+      "exit": ["delivery.recorded"]
+    },
+    "abandoned": {
+      "agents": ["router"],
+      "next": [],
+      "exit": ["work.abandoned"]
+    }
+  },
+  "terminal": ["delivered", "abandoned"],
+  "maxVisits": 2
+}

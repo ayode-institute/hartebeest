@@ -1,0 +1,325 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package klipspringer is the Klipspringer CLI contract: the versioned launch
+// envelope, the argv Hartebeest supplies, and the ready file it reads back.
+//
+// Klipspringer is consumed as a program, never as an imported library (D6): its
+// internal packages are not importable, and a versioned CLI boundary keeps
+// Hartebeest usable against a released binary.
+package klipspringer
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// ErrLaunch classifies every launch refusal.
+var ErrLaunch = errors.New("klipspringer launch refused")
+
+// EnvelopeVersion is the only run-configuration version Hartebeest writes.
+const EnvelopeVersion = 1
+
+// DefaultReadyTimeout bounds startup; Klipspringer writes the ready file after
+// its gateway, collector and session exist.
+const DefaultReadyTimeout = 30 * time.Second
+
+// Options is one launch. Every path is absolute: the envelope is read from the
+// run directory, so a relative path would resolve against the wrong directory.
+type Options struct {
+	Binary           string
+	ConfigPath       string
+	InstructionsPath string
+	StateRoot        string
+	SassabyRoot      string
+	Cwd              string
+	ReadyFile        string
+	PromptFile       string
+	Report           string
+	OpenCode         string
+	Blesbok          string
+	ProviderID       string
+	LogPath          string
+	Env              []string
+	ReadyTimeout     time.Duration
+}
+
+// Envelope is the closed versioned document `klipspringer run --run-config`
+// accepts: version, options and opaque parameters.
+type Envelope struct {
+	Version    int            `json:"version"`
+	Options    map[string]any `json:"options"`
+	Parameters map[string]any `json:"parameters"`
+}
+
+// Encode validates one launch and returns the envelope bytes.
+func Encode(options Options) ([]byte, error) {
+	for name, path := range map[string]string{
+		"config":       options.ConfigPath,
+		"instructions": options.InstructionsPath,
+		"state-root":   options.StateRoot,
+		"sassaby-root": options.SassabyRoot,
+		"cwd":          options.Cwd,
+		"ready-file":   options.ReadyFile,
+	} {
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("%w: %s must be an absolute path: %q", ErrLaunch, name, path)
+		}
+	}
+	if strings.TrimSpace(options.Binary) == "" {
+		return nil, fmt.Errorf("%w: a Klipspringer binary is required", ErrLaunch)
+	}
+	provider := options.ProviderID
+	if provider == "" {
+		provider = "blesbok"
+	}
+	if provider != "blesbok" && provider != "modelrouter" {
+		return nil, fmt.Errorf("%w: provider-id must be blesbok or modelrouter", ErrLaunch)
+	}
+	values := map[string]any{
+		"config":       options.ConfigPath,
+		"instructions": options.InstructionsPath,
+		"state-root":   options.StateRoot,
+		"sassaby-root": options.SassabyRoot,
+		"cwd":          options.Cwd,
+		"ready-file":   options.ReadyFile,
+		"opencode":     defaultName(options.OpenCode, "opencode"),
+		"blesbok":      defaultName(options.Blesbok, "blesbok"),
+		"provider-id":  provider,
+	}
+	if options.PromptFile != "" {
+		if !filepath.IsAbs(options.PromptFile) {
+			return nil, fmt.Errorf("%w: prompt-file must be an absolute path", ErrLaunch)
+		}
+		values["prompt-file"] = options.PromptFile
+	}
+	if options.Report != "" {
+		if !filepath.IsAbs(options.Report) {
+			return nil, fmt.Errorf("%w: report must be an absolute path", ErrLaunch)
+		}
+		values["report"] = options.Report
+	}
+	encoded, err := json.Marshal(Envelope{Version: EnvelopeVersion, Options: values, Parameters: map[string]any{}})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLaunch, err)
+	}
+	return append(encoded, '\n'), nil
+}
+
+func defaultName(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
+}
+
+// Ready is the attested launch identity Klipspringer writes once the session
+// exists. Only fields Hartebeest consumes are decoded; the contract may add
+// more without breaking this reader.
+type Ready struct {
+	URL           string          `json:"url"`
+	SessionID     string          `json:"sessionID"`
+	RunDir        string          `json:"runDir"`
+	Configuration json.RawMessage `json:"configuration"`
+	PID           int             `json:"pid"`
+	Supervisor    json.RawMessage `json:"supervisor"`
+
+	Raw []byte `json:"-"`
+}
+
+// ParseReady validates one ready file. A ready file that does not name a usable
+// session is a launch failure, never an empty success.
+func ParseReady(data []byte) (Ready, error) {
+	if len(data) == 0 {
+		return Ready{}, fmt.Errorf("%w: ready file is empty", ErrLaunch)
+	}
+	var ready Ready
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	if err := decoder.Decode(&ready); err != nil {
+		return Ready{}, fmt.Errorf("%w: ready file: %v", ErrLaunch, err)
+	}
+	parsed, err := url.Parse(ready.URL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return Ready{}, fmt.Errorf("%w: ready file names no usable endpoint: %q", ErrLaunch, ready.URL)
+	}
+	if ready.SessionID == "" || len(ready.SessionID) > 512 || strings.ContainsAny(ready.SessionID, " \t\r\n/") {
+		return Ready{}, fmt.Errorf("%w: ready file names no usable session", ErrLaunch)
+	}
+	if !filepath.IsAbs(ready.RunDir) || filepath.Clean(ready.RunDir) != ready.RunDir {
+		return Ready{}, fmt.Errorf("%w: ready file names no absolute run directory: %q", ErrLaunch, ready.RunDir)
+	}
+	ready.Raw = append([]byte(nil), data...)
+	return ready, nil
+}
+
+// Session is one live Klipspringer run.
+type Session struct {
+	URL       string
+	SessionID string
+	Password  string
+	Ready     Ready
+	PID       int
+
+	command *exec.Cmd
+	done    chan error
+	log     io.Closer
+}
+
+// Launch starts `klipspringer run --run-config <envelope>` and waits for the
+// ready file. On any failure the child is stopped before the error returns.
+func Launch(ctx context.Context, options Options, envelopePath string) (*Session, error) {
+	if !filepath.IsAbs(envelopePath) {
+		return nil, fmt.Errorf("%w: envelope path must be absolute", ErrLaunch)
+	}
+	binary := options.Binary
+	if strings.ContainsRune(binary, filepath.Separator) {
+		if info, err := os.Stat(binary); err != nil || info.Mode()&0111 == 0 {
+			return nil, fmt.Errorf("%w: %s is not an executable file", ErrLaunch, binary)
+		}
+	} else if resolved, err := exec.LookPath(binary); err == nil {
+		binary = resolved
+	} else {
+		return nil, fmt.Errorf("%w: %s is not on PATH", ErrLaunch, binary)
+	}
+	if err := os.Remove(options.ReadyFile); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("%w: clear stale ready file: %v", ErrLaunch, err)
+	}
+	command := exec.Command(binary, "run", "--run-config", envelopePath)
+	command.Env = mergeEnvironment(os.Environ(), options.Env)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var log io.WriteCloser
+	if options.LogPath != "" {
+		file, err := os.OpenFile(options.LogPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, fmt.Errorf("%w: launch log: %v", ErrLaunch, err)
+		}
+		log = file
+		command.Stdout, command.Stderr = file, file
+	} else {
+		command.Stdout, command.Stderr = io.Discard, io.Discard
+	}
+	if err := command.Start(); err != nil {
+		if log != nil {
+			log.Close()
+		}
+		return nil, fmt.Errorf("%w: %v", ErrLaunch, err)
+	}
+	session := &Session{Ready: Ready{}, PID: command.Process.Pid, command: command, done: make(chan error, 1), log: log}
+	go func() { session.done <- command.Wait() }()
+	stop := func(cause error) (*Session, error) {
+		session.stop(5 * time.Second)
+		return nil, cause
+	}
+	timeout := options.ReadyTimeout
+	if timeout <= 0 {
+		timeout = DefaultReadyTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if data, err := os.ReadFile(options.ReadyFile); err == nil && len(data) > 0 {
+			ready, err := ParseReady(data)
+			if err != nil {
+				return stop(err)
+			}
+			session.URL, session.SessionID, session.Ready = ready.URL, ready.SessionID, ready
+			return session, nil
+		}
+		select {
+		case err := <-session.done:
+			session.done <- err // keep the result observable to stop()
+			session.stop(0)
+			if err == nil {
+				return nil, fmt.Errorf("%w: klipspringer exited before it wrote a ready file", ErrLaunch)
+			}
+			return nil, fmt.Errorf("%w: klipspringer exited before ready: %v", ErrLaunch, err)
+		case <-ctx.Done():
+			return stop(ctx.Err())
+		default:
+		}
+		if time.Now().After(deadline) {
+			return stop(fmt.Errorf("%w: no ready file within %s", ErrLaunch, timeout))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Stop ends the session and every child it owns. A process that ignores TERM
+// for the whole timeout is killed; the wait result is always reaped.
+func (s *Session) Stop(ctx context.Context) error {
+	return s.stopContext(ctx)
+}
+
+func (s *Session) stop(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return s.stopContext(ctx)
+}
+
+func (s *Session) stopContext(ctx context.Context) error {
+	if s.command == nil || s.command.Process == nil {
+		return nil
+	}
+	_ = syscall.Kill(-s.command.Process.Pid, syscall.SIGTERM)
+	select {
+	case err := <-s.done:
+		s.done <- err
+		s.closeLog()
+		return nil
+	case <-ctx.Done():
+	}
+	_ = syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL)
+	<-s.done
+	s.closeLog()
+	return nil
+}
+
+func (s *Session) closeLog() {
+	if s.log != nil {
+		_ = s.log.Close()
+		s.log = nil
+	}
+}
+
+// RandomSecret returns a 256-bit hex secret for the child's environment.
+func RandomSecret() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+// mergeEnvironment appends overrides, replacing a duplicate name rather than
+// passing both. The child sees exactly one value per name.
+func mergeEnvironment(base, overrides []string) []string {
+	index := map[string]int{}
+	merged := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range append(append([]string(nil), base...), overrides...) {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if position, exists := index[name]; exists {
+			merged[position] = entry
+			continue
+		}
+		index[name] = len(merged)
+		merged = append(merged, entry)
+	}
+	return merged
+}

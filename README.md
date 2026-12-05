@@ -1,0 +1,243 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Hartebeest
+
+Hartebeest plans a route through a declared state machine, then hands each step
+to the agent that should do it. It is a Linux orchestrator written in Go that
+builds on [Klipspringer](https://github.com/ayode-institute/klipspringer):
+Klipspringer owns one agent session and its evidence, Hartebeest owns the plan
+that decides which sessions happen, in what order, and on what evidence.
+
+![A Swayne's hartebeest in tall grass at Senkelle, Ethiopia](https://upload.wikimedia.org/wikipedia/commons/thumb/a/a3/Swayne%27s_hartebeest_%28Alcelaphus_buselaphus_swaynei%29.jpg/960px-Swayne%27s_hartebeest_%28Alcelaphus_buselaphus_swaynei%29.jpg)
+
+*A Swayne's hartebeest (Alcelaphus buselaphus swaynei) at Senkelle Swayne's Hartebeest Sanctuary, Ethiopia; the hartebeest is a savanna antelope found across sub-Saharan Africa. Photograph: Charles J. Sharp, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Swayne%27s_hartebeest_%28Alcelaphus_buselaphus_swaynei%29.jpg).*
+
+The input is one operator prompt — for example `Resolve issue #42 from repo` —
+and one configuration document. Hartebeest starts the configuration's
+**route-planner** agent through Klipspringer. That agent reads the prompt and the
+state machine, and returns a **route**: an ordered walk through the machine that
+names, for each state, the agent that will act and the evidence that lets the
+route leave it. Hartebeest validates the route against the machine and the
+configuration before anything else runs. A route that names an unknown state, an
+illegal transition, an undefined agent, or no terminal state is refused.
+
+Hartebeest never edits a target repository and never selects a model. Klipspringer
+owns execution and evidence; [Blesbok](https://github.com/ayode-institute/blesbok)
+owns provider routing. This project is public MIT software; private configuration,
+provider credentials and instruction repositories belong outside it.
+
+**Status.** The configuration document, the instruction packets it references,
+the capability catalog derived from a role tree, the declared state machine and
+route validation (R1–R9) are implemented and tested. `hartebeest plan` freezes
+the inputs, launches the configuration's planner through Klipspringer, and
+records either the accepted route or a refusal with its rule and step.
+`hartebeest run` then executes the accepted route one instance per step, and
+`status` reads the run's journal. Everything in
+[docs/design.md](docs/design.md) M0–M5 is implemented and tested.
+
+## Contents
+
+- [Build and validate](#build-and-validate)
+- [Planning](#planning)
+- [Execution](#execution)
+- [The state machine](#the-state-machine)
+- [Install](#install)
+- [Configuration](#configuration)
+- [Status and versioning](#status-and-versioning)
+- [License](#license)
+
+## Build and validate
+
+```sh
+make build
+bin/hartebeest catalog build --agents /path/to/agents --output /path/to/catalog.json
+bin/hartebeest validate --config examples/agents.json
+bin/hartebeest materialize --role <agent> --packet <repo>/agents/<agent> \
+  --pool <repo>/docs/instructions --root <run>/root
+bin/hartebeest machine validate --machine examples/machine.json
+bin/hartebeest route validate --machine examples/machine.json --route <route.json> \
+  [--config examples/agents.json] [--prompt "<operator prompt>"]
+bin/hartebeest plan --config examples/agents.json --machine examples/machine.json \
+  --cwd /path/to/checkout --state-root ~/.local/state/hartebeest \
+  --sassaby-root /path/to/mount --prompt "Resolve issue #42 from repo"
+bin/hartebeest run --route <run>/route.accepted.json --accept evidence
+bin/hartebeest status --run <run>
+bin/hartebeest resume --run <run> --accept evidence
+```
+
+## Planning
+
+`hartebeest plan` writes one run directory under `<state-root>/runs/`:
+
+| Artifact | Content |
+|---|---|
+| `agents.authored.json` | the exact configuration document that was validated |
+| `agents.projection.json` | the Blesbok-safe projection handed to Klipspringer (D1) |
+| `catalog.json`, `machine.json`, `prompt.txt`, `planner.packet.json` | the frozen planning inputs, each with a SHA-256 in `inputs.json` |
+| `planning.prompt` | the exact prompt the planner was given |
+| `launch.json` | the Klipspringer run-configuration envelope |
+| `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer |
+| `route.accepted.json` | the accepted route, byte for byte as the planner returned it |
+| `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
+
+A refusal is a first-class result: it exits non-zero, never starts a step, and
+never rewrites the answer.
+
+## Execution
+
+`hartebeest run --route <run>/route.accepted.json --accept evidence` walks the
+accepted route one step at a time. Each step gets its own Klipspringer instance
+and that agent's own packet — never the catalog, never a sibling's packet — and
+must answer with one evidence object naming the artifacts that satisfy the
+state's `exit` list. Every artifact must exist, inside the target checkout or
+the run directory, and is recorded by SHA-256.
+
+- A missing or invented evidence name stops the route at that step; the journal
+  records the stop and the reason.
+- `journal.jsonl` is append-only and hash-chained: from-state, to-state, step,
+  agent, evidence digests and the instance run directory.
+- `resume` re-enters the same route and skips only the steps the journal records
+  as completed; it never repeats a completed step.
+- A step is abandoned only after an inactivity window with no new completed agent
+  turn (`--idle-timeout`, default 20m; tool-call turns are progress). An optional
+  `--max-duration` total cap defaults to none.
+- The configuration, machine and projection are re-verified against the digests
+  frozen at planning time; a changed input refuses the run.
+
+## The state machine
+
+A **machine** is the documented edge set: each state names the agents admitted to
+it, the states it may move to, and the evidence a step there must produce. A state
+with no exit evidence is refused (an ungated transition), one that cannot reach a
+terminal state is refused (a dead end), and one nothing reaches from `start` is
+refused (decoration). `maxVisits` bounds a loop, so a fix cycle is expressible
+without permitting an unbounded route.
+
+A **route** is one walk through that machine, produced by the configuration's
+special agent — the route planner. It is untrusted: strict decode, bounded size,
+validated against the machine and the configuration, and refused with the rule and
+the offending step. The planner names the agents of each step and never takes one
+itself.
+
+`examples/` is illustrative and self-contained: three example roles, their
+packets, the catalog derived from them, and a configuration that references all
+three. Provider names, models and credentials are deployment choices; never
+commit production values here.
+
+```
+valid examples/agents.json
+agents 3 implementer orchestrator router
+route-planner orchestrator
+packets 3
+catalog /…/examples/catalog.json 3 agents
+```
+
+## Install
+
+```sh
+./install.sh --dry-run
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+`install.sh` requires Linux, Git and the Go version named in `go.mod`; it runs
+the repository tests and vet, builds the CLI with the Git tag stamped into
+`hartebeest version`, and installs the binary and the MIT license under
+`~/.local`. `./install.sh --check` verifies the prerequisites, and
+`KLIP_INSTALL_ROOT` changes the prefix. Installation starts no agent session,
+makes no model request and publishes nothing. `make test-install` exercises the
+installer against a disposable prefix and an isolated `PATH`.
+
+## Configuration
+
+A Hartebeest configuration is a Klipspringer `agents.json` document — `providers`
+and `agents`, unchanged — with three Hartebeest-owned nodes declared beside them.
+
+```json
+{
+  "special-agents": {
+    "route-planner": {"agent": "orchestrator"}
+  },
+  "instructions": {
+    "router":           {"packet": "roles/router"},
+    "orchestrator":            {"packet": "roles/orchestrator"},
+    "implementer": {"packet": "roles/implementer"}
+  },
+  "capabilities": {
+    "catalog": "catalog.json"
+  }
+}
+```
+
+### Who reads what
+
+| Node | Consumer | Reads |
+| --- | --- | --- |
+| `special-agents` | the special agent (`route-planner`) | **the entire catalog** — every role's definition, skills and operations, because planning a route means choosing among all of them |
+| `instructions` | each ordinary agent | **one** role definition: its own packet, and nothing else |
+
+Nothing is inlined. A *packet* is a directory holding a `manifest.json` in
+Blesbok's version-1 instruction schema plus the files it names — the unit a
+Klipspringer launch consumes. A *catalog* is derived from a role tree by
+`hartebeest catalog build`: one entry per agent with its mission, its four role
+documents, its skill names, and the operations it owns or may call.
+
+### Role contract
+
+Every role declares one mission line in `role.md` and three documents beside it:
+`preconditions.md` (may the agent begin?), `postconditions.md` (when is its work
+complete?) and `invariants.md` (what may it tolerate while working?). The mission is
+derived from `role.md`; the three documents travel inside the packet, so the planner
+and the launcher read the same bytes.
+
+Which roles exist is the client's declaration, not this project's: Hartebeest
+validates the *shape* of a contract and refuses a partial one, and carries no
+catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
+`route-planner` — are illustrative, never a real agent's name.
+
+### Refusals
+
+| Condition | Result |
+| --- | --- |
+| `special-agents.route-planner.agent` names a key not in `agents` | refused, naming the value and the defined agents |
+| an `instructions` entry names an agent not in `agents` | refused, naming the orphan |
+| an agent in `agents` has no packet | refused: every agent needs exactly one role definition |
+| a packet declares a `role` other than the key it is filed under | refused — Klipspringer takes the role **from the manifest**, so a mis-filed packet would otherwise launch the wrong agent silently |
+| a packet file resolves outside its own directory | refused: one agent, one role definition |
+| a packet file's bytes do not match its declared `sha256` | refused |
+| a packet declares no `role.md` | refused: the role binding must be provable |
+| the catalog is missing an agent, or carries one the configuration does not define | refused |
+| the catalog was built from a different `role.md` than the packet carries | refused, with the remedy (`rebuild the catalog`) |
+| a packet declares only part of the role contract | refused — all three files or none |
+| the catalog was built from different contract documents than the packet carries | refused, naming the document and the remedy |
+| a role declares no mission line, or more than one | refused at `catalog build` |
+| unknown top-level node, unknown special agent, unknown field, trailing JSON | refused |
+
+The document is read strictly and its accepted bytes are retained, so a launch
+consumes the same document that was validated. References are resolved relative
+to the configuration file.
+
+## Status and versioning
+
+`v0.x`, pre-release: planning, execution, resume and status are implemented and
+tested against the design in [docs/design.md](docs/design.md). No compatibility
+promise is published yet; a breaking change may land in a minor release, and its
+commit message says so. The importable package is
+[`materialize`](https://pkg.go.dev/github.com/ayode-institute/hartebeest/materialize);
+everything else outside `cmd/` is under `internal/` and private.
+
+Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
+is supported and how to report a vulnerability privately; [CONTRIBUTING.md](CONTRIBUTING.md)
+describes the development checks and the [Code of Conduct](CODE_OF_CONDUCT.md)
+governs participation.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Source-file headers carry the ĀYŌDÈ notice and
+`SPDX-License-Identifier: MIT`.

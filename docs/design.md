@@ -1,0 +1,568 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Design
+
+**Status: proposal for discussion, partially implemented.** Implemented and
+tested: the configuration document, its instruction packets, and the capability
+catalog derived from a role tree (`internal/config`, `internal/packet`,
+`internal/catalog`, `cmd/hartebeest`). Everything else here is a plan; no package
+or command below claims to exist yet.
+
+## 1. Goal
+
+Given one operator prompt and one configuration document, decide *who does what,
+in what order, on what evidence* — and refuse a plan that cannot be walked.
+
+```text
+"Resolve issue #42 from repo"
+        │
+        ▼
+  route-planner agent  ──reads──▶  state machine + the entire capability catalog
+        │
+        ▼
+     route: [state₁:agent, state₂:agent, …]  ──validate──▶ accepted or refused
+        │
+        ▼
+  one Klipspringer instance per step (later revision)
+```
+
+Hartebeest is deliberately narrow: it plans and it sequences. It does not call
+models (Blesbok), does not own a session or its evidence (Klipspringer), and does
+not know any repository-specific workflow. The workflow lives in a declarative
+state machine, so the same binary serves any agent policy expressed in an
+`agents.json`.
+
+## 2. Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| configuration document | A Klipspringer `agents.json` plus three Hartebeest-owned nodes: `special-agents`, `instructions`, `capabilities`. |
+| special agent | A named role that delegates to an ordinary agent: `route-planner → {"agent": "<name>"}`. |
+| packet | One agent's single role definition: a directory with `manifest.json` (Blesbok's version-1 schema) and the files it names. |
+| catalog | The derived whole-fleet capability view the special agents read. |
+| state machine | Declarative states, legal transitions, the agents each state admits, and the evidence a state must produce before the route may leave it. |
+| route | One concrete walk through the machine, produced by the route-planner for one prompt. |
+| step | One state instance in a route: its state, the agent that acts, the objective, and the exit evidence. |
+| gate | The check that a step's declared exit evidence exists before the next step starts. |
+| run | One `hartebeest plan` or `hartebeest run` invocation, with its own directory and journal. |
+
+## 3. Configuration document
+
+`providers` and `agents` are Klipspringer's and Blesbok's, unchanged. Hartebeest
+adds exactly three nodes, and nothing inside `providers` or `agents` moves:
+
+```json
+{
+  "special-agents": { "route-planner": {"agent": "route-planner"} },
+  "instructions": {
+    "orchestrator":            {"packet": "roles/orchestrator"},
+    "implementer": {"packet": "roles/implementer"}
+  },
+  "capabilities": { "catalog": "catalog.json" }
+}
+```
+
+| Node | Consumer | Reads |
+| --- | --- | --- |
+| `special-agents` | the special agent | the **entire catalog** |
+| `instructions` | each ordinary agent | **one** role definition — its own packet |
+
+The `agents` object staying byte-identical is what keeps §5's projection simple:
+the projection deletes the three nodes Blesbok does not know and never rewrites
+an agent.
+
+### Implemented refusals
+
+| Condition | Result |
+| --- | --- |
+| `special-agents` absent or empty | refused; `route-planner` is required |
+| `route-planner.agent` names a key not in `agents` | refused, naming the value and the defined agents |
+| unknown special agent (`assessor`) | refused, naming the key |
+| unknown field inside a special agent (`prompt`) | refused, naming the field |
+| `instructions` absent, or an entry names an undefined agent | refused, naming the orphan |
+| an agent in `agents` has no instruction entry | refused: exactly one role definition per agent |
+| `instructions.<agent>` without a `packet` path | refused |
+| `capabilities` absent, or without a `catalog` path | refused |
+| unknown top-level node, trailing JSON, empty document | refused |
+| `providers` or `agents` absent/empty | refused (structural only; semantics are Blesbok's) |
+
+Exact accepted bytes are retained (`Config.Raw()`), so a launch consumes the same
+document that was validated. Provider/model resolution is *not* re-implemented
+here: Blesbok's resolver remains the single authority, and Hartebeest delegates to
+it before a launch (`blesbok -config … -resolve-choice -role …`).
+
+## 4. Instruction references — settled: reference, never inline
+
+### What the tree actually is (measured)
+
+the role tree of a private adopter, measured on 2026-12-03:
+
+| Artifact | Size | What it is |
+| --- | --- | --- |
+| whole tree | **7.0 MB**, 555 files, 9 roles | role-owned instruction trees |
+| `implementer/` | 2.4 MB, 15 skills | one role |
+| `*/manifest.json` | **654–1938 B** each | the launch packet, already in Blesbok's schema |
+| `*/instruction-sources.json` | ~535 B each | the packet *selector*: role, skill, mode, procedure |
+| `*/role.md` | 2.2–4.2 KB (28.9 KB for all nine) | responsibilities and restrictions |
+| `*/instruction-dependencies.json` | 0.9–67 KB (163 KB total) | required-edge graph, not the closure |
+
+A manifest is **generated, not authored**: `role_manifest.py --role … --skill …
+--mode {startup,execute} --procedure …` computes the exact closure and writes a
+packet. The in-tree `manifest.json` is the default skill's startup packet.
+
+### Premise correction
+
+Blesbok does not understand skills or tools. `grep -rn skill --include=*.go` over
+Blesbok returns **zero** hits; its only instruction interaction is
+`runstore.Snapshot` (`runstore/instructions.go:57-70`), which validates
+`version/role/files/entrypoints` and hashes the bytes it copies. Klipspringer is
+the same shape (`--instructions <manifest.json>`), and it takes the role **from
+the manifest**, not from a flag. So the only channel either project accepts is
+*the path to a manifest plus the files beside it*. Anything inlined would have to
+be materialized back into exactly that before launch.
+
+### The three options, and why the answer is "reference, but the right node"
+
+**A. Reference the directory.** Refused: the directory is not the unit of truth.
+It holds every skill (not just the selected one), the dependency graph, guidance,
+`tools/` symlinks, and one default packet. Pointing Hartebeest at it would force
+Hartebeest to compute the closure — re-implementing `role_manifest.py` and
+re-deciding which skill a step uses. That is §5's duplication one layer up.
+
+**B. Inline the contents in `agents.json`.** Refused:
+
+- Klipspringer bounds each input and the combined accepted document at 8 MiB; one
+  role is 2.4 MB and the tree is 7.0 MB, so inlining sits at the bound today and
+  crosses it on the next skill.
+- The planner cannot read it: 7 MB ≈ 1.75 M tokens.
+- `agents.json` is the routing policy an operator diffs by eye and the file most
+  likely to be pasted into a ticket; instruction prose would land in the most
+  copied document in the deployment.
+- It creates a second authority for a closure the packet generator produces and
+  Blesbok re-hashes. Two validators for one artifact is drift, not safety.
+
+**C. Another file.** Accepted, in its two useful forms:
+
+- **C1 — the packet.** The per-role directory holding the generated
+  `manifest.json`. Zero new formats, already validated by Blesbok, re-hashable at
+  launch, and swappable for an execution packet later without a schema change.
+- **C2 — the catalog.** A *small derived* document for the special agent: the
+  nine role texts, their skill names, and their operations — tens of kilobytes,
+  not megabytes. Generated by `hartebeest catalog build --agents <tree>`.
+
+The inlining arguments that survive are answered more cheaply: *atomicity* ("one
+document, one digest") is the packet's declared hashes plus the run directory's
+recorded digests; *portability* is a packet copy into the run directory, which
+`plan` can make when the operator asks.
+
+### The isolation rule, and how it is enforced
+
+"Special agents see the catalog, ordinary agents see one role definition" is only
+true if it is checked. Three properties make it checkable, and all three are
+implemented:
+
+1. **Exact coverage.** Every agent in `agents` has exactly one `instructions`
+   entry, and no entry may name an agent that does not exist.
+2. **Role binding.** `manifest.role` must equal the key the packet is filed under.
+   This is not cosmetic: Klipspringer takes the role from the manifest, so a
+   mis-filed packet would launch implementer's model with orchestrator's
+   instructions and no error anywhere.
+3. **Containment.** Every declared source root and every declared file must
+   resolve inside the packet's own directory, and every declared `sha256` must
+   match the bytes on disk. A packet therefore cannot borrow another role's
+   material, and a packet missing its `role.md` is refused because the binding
+   would not be provable.
+
+The catalog closes the same loop from the other side: it carries each agent's
+`role.md` digest, and `Verify` refuses a catalog that omits an agent, invents one,
+or was built from different role text than the packets carry.
+
+### Catalog shape
+
+```json
+{
+  "version": 1,
+  "agents": [
+    {
+      "agent": "orchestrator",
+      "mission": "Drive one admitted issue from planning to a running development deployment, delegating every unit of work and advancing only on recorded evidence.",
+      "role": {"sha256": "…", "text": "# Conductor …"},
+      "preconditions": {"sha256": "…", "text": "# Preconditions …"},
+      "postconditions": {"sha256": "…", "text": "# Postconditions …"},
+      "invariants": {"sha256": "…", "text": "# Invariants …"},
+      "skills": ["github-issue-queue-resolve"],
+      "callable": ["run-plan", "run-implementation", "deploy-development"]
+    }
+  ]
+}
+```
+
+The mission is **extracted** from `role.md` — one line beginning `**Mission:**` —
+never authored twice, so the catalog cannot disagree with the role document. The
+three contract documents are required: a role without preconditions, postconditions
+and invariants is refused at build time.
+
+No paths: the configuration is the single source of where each packet lives, so a
+catalog entry cannot disagree with it. `operations` (what the agent performs) and
+`callable` (what it may invoke) come from the role tree's `tooling.json`, and are
+empty when that file is absent. Skill *bodies* are deliberately excluded: choosing
+which skill and which procedure is the packet generator's job, not the planner's.
+
+### Role contract
+
+Each role declares, and is bound by:
+
+| Artifact | Question | Consumer |
+| --- | --- | --- |
+| one-line mission | why the role exists | planner: is this the right agent at all |
+| `preconditions.md` | may the agent begin? | planner: is this step admissible *now*; launcher: refuse before work |
+| `postconditions.md` | when is the work complete? | gate: is the step's evidence sufficient to advance |
+| `invariants.md` | what may it tolerate while working? | gate: did the step bend something it may not |
+
+Enforced in three places: the packet must declare the triple or none of it
+(partial contracts are refused), the catalog must carry the same bytes, and
+`catalog.VerifyContract` refuses a catalog built from different contract text than
+the packets carry. Which roles exist — how many, their names and their missions — is the client's
+declaration, recorded in that client's own instruction trees and configuration.
+Hartebeest validates the *shape* of a contract and refuses a partial one; it never
+carries a catalogue of anyone's roles, and no example here names a real agent.
+
+## 5. D1 — settled: the projection
+
+Blesbok strict-decodes the policy document into a struct with exactly two fields
+and calls `DisallowUnknownFields` (`modelrouter/config.go:215-227`), and
+Klipspringer passes that *same path* to Blesbok twice: `-resolve-choice`
+(`internal/app/run.go:266`) and the gateway process (`internal/app/run.go:315`).
+A document carrying `special-agents`, `instructions` or `capabilities` therefore
+refuses at launch with `json: unknown field …`.
+
+**Decision: project.** The operator's authored file keeps all three nodes;
+Hartebeest writes a Blesbok-safe `agents.projection.json` (providers + agents
+only) into the run directory, records both digests, and hands the projection to
+Klipspringer. The strictness of both sibling projects stays untouched and the
+linkage is auditable: a launch refuses if the projection is not the derived one.
+
+Rejected: extending Blesbok to accept a node it does not use (its closed schema is
+a feature), and splitting `special-agents` into a second file (contradicts the
+single-document shape).
+
+## 6. State machine
+
+```json
+{
+  "version": 1,
+  "id": "issue-delivery",
+  "start": "triaged",
+  "states": {
+    "triaged": {
+      "agents": ["dispatcher"],
+      "next": [
+        {"to": "planned", "when": [{"evidence": "issue.selected", "field": "selected", "equals": true}]},
+        {"to": "abandoned", "when": [{"evidence": "issue.selected", "field": "selected", "equals": false}]}
+      ],
+      "exit": ["issue.selected"]
+    },
+    "plan-reviewed": {
+      "agents": ["agent-plan-reviewer"],
+      "next": [
+        {"to": "implemented", "when": [{"evidence": "plan-review.verdict", "field": "verdict", "equals": "approve"}],
+         "requires": [{"condition": "agent-implementation:P1", "check": "plan-approved"},
+                      {"condition": "agent-implementation:P2", "check": "checkout-present"}]},
+        {"to": "planned", "when": [{"evidence": "plan-review.verdict", "field": "verdict", "equals": "request_changes"}]}
+      ],
+      "exit": ["plan-review.verdict"]
+    }
+  },
+  "terminal": ["closed", "abandoned"],
+  "maxVisits": 3
+}
+```
+
+Rules:
+
+- `start` and every edge target are declared states; `terminal` states declare no
+  transitions; every declared state is reachable from `start`; every state can
+  reach a terminal state (no dead ends).
+- `agents` is the set of configuration agents a state admits. The machine
+  constrains the *role*; the configuration supplies the *model*. A state naming an
+  agent the configuration does not define is refused at plan time, not at step time.
+- `exit` names the evidence a step must produce. A state with no exit evidence is
+  refused: that would be an ungated transition.
+- **`next` is a set of edges, not a list of successors.** An edge is a bare state
+  name (unconditional) or an object with `to`, `when` and `requires`.
+- **`when` is the machine's guard over the evidence a state just produced.** Each
+  guard names an evidence item, a dotted field inside that artifact's JSON document,
+  and the value (`equals`) or values (`in`) it must hold. Guards are machine-owned:
+  a planner cannot invent, weaken or drop one.
+- **A state branches on evidence or not at all.** A state that mixes guarded and
+  unguarded edges is refused, because an unconditional edge always fires and every
+  guarded edge beside it would be decoration. Two edges to the same state are
+  refused, because the router could not choose between them.
+- **`requires` is the target state's precondition, evaluated at entry.** `condition`
+  names the agent that declares it (`agent-implementation:P2`), and `check` names a
+  reviewed probe the router can decide. The provenance matters: an edge may not
+  invent a precondition its agent does not declare.
+- `maxVisits` bounds loops, so a fix or revision cycle is expressible without
+  permitting an unbounded route. It counts **completions** of a state, so
+  `maxVisits: 6` allows the initial pass and five revisits.
+- **`requireHandoff` makes every non-terminal step leave a brief** for the phase
+  its evidence routes to: what is now true, what that phase must satisfy, what it
+  must not reopen, what to read and why. The brief is bounded (8 KiB, 1200-char
+  summary, 12 entries per list, 8 artifacts) and must address the state the guard
+  actually selects, for an agent that state admits — a brief nobody reads is a
+  sign the stated outcome and the routing evidence disagree. It is data, never
+  authority: it cannot waive a precondition or decide what the next phase owns.
+- **`onExhausted` names the terminal a bounded loop leaves for.** When a state has
+  used up `maxVisits`, the walk enters that terminal and runs it like any other
+  state, so the run ends in a terminal *with* an outcome instead of halting with
+  none. It must be a declared terminal; without it the bound stops the walk. A
+  bound that exits into a non-terminal would only relocate the runaway.
+
+Source: Hartebeest ships a default machine; an operator may supply another with
+`--machine`. A supplied machine is validated by the same rules and its digest is
+bound into the route (D2).
+
+## 7. Route
+
+A route is a **graph**, not a list of steps. The planner names the states in scope,
+the agent and objective for each, and acknowledges the machine's edges among them;
+it does not choose the path, because the path is not knowable until each state has
+produced its evidence.
+
+```json
+{
+  "version": 2,
+  "prompt": "Resolve issue #42 from repo",
+  "machine": {"id": "issue-delivery", "version": 1, "sha256": "…"},
+  "entry": "triaged",
+  "steps": {
+    "triaged": {"agent": "dispatcher", "objective": "Confirm #42 is open and not already fixed"},
+    "planned": {"agent": "agent-planning", "objective": "Plan the change against the code as it is"},
+    "plan-reviewed": {"agent": "agent-plan-reviewer", "objective": "Judge the plan's feasibility"}
+  },
+  "edges": ["triaged->planned", "triaged->abandoned", "plan-reviewed->implemented", "plan-reviewed->planned"],
+  "terminal": ["closed", "abandoned"],
+  "rationale": "The plan's verdict decides whether the change proceeds."
+}
+```
+
+Validation, all refusals naming the offending state:
+
+| # | Rule |
+| --- | --- |
+| R1 | `version` is exactly 2; the document decodes strictly; unknown keys refuse. A list of steps is refused as the old shape. |
+| R2 | `machine` id, version and digest equal the machine actually loaded. |
+| R3 | `entry` is the machine's start state; every name in `steps` is a declared state; every state reachable from `entry` declares a step. |
+| R4 | Each state's agent is admitted by that state **and** has a packet in the configuration, and is **not** the special agent; each objective is non-empty. |
+| R5 | `edges` acknowledges **exactly** the machine's edges among the declared states, as `<from>-><to>`: not fewer (dropping an edge disbands a gate) and not more (an invented edge is a branch the machine never declared). |
+| R6 | Every named terminal is a machine terminal, and one is reachable from `entry`. |
+| R7 | Run time: no state is visited more than `maxVisits` times; the bound is checked before a state is entered again. |
+| R8 | `prompt` equals the operator prompt byte for byte. |
+| R9 | The document is ≤ 1 MiB and declares ≤ 64 states. |
+
+A refusal is a first-class result: the run records the raw planner reply, its
+digest, the failed rule and the offending path. Nothing is "repaired" silently,
+and a refused route never starts a step.
+
+## 8. Planning run
+
+```sh
+hartebeest plan \
+  --config ~/private/agents.json \
+  --machine /path/to/issue-delivery.json \
+  --cwd /path/to/checkout \
+  --state-root ~/.local/state/hartebeest \
+  --prompt "Resolve issue #42 from repo"
+```
+
+1. Load the configuration: validate the document, every packet and the catalog.
+   Refuse before any process starts.
+2. Freeze inputs into a new run directory: authored configuration, projection,
+   catalog, machine, prompt — each with its SHA-256.
+3. Compose the planning prompt: the operator prompt, the machine document, the
+   catalog, the route output contract, and the instruction to answer with one JSON
+   object only.
+4. Write a Klipspringer v1 launch envelope (`--run-config`) whose `options.config`
+   is the projection and whose `options.instructions` is the route-planner's own
+   packet manifest.
+5. Start `klipspringer run --run-config …`, wait for the ready file, and record the
+   attested run identity, session ID and supervisor identity.
+6. Obtain the planner's final assistant message (D4), then stop the session.
+7. Extract exactly one JSON object, decode strictly, validate R1–R9, and either
+   accept the route or record the refusal. A planner that cannot plan answers
+   with the declared `{"version":1,"refusal":"..."}` object; that is recorded as
+   `planner-refused`, never interpreted as a route.
+8. Print the accepted route as a compact step list; write `route.accepted.json` and
+   the planning evidence into the run directory.
+
+## 9. D4 — how the planner's answer is obtained (open)
+
+Klipspringer documents three usable surfaces.
+
+| Option | Mechanism | Strength | Weakness |
+| --- | --- | --- | --- |
+| **A** *(recommended)* | Use the authenticated URL and session ID from the ready file, read the final assistant message from the OpenCode V2 API | documented integration path; no new Klipspringer contract | Hartebeest must implement message selection (last assistant turn, exclude tool calls) and a bounded wait |
+| **B** | Reuse Klipspringer's `coordinator` engine, which already returns one validated structured result | engine-owned structure and refusal | review-shaped contract; heavier than a route needs |
+| **C** | Have the planner write `route.json` into the working directory, then read it | simplest | the agent writes into the target checkout, and a missing file is indistinguishable from a failed turn |
+
+Whichever wins, the raw reply is persisted and the route is treated as untrusted
+input: strict decode, bounded size, never interpolated into a shell command.
+
+## 10. Execution
+
+**Implemented (M4/M5, graph routing in v0.5).** The evidence contract: a step's
+agent answers with exactly one JSON object naming each `exit` name and an existing
+artifact; `run`/`resume` require the operator's explicit `--accept evidence`; the
+journal is append-only and hash-chained.
+
+`hartebeest run --route <run>/route.accepted.json` walks the route:
+
+- One Klipspringer instance per **visit**, with the state's agent as the role and
+  that agent's own packet as `--instructions` — never the catalog, never a
+  sibling's packet. A re-entered state is a new visit (`planned-2`) with its own
+  instance directory; the visit before it is never overwritten.
+- The state is complete only when its `exit` evidence is present and every artifact
+  exists and hashes. Missing evidence stops the route at that state; it never
+  advances on a partial result.
+- **Routing is decided after the evidence, not before it.** Exactly one edge whose
+  guards hold is taken. No satisfied edge stops the route and reports every guard
+  it considered; two satisfied edges stop it as an ambiguity defect. There is no
+  fallback edge.
+- **Guards select, preconditions veto.** After a guard fires, the target state's
+  `requires` probes run. A shut precondition stops the route and names the agent's
+  own condition; the router never re-routes around it.
+- Every visit and every routing decision is journaled, with the guard that fired,
+  so the walk can be read back: `triaged -> planned (issue.selected.selected equals true)`.
+- `resume` **replays** the journal: each completed entry re-selects its edge from
+  its own recorded evidence, which puts the walk back where it stopped. A stopped
+  visit is retried with a fresh instance.
+- The last state before a terminal one is the archive. `archivist` reads that
+  journal and writes the route record: what went well, what did not, each with the
+  artifact that shows it, and a gap recorded as a gap. It cites; it never grades and
+  it never recommends.
+- Improvement runs outside the route. `advisor` reads a set of archives on a
+  cadence, ranks recommendations by archive evidence, names the owning document and
+  the measurement that would show the change worked, and files them where their owner
+  will see it. It applies nothing; an ARFC-scale change goes to `designer`.
+- Concurrency and fan-out are out of scope until a route needs them.
+
+## 11. Trust boundaries
+
+- **Public repository.** No credentials, private instruction snapshots or execution
+  records are committed. `examples/` uses generic names and synthetic values.
+- **Configuration is read once.** The accepted bytes are written to the run
+  directory and reused; a changed file mid-run cannot alter a launch.
+- **Credentials are environment names.** Hartebeest records `api_key_env` names,
+  never values, and redacts known secret values from anything it persists.
+- **Instructions are bounded to one role per agent.** Enforced by exact coverage,
+  role binding and containment (§4), not by convention.
+- **Planner output is untrusted.** Strict JSON, bounded size, validated against the
+  machine; it is data, never an instruction to Hartebeest and never shell text.
+- **Paths are contained.** The state root must lie outside the target checkout
+  (Klipspringer's own rule); Hartebeest refuses a configuration, packet or catalog
+  it cannot read as a regular file.
+- **Fail closed.** Every refusal in this document stops the run and is recorded.
+  There is no "continue anyway" flag.
+
+## 12. Packages
+
+```text
+cmd/hartebeest        validate, catalog build, machine/route validate, materialize, plan, run, resume, status (implemented)
+internal/config       configuration document and refusals (implemented, tested)
+internal/packet       one role definition: manifest, role binding, containment (implemented, tested)
+internal/catalog      derived capability view for special agents (implemented, tested)
+materialize           public: one self-contained instruction root per launch (implemented, tested)
+internal/machine      state machine document, validation, digest (implemented, tested)
+internal/route        the route graph, validation against machine + configuration (implemented, tested)
+internal/router       guard evaluation, edge selection, entry preconditions (implemented, tested)
+internal/planner      launch envelope, Klipspringer handshake, reply capture, extraction (implemented, tested)
+internal/klipspringer the Klipspringer CLI contract (argv and ready-file parsing) only (implemented, tested)
+internal/run          run directory, digests, refusal records (implemented)
+internal/reply        the OpenCode V2 message reader and one-object extraction (implemented, tested)
+internal/execution    the step loop, evidence contract, hash-chained journal, resume (implemented, tested)
+```
+
+Klipspringer is consumed as a **program**, not as an imported library: its `internal/`
+packages are not importable, its published contract is the CLI plus the ready file,
+and a versioned CLI boundary keeps Hartebeest usable against a released binary.
+
+## 12a. Materialized instruction roots (settled)
+
+Self-containment belongs to the artifact the agent consumes, not to the repository.
+The repository keeps every document once, arranged for humans; `hartebeest
+materialize` builds one root per launch.
+
+```
+hartebeest materialize --role analyst \
+  --packet <repo>/agents/analyst \
+  --pool   <repo>/docs/instructions \
+  --root   <run>/root
+```
+
+Resolution starts at the role's markdown, follows every link, keeps links that stay
+inside the packet, and pulls pool documents in at **their own repo-relative paths**.
+Because the geometry is preserved, relative links resolve inside the root unchanged —
+no rewriting, no mirror prefix, no symlinks, no duplication in source. Verification is
+the guarantee: every instruction link in every materialized file must resolve inside
+the root, and an instruction link that escapes is a refusal. An instruction is a
+Markdown document; a link to a script or any other file is a citation the role invokes
+or quotes at run time, is never copied, and may point anywhere in the repository. A
+link the role's dependency inventory classifies as informational is not an instruction
+either. The root carries a `manifest.json` recording each file's source path and
+SHA-256.
+
+The builder is the **public** `materialize` package, so a consumer — the role-source
+repository's own guard — proves this rule instead of restating it.
+
+Klipspringer needs no change: Hartebeest points `--instructions` at
+`<root>/manifest.json`, and a sandbox binds the root as its single ancestor, so the
+agent can reach everything it needs and nothing else.
+
+## 13. Milestones
+
+| # | Outcome | Evidence |
+| --- | --- | --- |
+| M0 | Scaffold, license, configuration, packets, catalog | `make check` green; each refusal has a test naming its defect (42 tests) |
+| M1 | Machine and route documents with R1–R9, no inference involved | **done**: `internal/machine` and `internal/route`, table-driven tests over every refusal arm, `make machine-check` |
+| M2 | Planner launch: envelope, handshake, reply capture against a loopback fixture | **done**: `internal/klipspringer` + `internal/planner`; the loopback fixture test drives a real envelope and ready file, and a malformed reply is recorded |
+| M3 | Route acceptance and run-directory evidence | **done**: `internal/run` freezes every input with its digest; `route.accepted.json` or `refusal.json` (kind, rule, step, reply digest) is persisted, and a refused route never starts a step |
+| M4 | Execution loop with one instance per step and gates | **done**: `internal/execution` walks the accepted route, one envelope per step; a fixture route completes end to end, and a missing evidence name stops at its step with a journaled stop |
+| M5 | Operator surfaces: `plan`, `run`, `status`, `resume` | **done**: each command documents its flags in `hartebeest help`; `run` and `resume` require the operator's `--accept evidence` declaration, and `status` reads the journal |
+| M6 | **The route is a graph** (v0.5): guarded edges, run-time routing, entry preconditions | **done**: `internal/router` selects exactly one edge from the evidence and is fail-closed on none or many; a rejected plan routes back to planning (the live plan-routing defect); preconditions veto without rerouting; resume replays the journal to the same frontier; every routing decision is journaled with the guard that fired |
+
+## 14. Open decisions
+
+| # | Question | Status |
+| --- | --- | --- |
+| D1 | Add the node to Blesbok, project it away, or split the file? | **settled: project** |
+| D2 | Inline instructions, reference the directory, or another file? | **settled: reference packets (per agent) and a derived catalog (special agents)** |
+| D3 | Is `route-planner` required, and are unknown special agents refused? | settled: required; unknown refused |
+| D4 | How is the planner's structured answer obtained? | **settled: A** — the authenticated OpenCode V2 message endpoint from the ready file, with strict extraction |
+| D5 | Does the first revision execute, or stop after planning? | **settled: stop after planning; `run` requires the operator's explicit `--accept evidence`** |
+| D6 | Klipspringer as a program or as an imported module? | recommended: program |
+| D7 | Who chooses the agent per step — planner or machine? | recommended: machine admits, planner selects within that set |
+| D8 | Evidence store: plain run directory or Sassaby projection? | **settled: plain run directory first** — a hash-chained `journal.jsonl` beside the frozen inputs |
+| D9 | Are fix cycles allowed? | recommended: yes, bounded by `maxVisits` |
+| D10 | May the planner ask the operator questions mid-planning? | recommended: no in the first revision |
+| D11 | Is the catalog a committed artifact or derived per run? | recommended: committed for review, re-derived into the run directory at plan time and both digests recorded |
+| D12 | Who regenerates the catalog after a role change? | recommended: `validate` refuses a stale catalog and names the fix; CI runs the same check |
+| D13 | How many roles, and is the set closed? | **the client's business**: Hartebeest carries no role set; a client declares its own |
+| D14 | Is the role contract required or optional in a packet? | **settled: required** — a packet declares the triple or none of it, and the target state declares all three for every agent |
+| D15 | Is deployment human-gated? | **settled: development is deployed by agents and is required; production stays human-gated** |
+| D16 | Where does continuous improvement run? | **settled: `archivist` is a machine state that closes every route; `advisor` runs outside a route on a cadence over many archives** |
+| D17 | May the advisor apply its own recommendations? | **settled: never** — a recommendation names its owner; an ARFC-scale change goes through `designer` |
+| D18 | Is `special-agents` "the planner" or "roles that read the whole catalog"? | **open — recommended: the latter.** The advisor must read every contract to recommend changing one, so the node generalizes to catalog readers and the planner-only rule (R4) becomes "a catalog-reading role never executes a step" |
+
+## 15. Non-goals
+
+- A model router (Blesbok), a session recorder (Klipspringer), or a scheduler.
+- Repository-specific policy: no skill path, role name or workflow is embedded in
+  Hartebeest; those arrive through the configuration, the packets and the catalog.
+- Autonomous merging or deployment: a route may name such a step, but executing it
+  remains the operator's decision.

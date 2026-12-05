@@ -1,0 +1,528 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Command hartebeest validates a Hartebeest configuration, derives the capability
+// catalog a special agent plans from, plans a route through a declared state
+// machine, and executes an accepted route one step at a time.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ayode-institute/hartebeest/internal/catalog"
+	"github.com/ayode-institute/hartebeest/internal/config"
+	"github.com/ayode-institute/hartebeest/internal/execution"
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/planner"
+	"github.com/ayode-institute/hartebeest/internal/route"
+	"github.com/ayode-institute/hartebeest/internal/router"
+	"github.com/ayode-institute/hartebeest/materialize"
+)
+
+// version is stamped from the Git tag by `make build` and install.sh
+// (`-ldflags "-X main.version=…"`); a plain `go build` keeps the source default.
+// A constant cannot be stamped, and renaming this silently reverts released
+// binaries to the development string.
+var version = "0.1.0-dev"
+
+// errUsage separates a malformed invocation from a refused document.
+var errUsage = errors.New("usage error")
+
+// errRefused marks a recorded route refusal: the run succeeded, the answer did
+// not. main exits 1 for it, and the refusal path is already on stdout.
+var errRefused = errors.New("route refused")
+
+const usage = `hartebeest — plan and execute a route through a declared state machine.
+
+usage:
+  hartebeest validate --config PATH        validate a configuration and everything it references
+  hartebeest catalog build --agents DIR    derive the capability catalog from a role tree
+                           [--output PATH]   (default: standard output)
+  hartebeest projection --config PATH      write the Blesbok-safe projection of the configuration
+                         [--output PATH]
+  hartebeest machine validate --machine P  validate a declared state machine
+  hartebeest machine checks                 list the entry preconditions a machine may name
+  hartebeest route validate --machine P    validate one planned route against its machine
+            --route P [--config P] [--special-agent NAME] [--prompt TEXT]
+  hartebeest plan --config PATH            plan one route and record the evidence
+            --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR
+            --prompt TEXT [--context PATH] [--klipspringer PATH] [--opencode PATH]
+            [--blesbok PATH] [--provider-id blesbok|modelrouter]
+            [--report PATH]
+  hartebeest run --route PATH              execute an accepted route, one instance per step
+            --accept evidence [--klipspringer PATH] [--opencode PATH]
+            [--blesbok PATH] [--provider-id blesbok|modelrouter]
+  hartebeest resume --run DIR              continue a run at its first incomplete step
+  hartebeest status --run DIR              print a run's route and journal
+  hartebeest materialize --role NAME       build one self-contained instruction root
+            --packet DIR --pool DIR --root DIR
+  hartebeest version                       print the build version
+  hartebeest help                          print this text
+
+A configuration is a Klipspringer agents.json document with the Hartebeest-owned
+"special-agents", "instructions" and "capabilities" nodes. See docs/design.md for
+the accepted shape and the refusals Hartebeest applies.
+`
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "hartebeest: %v\n", err)
+		if errors.Is(err, errUsage) {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprint(stdout, usage)
+		return fmt.Errorf("%w: a command is required", errUsage)
+	}
+	switch args[0] {
+	case "validate":
+		return validate(args[1:], stdout, stderr)
+	case "catalog":
+		return catalogCommand(args[1:], stdout, stderr)
+	case "materialize":
+		return materializeCommand(args[1:], stdout, stderr)
+	case "machine":
+		return machineCommand(args[1:], stdout, stderr)
+	case "route":
+		return routeCommand(args[1:], stdout, stderr)
+	case "projection":
+		return projectionCommand(args[1:], stdout, stderr)
+	case "plan":
+		return planCommand(args[1:], stdout, stderr)
+	case "run":
+		return runCommand(args[1:], stdout, stderr, false)
+	case "resume":
+		return runCommand(args[1:], stdout, stderr, true)
+	case "status":
+		return statusCommand(args[1:], stdout, stderr)
+	case "version":
+		if len(args) > 1 {
+			return fmt.Errorf("%w: version takes no arguments", errUsage)
+		}
+		fmt.Fprintf(stdout, "hartebeest %s\n", version)
+		return nil
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown command %q", errUsage, args[0])
+	}
+}
+
+func validate(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("validate", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	path := set.String("config", "", "path to the configuration document")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*path) == "" {
+		return fmt.Errorf("%w: --config is required", errUsage)
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "valid %s\n", cfg.Path())
+	fmt.Fprintf(stdout, "agents %d %s\n", len(cfg.Agents()), strings.Join(cfg.Agents(), " "))
+	fmt.Fprintf(stdout, "%s %s\n", config.RoutePlanner, cfg.RoutePlannerAgent())
+	fmt.Fprintf(stdout, "packets %d\n", len(cfg.Agents()))
+	fmt.Fprintf(stdout, "catalog %s %d agents\n", cfg.CatalogPath(), len(cfg.Catalog().Agents))
+	return nil
+}
+
+func materializeCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("materialize", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	role := set.String("role", "", "the agent the root is built for")
+	packet := set.String("packet", "", "the role tree, normally <repo>/agents/<role>")
+	pool := set.String("pool", "", "the shared document root")
+	root := set.String("root", "", "the directory to build")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	manifest, err := materialize.Build(materialize.Options{Role: *role, Packet: *packet, Pool: *pool, Root: *root})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "materialized %s role=%s files=%d\n", *root, manifest.Role, len(manifest.Files))
+	return nil
+}
+
+func catalogCommand(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%w: catalog needs a subcommand: build", errUsage)
+	}
+	if args[0] != "build" {
+		return fmt.Errorf("%w: unknown catalog subcommand %q", errUsage, args[0])
+	}
+	set := flag.NewFlagSet("catalog build", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	agents := set.String("agents", "", "path to the role tree (one directory per agent)")
+	output := set.String("output", "", "write the catalog here instead of standard output")
+	if err := set.Parse(args[1:]); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*agents) == "" {
+		return fmt.Errorf("%w: --agents is required", errUsage)
+	}
+	doc, err := catalog.Build(*agents)
+	if err != nil {
+		return err
+	}
+	encoded, err := doc.Encode()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*output) == "" {
+		_, err = stdout.Write(encoded)
+		return err
+	}
+	if err := os.WriteFile(*output, encoded, 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "catalog %s %d agents\n", *output, len(doc.Agents))
+	return nil
+}
+
+func machineCommand(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "checks" {
+		if len(args) > 1 {
+			return fmt.Errorf("%w: machine checks takes no argument", errUsage)
+		}
+		for _, check := range router.Checks() {
+			fmt.Fprintln(stdout, check)
+		}
+		return nil
+	}
+	if len(args) == 0 || args[0] != "validate" {
+		return fmt.Errorf("%w: machine needs the subcommand validate or checks", errUsage)
+	}
+	set := flag.NewFlagSet("machine validate", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	path := set.String("machine", "", "path to the machine document")
+	if err := set.Parse(args[1:]); err != nil {
+		return errUsage
+	}
+	if strings.TrimSpace(*path) == "" {
+		return fmt.Errorf("%w: --machine is required", errUsage)
+	}
+	m, err := machine.Load(*path)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "valid machine %s v%d\n", m.ID, m.Version)
+	fmt.Fprintf(stdout, "states %d %s\n", len(m.States), strings.Join(sortedKeys(m.States), " "))
+	fmt.Fprintf(stdout, "terminal %s\n", strings.Join(m.Terminal, " "))
+	fmt.Fprintf(stdout, "edges %d\n", countEdges(m))
+	fmt.Fprintf(stdout, "digest %s\n", m.Digest)
+	return nil
+}
+
+// countEdges totals the declared transitions, for the validate summary.
+func countEdges(m *machine.Machine) int {
+	total := 0
+	for _, state := range m.States {
+		total += len(state.Next)
+	}
+	return total
+}
+
+func routeCommand(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "validate" {
+		return fmt.Errorf("%w: route needs the subcommand validate", errUsage)
+	}
+	set := flag.NewFlagSet("route validate", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	machinePath := set.String("machine", "", "path to the machine the route was planned on")
+	routePath := set.String("route", "", "path to the route document")
+	configPath := set.String("config", "", "optional configuration: every step agent must be defined there")
+	specialAgent := set.String("special-agent", "", "optional planner key: it may plan, never execute")
+	prompt := set.String("prompt", "", "optional operator prompt the route must quote byte for byte")
+	if err := set.Parse(args[1:]); err != nil {
+		return errUsage
+	}
+	if strings.TrimSpace(*machinePath) == "" || strings.TrimSpace(*routePath) == "" {
+		return fmt.Errorf("%w: --machine and --route are required", errUsage)
+	}
+	m, err := machine.Load(*machinePath)
+	if err != nil {
+		return err
+	}
+	options := route.Options{SpecialAgent: *specialAgent, Prompt: *prompt}
+	if strings.TrimSpace(*configPath) != "" {
+		cfg, err := config.Load(*configPath)
+		if err != nil {
+			return err
+		}
+		options.Agents = cfg.Agents()
+		if options.SpecialAgent == "" {
+			options.SpecialAgent = cfg.RoutePlannerAgent()
+		}
+	}
+	r, err := route.Load(*routePath, m, options)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "valid route %s\n", r.Path)
+	fmt.Fprintf(stdout, "machine %s v%d sha256:%s\n", m.ID, m.Version, m.Digest)
+	printRoute(stdout, r)
+	return nil
+}
+
+func projectionCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("projection", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	configPath := set.String("config", "", "path to the configuration document")
+	output := set.String("output", "", "write the projection here instead of standard output")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*configPath) == "" {
+		return fmt.Errorf("%w: --config is required", errUsage)
+	}
+	raw, err := os.ReadFile(*configPath)
+	if err != nil {
+		return err
+	}
+	configuration, err := config.Parse(raw)
+	if err != nil {
+		return err
+	}
+	projection, err := configuration.Projection()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*output) == "" {
+		_, err = stdout.Write(projection)
+		return err
+	}
+	if err := os.WriteFile(*output, projection, 0600); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "projection %s %d bytes\n", *output, len(projection))
+	return nil
+}
+
+func planCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("plan", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	configPath := set.String("config", "", "path to the configuration document")
+	machinePath := set.String("machine", "", "path to the machine document")
+	cwd := set.String("cwd", "", "the checkout the planner works against")
+	stateRoot := set.String("state-root", "", "the durable state root; it must lie outside the checkout")
+	sassabyRoot := set.String("sassaby-root", "", "a mounted Sassaby filesystem for the launch's evidence")
+	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
+	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
+	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
+	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
+	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
+	report := set.String("report", "", "Blesbok's model-validation report (absolute; Blesbok refuses without one)")
+	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for the launch's ready file")
+	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
+	maxDuration := set.Duration("max-duration", 0, "optional total cap for the session (0 = none)")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	for name, value := range map[string]string{
+		"--config": *configPath, "--machine": *machinePath, "--cwd": *cwd,
+		"--state-root": *stateRoot, "--sassaby-root": *sassabyRoot, "--prompt": *prompt,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%w: %s is required", errUsage, name)
+		}
+	}
+	contextText := ""
+	if strings.TrimSpace(*contextPath) != "" {
+		data, err := os.ReadFile(*contextPath)
+		if err != nil {
+			return err
+		}
+		if len(data) > 1<<20 {
+			return fmt.Errorf("%w: context exceeds 1 MiB", errUsage)
+		}
+		contextText = string(data)
+	}
+	outcome, err := planner.Plan(context.Background(), planner.Options{
+		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
+		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, Prompt: *prompt, Context: contextText,
+		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
+		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "run %s\n", outcome.RunDir)
+	if outcome.Refusal != nil {
+		fmt.Fprintf(stdout, "route refused %s\n", outcome.RefusalPath)
+		fmt.Fprintf(stdout, "kind %s rule %s step %s\n", outcome.Refusal.Kind, outcome.Refusal.Rule, outcome.Refusal.Step)
+		fmt.Fprintf(stdout, "reason %s\n", outcome.Refusal.Message)
+		return fmt.Errorf("%w: %s", errRefused, outcome.Refusal.Message)
+	}
+	fmt.Fprintf(stdout, "route accepted %s\n", outcome.RoutePath)
+	printRoute(stdout, outcome.Route)
+	return nil
+}
+
+func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
+	set := flag.NewFlagSet("run", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	routePath := set.String("route", "", "path to the accepted route (run)")
+	runDir := set.String("run", "", "path to the run directory (resume)")
+	accept := set.String("accept", "", "the operator's acceptance: evidence")
+	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
+	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
+	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
+	report := set.String("report", "", "Blesbok's model-validation report (absolute; defaults to the plan's)")
+	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for each launch's ready file")
+	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
+	maxDuration := set.Duration("max-duration", 0, "optional total cap per step (0 = none)")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if *accept != "evidence" {
+		return fmt.Errorf("%w: --accept evidence is required", errUsage)
+	}
+	target := *routePath
+	if resume {
+		if strings.TrimSpace(*runDir) == "" {
+			return fmt.Errorf("%w: --run is required", errUsage)
+		}
+		target = filepath.Join(*runDir, "route.accepted.json")
+	}
+	if strings.TrimSpace(target) == "" {
+		return fmt.Errorf("%w: --route is required", errUsage)
+	}
+	outcome, err := execution.Run(context.Background(), execution.Options{
+		RoutePath: target, AcceptEvidence: true,
+		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
+		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+	})
+	if outcome != nil {
+		fmt.Fprintf(stdout, "run %s\n", outcome.RunDir)
+		for _, step := range outcome.Steps {
+			fmt.Fprintf(stdout, "%s %s [%s] %s", step.Status, step.StepID, step.State, step.Agent)
+			if step.To != "" {
+				fmt.Fprintf(stdout, " -> %s", step.To)
+			}
+			fmt.Fprintln(stdout)
+		}
+		if outcome.Terminal != "" {
+			fmt.Fprintf(stdout, "terminal %s\n", outcome.Terminal)
+		}
+		fmt.Fprintf(stdout, "journal %s\n", outcome.JournalPath)
+		if outcome.Stopped != "" {
+			fmt.Fprintf(stdout, "stopped %s\n", outcome.Stopped)
+		}
+	}
+	return err
+}
+
+func statusCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("status", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "path to the run directory")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*runDir) == "" {
+		return fmt.Errorf("%w: --run is required", errUsage)
+	}
+	report, err := execution.Status(*runDir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "run %s states %d entry %s\n", report.RunID, len(report.Route.Steps), report.Route.Entry)
+	seen := map[string]int{}
+	for _, entry := range report.Entries {
+		if entry.Outcome != "routed" {
+			seen[entry.State]++
+		}
+		switch entry.Outcome {
+		case "completed":
+			fmt.Fprintf(stdout, "  %s [%s] %s completed evidence=%d\n", entry.StepID, entry.State, entry.Agent, len(entry.Evidence))
+		case "routed":
+			fmt.Fprintf(stdout, "  %s -> %s (%s)\n", entry.FromState, entry.ToState, entry.Reason)
+		default:
+			fmt.Fprintf(stdout, "  %s [%s] %s %s %s\n", entry.StepID, entry.State, entry.Agent, entry.Outcome, entry.Reason)
+		}
+	}
+	for _, name := range report.Route.States() {
+		if seen[name] == 0 {
+			fmt.Fprintf(stdout, "  [%s] %s pending\n", name, report.Route.Steps[name].Agent)
+		}
+	}
+	return nil
+}
+
+// printRoute renders the graph a route describes: its states, and the edges
+// among them. Which edge fires is decided at run time, not here.
+func printRoute(stdout io.Writer, r *route.Route) {
+	fmt.Fprintf(stdout, "states %d entry %s terminal %s\n", len(r.Steps), r.Entry, strings.Join(r.Terminal, ","))
+	for _, name := range r.States() {
+		step := r.Steps[name]
+		fmt.Fprintf(stdout, "  %s %s\n", name, step.Agent)
+		for _, edge := range r.Edges {
+			if strings.HasPrefix(edge, name+"->") {
+				fmt.Fprintf(stdout, "    -> %s\n", strings.TrimPrefix(edge, name+"->"))
+			}
+		}
+	}
+}
+
+func sortedKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}

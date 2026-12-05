@@ -1,0 +1,6 @@
+/bin/
+/.build/
+/.state/
+.artifacts/
+.integration-*/
+agents.private.json

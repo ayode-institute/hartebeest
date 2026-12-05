@@ -1,0 +1,136 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package machine
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+const valid = `{
+  "version": 1,
+  "id": "fixture",
+  "start": "triage",
+  "states": {
+    "triage":   {"agents": ["router"], "next": ["plan"], "exit": ["issue.selected"]},
+    "plan":     {"agents": ["planner"], "next": ["build", "done"], "exit": ["plan.accepted"]},
+    "build":    {"agents": ["implementer"], "next": ["plan", "done"], "exit": ["change.checkpointed"]},
+    "done":     {"agents": ["router"], "next": [], "exit": ["delivered"]}
+  },
+  "terminal": ["done"],
+  "maxVisits": 3
+}`
+
+func TestParseAcceptsAValidMachine(t *testing.T) {
+	m, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if m.ID != "fixture" || m.Start != "triage" {
+		t.Fatalf("machine = %+v", m)
+	}
+	if len(m.Digest) != 64 {
+		t.Fatalf("digest = %q; want 64 hex characters", m.Digest)
+	}
+}
+
+// TestParseRefusalArms drives every refusal this package exists for. A guard that
+// has only been observed passing is not evidence, so each arm renames its defect.
+func TestParseRefusalArms(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		expect string
+	}{
+		{"unknown key", strings.Replace(valid, `"maxVisits"`, `"unknown": 1, "maxVisits"`, 1), "invalid JSON"},
+		{"trailing content", valid + `{}`, "trailing content"},
+		{"empty", "", "empty document"},
+		{"version", strings.Replace(valid, `"version": 1`, `"version": 2`, 1), "version must be 1"},
+		{"identifier", strings.Replace(valid, `"id": "fixture"`, `"id": "Fixture!"`, 1), "must match"},
+		{"no states", `{"version":1,"id":"x","start":"a","states":{},"terminal":["a"],"maxVisits":1}`, "must not be empty"},
+		{"undeclared start", strings.Replace(valid, `"start": "triage"`, `"start": "absent"`, 1), "not a declared state"},
+		{"no maxVisits", strings.Replace(valid, `"maxVisits": 3`, `"maxVisits": 0`, 1), "at least 1"},
+		{"no terminal", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": []`, 1), "at least one state"},
+		{"terminal undeclared", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": ["closed"]`, 1), "not a declared state"},
+		{"terminal repeats", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": ["done", "done"]`, 1), "twice"},
+		{"state admits nobody", strings.Replace(valid, `"agents": ["router"], "next": ["plan"]`, `"agents": [], "next": ["plan"]`, 1), "admits no agent"},
+		{"agent repeats", strings.Replace(valid, `"agents": ["planner"]`, `"agents": ["planner", "planner"]`, 1), "repeats agent"},
+		{"no exit evidence", strings.Replace(valid, `"exit": ["plan.accepted"]`, `"exit": []`, 1), "no exit evidence"},
+		{"evidence repeats", strings.Replace(valid, `"exit": ["plan.accepted"]`, `"exit": ["plan.accepted", "plan.accepted"]`, 1), "repeats evidence"},
+		{"terminal moves", strings.Replace(valid, `"next": [], "exit": ["delivered"]`, `"next": ["plan"], "exit": ["delivered"]`, 1), "declares transitions"},
+		{"dead end", strings.Replace(valid, `"next": ["plan"], "exit": ["issue.selected"]`, `"next": [], "exit": ["issue.selected"]`, 1), "declares no transition"},
+		{"undeclared target", strings.Replace(valid, `"next": ["plan"], "exit": ["issue.selected"]`, `"next": ["absent"], "exit": ["issue.selected"]`, 1), "undeclared state"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Parse([]byte(test.body))
+			if !errors.Is(err, ErrMachine) {
+				t.Fatalf("Parse = %v; want ErrMachine", err)
+			}
+			if !strings.Contains(err.Error(), test.expect) {
+				t.Fatalf("refusal = %v; want it to name %q", err, test.expect)
+			}
+		})
+	}
+}
+
+// An exhaustion terminal must be a declared terminal state: a bound that exits
+// into a non-terminal would only relocate the runaway.
+func TestParseRefusesAnExhaustionTargetThatIsNotTerminal(t *testing.T) {
+	document := `{"version":1,"id":"x","start":"a",
+      "states":{
+        "a":{"agents":["r"],"next":["b"],"exit":["e"]},
+        "b":{"agents":["r"],"next":[],"exit":["f"]}},
+      "terminal":["b"],"maxVisits":2,"onExhausted":"a"}`
+	_, err := Parse([]byte(document))
+	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "onExhausted") {
+		t.Fatalf("Parse = %v; want an onExhausted refusal", err)
+	}
+}
+
+func TestParseRefusesAnUnreachableState(t *testing.T) {
+	body := strings.Replace(valid, `"done":     {"agents": ["router"], "next": [], "exit": ["delivered"]}`,
+		`"done":     {"agents": ["router"], "next": [], "exit": ["delivered"]},
+    "island":   {"agents": ["router"], "next": ["done"], "exit": ["x"]}`, 1)
+	_, err := Parse([]byte(body))
+	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "unreachable") {
+		t.Fatalf("Parse = %v; want an unreachable-state refusal", err)
+	}
+}
+
+func TestParseRefusesADeadEnd(t *testing.T) {
+	// Every state is reachable and a terminal is reachable, but `loop` can only
+	// ever return to itself: a route that enters it never completes.
+	body := `{
+  "version": 1, "id": "fixture", "start": "s",
+  "states": {
+    "s":    {"agents": ["router"], "next": ["t", "loop"], "exit": ["x"]},
+    "t":    {"agents": ["router"], "next": [], "exit": ["y"]},
+    "loop": {"agents": ["router"], "next": ["loop"], "exit": ["z"]}
+  },
+  "terminal": ["t"], "maxVisits": 2
+}`
+	_, err := Parse([]byte(body))
+	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "cannot reach a terminal") {
+		t.Fatalf("Parse = %v; want a dead-end refusal", err)
+	}
+}
+
+func TestDigestIsOfTheAcceptedBytes(t *testing.T) {
+	first, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Parse([]byte(valid + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Digest == second.Digest {
+		t.Fatal("a document and its byte-different twin share a digest")
+	}
+}

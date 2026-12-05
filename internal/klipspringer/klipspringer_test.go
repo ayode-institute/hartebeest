@@ -1,0 +1,159 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package klipspringer
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEncodeNamesEveryRunOption(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{
+		Binary:           "klipspringer",
+		ConfigPath:       filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"),
+		SassabyRoot:      filepath.Join(directory, "mount"),
+		Cwd:              directory,
+		ReadyFile:        filepath.Join(directory, "ready.json"),
+		PromptFile:       filepath.Join(directory, "prompt.txt"),
+		Report:           filepath.Join(directory, "report.json"),
+		ProviderID:       "modelrouter",
+	}
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Version != EnvelopeVersion {
+		t.Fatalf("version %d", envelope.Version)
+	}
+	for _, key := range []string{"config", "instructions", "state-root", "sassaby-root", "cwd", "ready-file", "prompt-file", "report", "opencode", "blesbok", "provider-id"} {
+		if _, ok := envelope.Options[key]; !ok {
+			t.Fatalf("envelope is missing %q: %v", key, envelope.Options)
+		}
+	}
+	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: "relative.json", InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, Cwd: options.Cwd, ReadyFile: options.ReadyFile}); err == nil {
+		t.Fatal("a relative path was accepted")
+	}
+}
+
+func TestParseReadyRequiresAUsableSession(t *testing.T) {
+	valid := `{"url":"http://127.0.0.1:4096","sessionID":"ses_fixture","runDir":"/tmp/run"}`
+	if _, err := ParseReady([]byte(valid)); err != nil {
+		t.Fatalf("valid ready file refused: %v", err)
+	}
+	for name, body := range map[string]string{
+		"empty":      ``,
+		"no-url":     `{"sessionID":"ses_fixture","runDir":"/tmp/run"}`,
+		"bad-scheme": `{"url":"ftp://127.0.0.1:4096","sessionID":"ses_fixture","runDir":"/tmp/run"}`,
+		"no-session": `{"url":"http://127.0.0.1:4096","runDir":"/tmp/run"}`,
+		"no-run-dir": `{"url":"http://127.0.0.1:4096","sessionID":"ses_fixture","runDir":"relative"}`,
+	} {
+		if _, err := ParseReady([]byte(body)); err == nil {
+			t.Fatalf("%s: unusable ready file accepted", name)
+		}
+	}
+}
+
+func TestLaunchWaitsForReadyAndStops(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script")
+	}
+	directory := t.TempDir()
+	script := writeScript(t, `cfg=""
+while [ $# -gt 0 ]; do
+  case "$1" in --run-config) cfg="$2"; shift 2 ;; *) shift ;; esac
+done
+ready=$(sed -n 's/.*"ready-file":"\([^"]*\)".*/\1/p' "$cfg")
+printf '%s\n' '{"url":"http://127.0.0.1:4096","sessionID":"ses_fixture","runDir":"/tmp/fixture-run"}' > "$ready"
+trap 'exit 0' TERM
+while :; do sleep 0.05; done
+`)
+	options := fixtureOptions(directory, script)
+	envelope, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelopePath := filepath.Join(directory, "launch.json")
+	if err := os.WriteFile(envelopePath, envelope, 0600); err != nil {
+		t.Fatal(err)
+	}
+	session, err := Launch(context.Background(), options, envelopePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.SessionID != "ses_fixture" || session.URL != "http://127.0.0.1:4096" {
+		t.Fatalf("session identity: %+v", session)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := session.Stop(ctx); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+}
+
+func TestLaunchRefusesAnExitedChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script")
+	}
+	directory := t.TempDir()
+	options := fixtureOptions(directory, writeScript(t, "exit 3\n"))
+	options.ReadyTimeout = 2 * time.Second
+	envelope, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelopePath := filepath.Join(directory, "launch.json")
+	if err := os.WriteFile(envelopePath, envelope, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Launch(context.Background(), options, envelopePath); err == nil {
+		t.Fatal("a launch whose child exited before ready was accepted")
+	}
+}
+
+func fixtureOptions(directory, binary string) Options {
+	return Options{
+		Binary:           binary,
+		ConfigPath:       filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"),
+		SassabyRoot:      filepath.Join(directory, "mount"),
+		Cwd:              directory,
+		ReadyFile:        filepath.Join(directory, "ready.json"),
+		LogPath:          filepath.Join(directory, "launch.log"),
+		ReadyTimeout:     5 * time.Second,
+	}
+}
+
+func writeScript(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake-klipspringer")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestMergeEnvironmentKeepsOneValuePerName(t *testing.T) {
+	merged := mergeEnvironment([]string{"A=1", "B=2"}, []string{"B=3", "C=4"})
+	joined := strings.Join(merged, ",")
+	if joined != "A=1,B=3,C=4" {
+		t.Fatalf("merged environment %q", joined)
+	}
+}

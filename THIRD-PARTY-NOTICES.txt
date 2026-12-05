@@ -1,0 +1,11 @@
+Third-party components retain their own licenses. The Hartebeest MIT grant does not
+replace these notices.
+
+This revision has no third-party module dependencies: the project builds against
+the Go standard library only.
+
+When a dependency is added, record it here with its module path, version, license
+name and the full license text or a durable reference to it, and keep the same
+entry in the release artifacts that carry the compiled binary. Do not label
+third-party material as MIT unless its license permits that treatment. See
+CONTRIBUTING.md.

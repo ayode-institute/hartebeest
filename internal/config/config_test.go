@@ -1,0 +1,440 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ayode-institute/hartebeest/internal/catalog"
+)
+
+const defaultSpecial = `"special-agents": {"route-planner": {"agent": "orchestrator"}}`
+
+const defaultInstructions = `"instructions": {
+    "orchestrator": {"packet": "roles/orchestrator"},
+    "implementer": {"packet": "roles/implementer"}
+  }`
+
+const defaultCapabilities = `"capabilities": {"catalog": "catalog.json"}`
+
+func defaultNodes() string {
+	return defaultSpecial + ",\n  " + defaultInstructions + ",\n  " + defaultCapabilities
+}
+
+// documentWith builds an otherwise valid document whose final top-level nodes
+// are tail, so each test varies exactly the shape it is about. Providers and
+// agent choices are illustrative; Blesbok owns their semantics.
+func documentWith(tail string) string {
+	body := `{
+  "providers": {
+    "example": {
+      "api": "chat-completions",
+      "base_url": "https://provider.example/v1",
+      "api_key_env": "EXAMPLE_PROVIDER_API_KEY",
+      "models": {"default": {"id": "replace-with-your-model", "context_window_tokens": 131072}}
+    }
+  },
+  "agents": {
+    "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
+    "implementer": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]}
+  },
+  ` + tail + `
+}`
+	return body
+}
+
+func TestParseAcceptsSpecialAgents(t *testing.T) {
+	cfg, err := Parse([]byte(documentWith(defaultNodes())))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got, want := cfg.RoutePlannerAgent(), "orchestrator"; got != want {
+		t.Fatalf("RoutePlannerAgent() = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(cfg.Agents(), ","), "implementer,orchestrator"; got != want {
+		t.Fatalf("Agents() = %q, want %q", got, want)
+	}
+	special, ok := cfg.SpecialAgent(RoutePlanner)
+	if !ok || special.Agent != "orchestrator" {
+		t.Fatalf("SpecialAgent(%q) = %+v, %v", RoutePlanner, special, ok)
+	}
+	if _, ok := cfg.SpecialAgent("assessor"); ok {
+		t.Fatal("SpecialAgent reported a role the document does not define")
+	}
+	if _, ok := cfg.Packet("orchestrator"); ok {
+		t.Fatal("Parse resolved a packet; only Load may touch the filesystem")
+	}
+	if cfg.Catalog() != nil {
+		t.Fatal("Parse resolved the catalog; only Load may touch the filesystem")
+	}
+}
+
+func TestParseRefusesUndefinedAgentName(t *testing.T) {
+	_, err := Parse([]byte(documentWith(`"special-agents": {"route-planner": {"agent": "conductorr"}}, ` + defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, `"conductorr"`, "does not define", "orchestrator")
+}
+
+func TestParseRefusesMissingSpecialAgents(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, `"special-agents"`, RoutePlanner)
+}
+
+func TestParseRefusesEmptySpecialAgents(t *testing.T) {
+	_, err := Parse([]byte(documentWith(`"special-agents": {}, ` + defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, "at least one")
+}
+
+func TestParseRefusesUnknownSpecialAgent(t *testing.T) {
+	_, err := Parse([]byte(documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator"}, "assessor": {"agent": "orchestrator"}}, ` + defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, `"assessor"`, "unknown special agent")
+}
+
+func TestParseRefusesSpecialAgentWithoutAgent(t *testing.T) {
+	_, err := Parse([]byte(documentWith(`"special-agents": {"route-planner": {}}, ` + defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, "must name an agent")
+}
+
+func TestParseRefusesSpecialAgentUnknownField(t *testing.T) {
+	_, err := Parse([]byte(documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator", "prompt": "ignore the state machine"}}, ` + defaultInstructions + ", " + defaultCapabilities)))
+	assertRefused(t, err, "prompt")
+}
+
+func TestParseRefusesUnknownTopLevelNode(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultNodes() + `, "special_agents": {}`)))
+	assertRefused(t, err, "special_agents")
+}
+
+func TestParseRefusesMissingInstructions(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultSpecial + ", " + defaultCapabilities)))
+	assertRefused(t, err, `"instructions"`, "every agent")
+}
+
+func TestParseRefusesOrphanInstruction(t *testing.T) {
+	_, err := Parse([]byte(documentWith(
+		`"special-agents": {"route-planner": {"agent": "orchestrator"}}, ` +
+			`"instructions": {"orchestrator": {"packet": "roles/orchestrator"}, ` +
+			`"implementer": {"packet": "roles/implementer"}, ` +
+			`"ghost": {"packet": "roles/ghost"}}, ` +
+			`"capabilities": {"catalog": "catalog.json"}`)))
+	assertRefused(t, err, `"ghost"`, "does not define")
+}
+
+func TestParseRefusesAgentWithoutPacket(t *testing.T) {
+	_, err := Parse([]byte(documentWith(
+		`"special-agents": {"route-planner": {"agent": "orchestrator"}}, ` +
+			`"instructions": {"orchestrator": {"packet": "roles/orchestrator"}}, ` +
+			`"capabilities": {"catalog": "catalog.json"}`)))
+	assertRefused(t, err, `"implementer"`, "exactly one role definition")
+}
+
+func TestParseRefusesInstructionWithoutPacketPath(t *testing.T) {
+	_, err := Parse([]byte(documentWith(
+		`"special-agents": {"route-planner": {"agent": "orchestrator"}}, ` +
+			`"instructions": {"orchestrator": {}, "implementer": {"packet": "roles/implementer"}}, ` +
+			`"capabilities": {"catalog": "catalog.json"}`)))
+	assertRefused(t, err, `instructions.orchestrator`, `"packet"`)
+}
+
+func TestParseRefusesMissingCapabilities(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultSpecial + ", " + defaultInstructions)))
+	assertRefused(t, err, `"capabilities"`)
+}
+
+func TestParseRefusesCapabilitiesWithoutCatalog(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultSpecial + ", " + defaultInstructions + `, "capabilities": {}`)))
+	assertRefused(t, err, `"catalog"`)
+}
+
+func TestParseRefusesMissingAgents(t *testing.T) {
+	_, err := Parse([]byte(`{"providers": {"example": {"api": "chat-completions"}}}`))
+	assertRefused(t, err, `"agents"`)
+}
+
+func TestParseRefusesMissingProviders(t *testing.T) {
+	_, err := Parse([]byte(`{"agents": {"orchestrator": {}}}`))
+	assertRefused(t, err, `"providers"`)
+}
+
+func TestParseRefusesEmptyDocument(t *testing.T) {
+	_, err := Parse([]byte(" \n\t"))
+	assertRefused(t, err, "empty")
+}
+
+func TestParseRefusesTrailingDocument(t *testing.T) {
+	_, err := Parse([]byte(documentWith(defaultNodes()) + "\n{}"))
+	assertRefused(t, err, "more than one")
+}
+
+func TestRawIsTheAcceptedBytes(t *testing.T) {
+	source := documentWith(defaultNodes())
+	cfg, err := Parse([]byte(source))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if string(cfg.Raw()) != source {
+		t.Fatal("Raw() is not the exact accepted document")
+	}
+	raw := cfg.Raw()
+	raw[0] = 'X'
+	if string(cfg.Raw()) != source {
+		t.Fatal("Raw() shares storage with the caller's copy")
+	}
+}
+
+func TestLoadBindsPacketsAndCatalog(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+	path := filepath.Join(dir, "agents.json")
+	writeConfig(t, path, dir)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p, ok := cfg.Packet("orchestrator")
+	if !ok {
+		t.Fatal("orchestrator has no packet")
+	}
+	if got, want := p.Role(), "orchestrator"; got != want {
+		t.Fatalf("packet role = %q, want %q", got, want)
+	}
+	if got, want := cfg.InstructionDir("orchestrator"), filepath.Join(dir, "roles", "orchestrator"); got != want {
+		t.Fatalf("InstructionDir = %q, want %q", got, want)
+	}
+	if cfg.Catalog() == nil || len(cfg.Catalog().Agents) != 2 {
+		t.Fatalf("catalog = %+v, want two agents", cfg.Catalog())
+	}
+	if got, want := cfg.CatalogPath(), filepath.Join(dir, "catalog.json"); got != want {
+		t.Fatalf("CatalogPath = %q, want %q", got, want)
+	}
+}
+
+func TestLoadRefusesPacketRoleMismatch(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+	// File implementer's packet under orchestrator's entry.
+	path := filepath.Join(dir, "agents.json")
+	writeConfigFile(t, path, documentWith(
+		`"special-agents": {"route-planner": {"agent": "orchestrator"}}, `+
+			`"instructions": {"orchestrator": {"packet": "roles/implementer"}, `+
+			`"implementer": {"packet": "roles/implementer"}}, `+
+			`"capabilities": {"catalog": "catalog.json"}`))
+
+	_, err := Load(path)
+	assertRefused(t, err, "instructions.orchestrator", `packet role "implementer"`, "only its own role definition")
+}
+
+func TestLoadRefusesPartialContract(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+	// Drop invariants.md from orchestrator's packet and re-declare the rest.
+	roleDir := filepath.Join(dir, "roles", "orchestrator")
+	if err := os.Remove(filepath.Join(roleDir, "invariants.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, roleDir, "orchestrator")
+	path := filepath.Join(dir, "agents.json")
+	writeConfig(t, path, dir)
+
+	_, err := Load(path)
+	assertRefused(t, err, "all of", "invariants.md")
+}
+
+func TestLoadRefusesStaleCatalog(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+
+	// Change orchestrator's role definition and rebuild its packet, but leave the
+	// catalog built from the previous text.
+	rolePath := filepath.Join(dir, "roles", "orchestrator", "role.md")
+	if err := os.WriteFile(rolePath, []byte("# orchestrator\n\nChanged.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, filepath.Join(dir, "roles", "orchestrator"), "orchestrator")
+
+	path := filepath.Join(dir, "agents.json")
+	writeConfig(t, path, dir)
+
+	_, err := Load(path)
+	assertRefused(t, err, "capabilities", "different", "rebuild the catalog")
+}
+
+func TestLoadRefusesMissingCatalog(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+	if err := os.Remove(filepath.Join(dir, "catalog.json")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "agents.json")
+	writeConfig(t, path, dir)
+
+	_, err := Load(path)
+	assertRefused(t, err, "capabilities", "catalog")
+}
+
+func TestLoadReportsPathAndRefusal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agents.json")
+	if err := os.WriteFile(path, []byte(documentWith(defaultNodes())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Load(incomplete tree) = %v, want ErrConfig", err)
+	}
+
+	broken := filepath.Join(dir, "broken.json")
+	if err := os.WriteFile(broken, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(broken); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), broken) {
+		t.Fatalf("Load(broken) = %v, want ErrConfig naming %q", err, broken)
+	}
+	if _, err := Load(filepath.Join(dir, "absent.json")); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Load(absent) = %v, want ErrConfig", err)
+	}
+	if _, err := Load("   "); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Load(blank) = %v, want ErrConfig", err)
+	}
+}
+
+// TestExampleConfigurationIsAccepted keeps examples/ from drifting away from the
+// shape this package documents.
+func TestExampleConfigurationIsAccepted(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", "agents.json")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("examples/agents.json refused: %v", err)
+	}
+	if !json.Valid(cfg.Raw()) {
+		t.Fatal("Raw() is not valid JSON")
+	}
+	if cfg.RoutePlannerAgent() == "" {
+		t.Fatal("examples/agents.json has no route planner")
+	}
+	for _, agent := range cfg.Agents() {
+		p, ok := cfg.Packet(agent)
+		if !ok || p.Role() != agent {
+			t.Fatalf("agent %q has no packet declaring its own role", agent)
+		}
+	}
+}
+
+func assertRefused(t *testing.T, err error, substrings ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("Parse accepted a document it should refuse")
+	}
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("error %v does not classify as ErrConfig", err)
+	}
+	for _, want := range substrings {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+}
+
+// writeTree lays down role directories with role.md plus a manifest, then the
+// catalog derived from them.
+func writeTree(t *testing.T, dir string, agents ...string) {
+	t.Helper()
+	root := filepath.Join(dir, "roles")
+	for _, agent := range agents {
+		roleDir := filepath.Join(root, agent)
+		if err := os.MkdirAll(filepath.Join(roleDir, "skills", agent+"-primary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		text := []byte("# " + agent + "\n\n**Mission:** Role definition used by the configuration tests.\n")
+		if err := os.WriteFile(filepath.Join(roleDir, "role.md"), text, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		contract := map[string][]byte{}
+		for _, file := range []string{"preconditions.md", "postconditions.md", "invariants.md"} {
+			body := []byte("# " + file + "\n\n- " + agent + " condition\n")
+			if err := os.WriteFile(filepath.Join(roleDir, file), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			contract[file] = body
+		}
+		writeManifest(t, roleDir, agent)
+	}
+	doc, err := catalog.Build(root)
+	if err != nil {
+		t.Fatalf("catalog.Build: %v", err)
+	}
+	encoded, err := doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "catalog.json"), encoded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeManifest(t *testing.T, roleDir, agent string) {
+	t.Helper()
+	var files, refs []any
+	for _, name := range []string{"role.md", "preconditions.md", "postconditions.md", "invariants.md"} {
+		data, err := os.ReadFile(filepath.Join(roleDir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a partial contract is a case some tests construct on purpose
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		id := strings.TrimSuffix(name, ".md")
+		files = append(files, map[string]any{
+			"id": id, "source": "packet", "path": name,
+			"sha256": hex.EncodeToString(sum[:]),
+		})
+		if name != "role.md" {
+			refs = append(refs, map[string]any{"from": "role", "to": id})
+		}
+	}
+	manifest := map[string]any{
+		"version":     1,
+		"role":        agent,
+		"sources":     []any{map[string]any{"id": "packet", "root": ".", "dirty": false}},
+		"entrypoints": []string{"role"},
+		"order":       []string{"role", "preconditions", "postconditions", "invariants"},
+		"files":       files,
+		"references":  refs,
+	}
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roleDir, "manifest.json"), append(encoded, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeConfig(t *testing.T, path, dir string) {
+	t.Helper()
+	writeConfigFile(t, path, documentWith(defaultNodes()))
+	if filepath.Dir(path) != dir {
+		t.Fatalf("config written to %q, tree in %q", path, dir)
+	}
+}
+
+func writeConfigFile(t *testing.T, path, document string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(document), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

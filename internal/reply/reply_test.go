@@ -1,0 +1,139 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package reply
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func server(t *testing.T, respond func(call int) string) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int64
+	handler := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(respond(int(calls.Add(1)))))
+	}))
+	t.Cleanup(handler.Close)
+	return handler
+}
+
+func TestLastAssistantWaitsThroughToolCallTurns(t *testing.T) {
+	handler := server(t, func(call int) string {
+		if call < 3 {
+			return `{"data":[{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"}]}`
+		}
+		return `{"data":[{"id":"msg_final","type":"assistant","finish":"stop","text":"{\"version\":1}"},{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	text, err := reader.LastAssistant(context.Background())
+	if err != nil || string(text) != `{"version":1}` {
+		t.Fatalf("reply: %q %v", text, err)
+	}
+}
+
+func TestLastAssistantAbandonsOnlyAfterInactivity(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 150 * time.Millisecond, Poll: 10 * time.Millisecond}
+	started := time.Now()
+	_, err := reader.LastAssistant(context.Background())
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "150ms") {
+		t.Fatalf("idle timeout: %v", err)
+	}
+	if elapsed < 140*time.Millisecond {
+		t.Fatalf("abandoned after %s, before the inactivity window", elapsed)
+	}
+}
+
+// A turn cut off at the model's output limit did not finish. Reporting it as a
+// JSON problem hides the cause; the step must name the truncation.
+func TestLastAssistantNamesATruncatedTurn(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_cut","type":"assistant","finish":"length","text":"Now I will write the plan"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 10 * time.Second, Poll: 10 * time.Millisecond}
+	started := time.Now()
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "truncated at the model's output limit") {
+		t.Fatalf("truncated turn: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("a truncated turn was waited out for %s", elapsed)
+	}
+}
+
+// The runtime carries the gateway's explanation on the message. A refusal that
+// says only finish="error" sends the next reader digging through gateway traces
+// for a sentence that was already in the reply.
+func TestLastAssistantNamesTheRuntimeError(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_err","type":"assistant","finish":"error",` +
+			`"error":{"message":"all model choices for agent x failed: empty_completion","type":"all_providers_failed"}}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond}
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil {
+		t.Fatal("an errored turn was accepted")
+	}
+	for _, want := range []string{"all_providers_failed", "empty_completion"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal should carry %q: %v", want, err)
+		}
+	}
+}
+
+// An older finished turn is history: it must never be read as the result of a
+// session whose newest turn is still in progress.
+func TestLastAssistantNeverReturnsAnOlderTurn(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"},` +
+			`{"id":"msg_stale","type":"assistant","finish":"stop","text":"an answer the agent has moved past"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 150 * time.Millisecond, Poll: 10 * time.Millisecond}
+	text, err := reader.LastAssistant(context.Background())
+	if err == nil {
+		t.Fatalf("a stale turn was returned: %q", text)
+	}
+}
+
+func TestLastAssistantHonoursAnOptionalHardCap(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_` + time.Now().Format("150405.000000000") + `","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 10 * time.Second, MaxDuration: 120 * time.Millisecond, Poll: 10 * time.Millisecond}
+	started := time.Now()
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "hard cap") {
+		t.Fatalf("hard cap: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("hard cap ignored: %s", elapsed)
+	}
+}
+
+func TestLastAssistantFailsFastOnAuthentication(t *testing.T) {
+	handler := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(handler.Close)
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond}
+	started := time.Now()
+	if _, err := reader.LastAssistant(context.Background()); err == nil {
+		t.Fatal("401 accepted")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("401 retried for %s", elapsed)
+	}
+}

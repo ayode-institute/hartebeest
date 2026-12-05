@@ -1,0 +1,408 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package machine reads and validates the declared state machine a route walks.
+//
+// The machine is the documented edge set: every state names the agents it admits,
+// the states it may move to, and the evidence a step in it must produce. A state
+// with no exit evidence is refused, because that is an ungated transition; a state
+// that cannot reach a terminal state is refused, because that is a dead end; and a
+// state nothing reaches from `start` is refused, because it is decoration.
+//
+// Nothing here knows any particular process. Which states exist, which agents act
+// in them and what counts as evidence is the machine document's business; this
+// package only proves the document is a machine.
+package machine
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// ErrMachine classifies every document this package refuses.
+var ErrMachine = errors.New("machine refused")
+
+// maxBytes bounds one machine document so a hostile file cannot exhaust memory.
+const maxBytes = 1 << 20
+
+// idPattern keeps state and machine identifiers usable as map keys and in prose.
+var idPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+
+// State is one node: who may act in it, where it leads, and what a step must show.
+type State struct {
+	Agents []string `json:"agents"`
+	Next   []Edge   `json:"next"`
+	Exit   []string `json:"exit"`
+}
+
+// Guard is one machine-owned condition over the exit evidence a state produced.
+// A guard names an evidence item, a dotted field inside that item's artifact
+// document, and the value(s) the field must hold for the edge to fire.
+type Guard struct {
+	Evidence string            `json:"evidence"`
+	Field    string            `json:"field"`
+	Equals   json.RawMessage   `json:"equals,omitempty"`
+	In       []json.RawMessage `json:"in,omitempty"`
+}
+
+// Requirement is one precondition of the state being entered. Condition names
+// where the agent declares it, so an edge cannot invent a precondition; Check
+// names the probe that decides it. A judgement precondition has no probe: the
+// entering instance reports it, and the router never guesses.
+type Requirement struct {
+	Condition string `json:"condition"`
+	Check     string `json:"check"`
+}
+
+// Edge is one declared transition: where it goes, when it may fire, and what
+// the target state requires. A bare state name is an unconditional edge.
+type Edge struct {
+	To       string        `json:"to"`
+	When     []Guard       `json:"when,omitempty"`
+	Requires []Requirement `json:"requires,omitempty"`
+}
+
+// guarded reports whether the edge carries any condition at all.
+func (e Edge) guarded() bool { return len(e.When) > 0 }
+
+// UnmarshalJSON accepts either a bare state name (an unconditional edge) or the
+// full edge object, so a machine that declares no branches stays terse.
+func (e *Edge) UnmarshalJSON(data []byte) error {
+	var name string
+	if err := json.Unmarshal(data, &name); err == nil {
+		*e = Edge{To: name}
+		return nil
+	}
+	type plain Edge
+	var decoded plain
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	*e = Edge(decoded)
+	return nil
+}
+
+// Machine is a declared state machine.
+type Machine struct {
+	Version   int              `json:"version"`
+	ID        string           `json:"id"`
+	Start     string           `json:"start"`
+	States    map[string]State `json:"states"`
+	Terminal  []string         `json:"terminal"`
+	MaxVisits int              `json:"maxVisits"`
+	// RequireHandoff makes every non-terminal step owe the phase its evidence
+	// routes to a brief. A machine whose steps have nothing to hand on leaves it
+	// unset; this repository's delivery process sets it, so a phase cannot leave
+	// its successor to rediscover what it established.
+	RequireHandoff bool `json:"requireHandoff,omitempty"`
+	// OnExhausted names the terminal a walk enters when a state has used up
+	// maxVisits. A bounded loop that cannot end is a hang with extra steps, so
+	// the bound exits somewhere declared rather than halting with no outcome.
+	OnExhausted string `json:"onExhausted,omitempty"`
+
+	// Path and Digest describe the bytes this machine was read from. The digest is
+	// the SHA-256 of those exact bytes, so a route that names a digest names a
+	// document, never "whatever the file says today".
+	Path   string `json:"-"`
+	Digest string `json:"-"`
+}
+
+func refuse(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrMachine, fmt.Sprintf(format, args...))
+}
+
+// Load reads, decodes and validates one machine document.
+func Load(path string) (*Machine, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, refuse("%s: %v", path, err)
+	}
+	data, err := os.ReadFile(absolute)
+	if err != nil {
+		return nil, refuse("%s: %v", path, err)
+	}
+	m, err := Parse(data)
+	if err != nil {
+		return nil, refuse("%s: %v", path, err)
+	}
+	m.Path = absolute
+	return m, nil
+}
+
+// Parse decodes and validates a machine document, retaining nothing it did not accept.
+func Parse(data []byte) (*Machine, error) {
+	if len(data) == 0 {
+		return nil, refuse("empty document")
+	}
+	if len(data) > maxBytes {
+		return nil, refuse("document is %d bytes; the limit is %d", len(data), maxBytes)
+	}
+	var m Machine
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&m); err != nil {
+		return nil, refuse("invalid JSON: %v", err)
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, refuse("trailing content after the document")
+	}
+	sum := sha256.Sum256(data)
+	m.Digest = hex.EncodeToString(sum[:])
+	if err := m.validate(); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (m *Machine) validate() error {
+	if m.Version != 1 {
+		return refuse("version must be 1")
+	}
+	if !idPattern.MatchString(m.ID) {
+		return refuse("id %q must match %s", m.ID, idPattern)
+	}
+	if len(m.States) == 0 {
+		return refuse("states must not be empty")
+	}
+	if _, ok := m.States[m.Start]; !ok {
+		return refuse("start %q is not a declared state", m.Start)
+	}
+	if m.MaxVisits < 1 {
+		return refuse("maxVisits must be at least 1")
+	}
+	if len(m.Terminal) == 0 {
+		return refuse("terminal must name at least one state")
+	}
+	terminal := map[string]bool{}
+	for _, name := range m.Terminal {
+		if _, ok := m.States[name]; !ok {
+			return refuse("terminal %q is not a declared state", name)
+		}
+		if terminal[name] {
+			return refuse("terminal %q is declared twice", name)
+		}
+		terminal[name] = true
+	}
+	if m.OnExhausted != "" && !terminal[m.OnExhausted] {
+		return refuse("onExhausted %q is not a declared terminal state", m.OnExhausted)
+	}
+	for name, state := range m.States {
+		if err := validateState(name, state, m.States, terminal); err != nil {
+			return err
+		}
+	}
+	if err := m.reachableFromStart(); err != nil {
+		return err
+	}
+	return m.reachesTerminal()
+}
+
+func validateState(name string, state State, states map[string]State, terminal map[string]bool) error {
+	if !idPattern.MatchString(name) {
+		return refuse("state %q must match %s", name, idPattern)
+	}
+	if len(state.Agents) == 0 {
+		return refuse("state %q admits no agent", name)
+	}
+	if seen := duplicates(state.Agents); len(seen) > 0 {
+		return refuse("state %q repeats agent(s) %s", name, strings.Join(seen, ", "))
+	}
+	if len(state.Exit) == 0 {
+		return refuse("state %q declares no exit evidence; an ungated transition is not allowed", name)
+	}
+	if seen := duplicates(state.Exit); len(seen) > 0 {
+		return refuse("state %q repeats evidence %s", name, strings.Join(seen, ", "))
+	}
+	if terminal[name] {
+		if len(state.Next) > 0 {
+			return refuse("terminal state %q declares transitions %s", name, strings.Join(targets(state.Next), ", "))
+		}
+		return nil
+	}
+	if len(state.Next) == 0 {
+		return refuse("non-terminal state %q declares no transition", name)
+	}
+	seenTarget := map[string]bool{}
+	guarded := 0
+	for _, edge := range state.Next {
+		if _, ok := states[edge.To]; !ok {
+			return refuse("state %q moves to undeclared state %q", name, edge.To)
+		}
+		if seenTarget[edge.To] {
+			return refuse("state %q declares two edges to %q; the router could not choose between them", name, edge.To)
+		}
+		seenTarget[edge.To] = true
+		if edge.guarded() {
+			guarded++
+		}
+		if err := validateEdge(name, edge); err != nil {
+			return err
+		}
+	}
+	// A mixed state is unroutable: an unconditional edge always fires, so every
+	// guarded edge beside it could never be selected, and the branch would be
+	// decoration. A state either branches on evidence or walks a single edge.
+	if guarded != 0 && guarded != len(state.Next) {
+		return refuse("state %q mixes %d guarded and %d unguarded edges; a state branches on evidence or not at all",
+			name, guarded, len(state.Next)-guarded)
+	}
+	return nil
+}
+
+func validateEdge(name string, edge Edge) error {
+	for index, guard := range edge.When {
+		where := fmt.Sprintf("state %q edge -> %q guard %d", name, edge.To, index+1)
+		if guard.Evidence == "" {
+			return refuse("%s names no evidence", where)
+		}
+		if guard.Field == "" {
+			return refuse("%s names no field", where)
+		}
+		if len(guard.Equals) > 0 && len(guard.In) > 0 {
+			return refuse("%s declares both equals and in; one comparison per guard", where)
+		}
+		if len(guard.Equals) == 0 && len(guard.In) == 0 {
+			return refuse("%s declares neither equals nor in", where)
+		}
+	}
+	for index, requirement := range edge.Requires {
+		where := fmt.Sprintf("state %q edge -> %q requirement %d", name, edge.To, index+1)
+		if requirement.Condition == "" {
+			return refuse("%s names no condition", where)
+		}
+		if requirement.Check == "" {
+			return refuse("%s names no check", where)
+		}
+	}
+	return nil
+}
+
+// targets lists an edge set's destinations, for messages.
+func targets(edges []Edge) []string {
+	names := make([]string, 0, len(edges))
+	for _, edge := range edges {
+		names = append(names, edge.To)
+	}
+	return names
+}
+
+// reachableFromStart refuses a state nothing can enter: an unreachable state is a
+// claim about the process that no step can ever satisfy.
+func (m *Machine) reachableFromStart() error {
+	seen := map[string]bool{m.Start: true}
+	queue := []string{m.Start}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, edge := range m.States[current].Next {
+			if !seen[edge.To] {
+				seen[edge.To] = true
+				queue = append(queue, edge.To)
+			}
+		}
+	}
+	var unreachable []string
+	for name := range m.States {
+		if !seen[name] {
+			unreachable = append(unreachable, name)
+		}
+	}
+	if len(unreachable) > 0 {
+		sort.Strings(unreachable)
+		return refuse("state(s) unreachable from %q: %s", m.Start, strings.Join(unreachable, ", "))
+	}
+	return nil
+}
+
+// reachesTerminal refuses a state that cannot end: a route that enters it could
+// never complete, and no amount of evidence would make it complete.
+func (m *Machine) reachesTerminal() error {
+	terminals := map[string]bool{}
+	for _, name := range m.Terminal {
+		terminals[name] = true
+	}
+	reaches := map[string]bool{}
+	var walk func(string) bool
+	walk = func(name string) bool {
+		if terminals[name] {
+			return true
+		}
+		if value, done := reaches[name]; done {
+			return value
+		}
+		reaches[name] = false // cycle guard: a state in a cycle that cannot end does not end
+		for _, edge := range m.States[name].Next {
+			if walk(edge.To) {
+				reaches[name] = true
+				return true
+			}
+		}
+		return false
+	}
+	var dead []string
+	for name := range m.States {
+		if !walk(name) {
+			dead = append(dead, name)
+		}
+	}
+	if len(dead) > 0 {
+		sort.Strings(dead)
+		return refuse("state(s) cannot reach a terminal state: %s", strings.Join(dead, ", "))
+	}
+	return nil
+}
+
+// Targets lists the states this state may move to.
+func (s State) Targets() []string { return targets(s.Next) }
+
+// IsTerminal reports whether a state ends a walk.
+func (m *Machine) IsTerminal(name string) bool {
+	for _, terminal := range m.Terminal {
+		if terminal == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Edge returns the declared edge from one state to another, if the machine has one.
+func (m *Machine) Edge(from, to string) (Edge, bool) {
+	state, ok := m.States[from]
+	if !ok {
+		return Edge{}, false
+	}
+	for _, edge := range state.Next {
+		if edge.To == to {
+			return edge, true
+		}
+	}
+	return Edge{}, false
+}
+
+func duplicates(values []string) []string {
+	seen := map[string]bool{}
+	var repeated []string
+	for _, value := range values {
+		if seen[value] {
+			repeated = append(repeated, value)
+			continue
+		}
+		seen[value] = true
+	}
+	sort.Strings(repeated)
+	return repeated
+}
