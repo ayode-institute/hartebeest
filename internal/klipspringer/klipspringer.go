@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -305,13 +306,29 @@ func (s *Session) ForceStop(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	pids := make([]int, 0, 3)
+	// The Klipspringer the launcher started is a supervisor that spawns the run
+	// process, which in turn owns the gateway and the runtime; those children
+	// escape the supervisor's process group. Kill the tree, not the group.
+	seeds := make([]int, 0, 3)
 	if s.command != nil && s.command.Process != nil {
-		pids = append(pids, s.command.Process.Pid)
+		seeds = append(seeds, s.command.Process.Pid)
 	}
 	for _, pid := range []int{s.Ready.Gateway.PID, s.Ready.OpenCode.PID} {
-		if pid > 1 && pid != os.Getpid() {
-			pids = append(pids, pid)
+		seeds = append(seeds, pid)
+	}
+	seen := map[int]bool{}
+	pids := make([]int, 0, 8)
+	add := func(pid int) {
+		if pid <= 1 || pid == os.Getpid() || seen[pid] {
+			return
+		}
+		seen[pid] = true
+		pids = append(pids, pid)
+	}
+	for _, seed := range seeds {
+		add(seed)
+		for _, child := range descendants(seed) {
+			add(child)
 		}
 	}
 	signal := func(sig syscall.Signal, direct bool) {
@@ -345,6 +362,38 @@ func (s *Session) ForceStop(timeout time.Duration) error {
 	}
 	s.closeLog()
 	return fmt.Errorf("%w: instance processes still alive after %s: %v", ErrLaunch, timeout+remaining, pids)
+}
+
+// descendants lists every live descendant of one process, read from procfs. A
+// child that called setsid leaves its parent's process group but not its parent.
+func descendants(root int) []int {
+	var out []int
+	seen := map[int]bool{root: true}
+	queue := []int{root}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		paths, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", pid))
+		if err != nil {
+			continue
+		}
+		for _, path := range paths {
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				continue
+			}
+			for _, field := range strings.Fields(string(data)) {
+				child, convErr := strconv.Atoi(field)
+				if convErr != nil || child <= 1 || seen[child] {
+					continue
+				}
+				seen[child] = true
+				out = append(out, child)
+				queue = append(queue, child)
+			}
+		}
+	}
+	return out
 }
 
 // anyAlive reports whether any of the given processes is still running. A

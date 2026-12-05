@@ -170,7 +170,13 @@ func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
 		}
 		return command
 	}
-	primary, gateway, runtime := start(), start(), start()
+	// The primary carries a child of its own: a killed supervisor must not leave
+	// its run process behind.
+	primary := exec.Command("sh", "-c", "sleep 300 & wait")
+	if err := primary.Start(); err != nil {
+		t.Fatalf("start fixture: %v", err)
+	}
+	gateway, runtime := start(), start()
 	t.Cleanup(func() {
 		for _, command := range []*exec.Cmd{primary, gateway, runtime} {
 			_ = command.Process.Kill()
@@ -181,6 +187,17 @@ func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
 	session.Ready.Gateway.PID = gateway.Process.Pid
 	session.Ready.OpenCode.PID = runtime.Process.Pid
 
+	// Record the descendant BEFORE the kill: afterwards there is nothing to find.
+	var children []int
+	for attempt := 0; attempt < 100 && len(children) == 0; attempt++ {
+		children = descendants(primary.Process.Pid)
+		if len(children) == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if len(children) == 0 {
+		t.Fatal("SETUP: the fixture has no child to prove the descendant walk")
+	}
 	if err := session.ForceStop(2 * time.Second); err != nil {
 		t.Fatalf("ForceStop: %v", err)
 	}
@@ -191,6 +208,11 @@ func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
 	} {
 		if anyAlive([]int{pid}) {
 			t.Fatalf("%s (%d) survived ForceStop", name, pid)
+		}
+	}
+	for _, child := range children {
+		if anyAlive([]int{child}) {
+			t.Fatalf("descendant %d survived ForceStop", child)
 		}
 	}
 }
