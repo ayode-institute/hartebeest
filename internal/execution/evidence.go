@@ -46,7 +46,14 @@ func parseEvidence(object []byte, stepID string, exit []string, target string, r
 	}
 	var evidence Evidence
 	decoder := json.NewDecoder(bytes.NewReader(object))
-	decoder.DisallowUnknownFields()
+	// Unknown fields are IGNORED, not refused. The envelope's job is to carry the
+	// answer, and a missing required field is still a defect — version, step id,
+	// every exit evidence name, its artifact and the brief are all checked below.
+	// An extra field is noise: a reviewer whose step is *about* routing wrote the
+	// verdict's `routing` into its reply as well, the decoder refused it, and a
+	// review with one finding left died at the envelope after fifty minutes.
+	// Refusing noise does not make the answer more correct; it only makes the
+	// harness more expensive.
 	if err := decoder.Decode(&evidence); err != nil {
 		return nil, nil, fmt.Errorf("%w: step %s evidence: %v", ErrExecution, stepID, err)
 	}
