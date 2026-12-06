@@ -7,6 +7,7 @@
 package execution
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -86,6 +87,7 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	}
 	builder.WriteString("\nWrite each artifact to a file, then answer with exactly one JSON object and nothing else:\n\n")
 	renderEvidenceSchema(&builder, id, state.Exit, terminal)
+	renderArtifactContract(&builder, state)
 
 	builder.WriteString("Rules, all enforced:\n")
 	builder.WriteString("- The object carries no member outside the schema, and version is 1.\n")
@@ -200,4 +202,83 @@ func renderGuards(guards []machine.Guard) string {
 		parts = append(parts, fmt.Sprintf("%s.%s is one of [%s]", guard.Evidence, guard.Field, strings.Join(values, ", ")))
 	}
 	return strings.Join(parts, " and ")
+}
+
+// renderArtifactContract states what the router reads out of each artifact, at
+// the top level of the document. A reviewer once produced a correct verdict —
+// `request_changes`, `routing: "revise"`, eight findings — nested under
+// `verdict`, and the route stopped because `routing` was somewhere the guard
+// does not look. The edge conditions were printed; the artifact's own contract
+// was not.
+func renderArtifactContract(builder *strings.Builder, state machine.State) {
+	type field struct {
+		path    string
+		values  []string
+		targets map[string][]string
+	}
+	fields := map[string]map[string]*field{}
+	order := []string{}
+	for _, edge := range state.Next {
+		for _, guard := range edge.When {
+			if guard.Field == "" {
+				continue
+			}
+			if fields[guard.Evidence] == nil {
+				fields[guard.Evidence] = map[string]*field{}
+			}
+			item := fields[guard.Evidence][guard.Field]
+			if item == nil {
+				item = &field{path: guard.Field, targets: map[string][]string{}}
+				fields[guard.Evidence][guard.Field] = item
+				order = append(order, guard.Evidence+"\x00"+guard.Field)
+			}
+			values := []string{}
+			if len(guard.Equals) > 0 {
+				values = append(values, unquote(string(guard.Equals)))
+			}
+			for _, value := range guard.In {
+				values = append(values, unquote(string(value)))
+			}
+			for _, value := range values {
+				item.values = append(item.values, value)
+				item.targets[value] = append(item.targets[value], edge.To)
+			}
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+	builder.WriteString("\n## What the router reads from your artifacts\n\n")
+	builder.WriteString("These fields are read from the **top level** of the artifact document. A field nested inside another object is not read, and the edge that needs it cannot fire.\n\n")
+	for _, key := range order {
+		parts := strings.SplitN(key, "\x00", 2)
+		item := fields[parts[0]][parts[1]]
+		fmt.Fprintf(builder, "- `%s` → `%s` (top level), one of: ", parts[0], item.path)
+		seen := map[string]bool{}
+		unique := []string{}
+		for _, value := range item.values {
+			if seen[value] {
+				continue
+			}
+			seen[value] = true
+			unique = append(unique, value)
+		}
+		for index, value := range unique {
+			if index > 0 {
+				builder.WriteString(", ")
+			}
+			targets := strings.Join(item.targets[value], ", ")
+			fmt.Fprintf(builder, "`%q` → %s", value, targets)
+		}
+		builder.WriteString("\n")
+	}
+	builder.WriteString("\n")
+}
+
+func unquote(raw string) string {
+	var value string
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return strings.Trim(raw, `"`)
+	}
+	return value
 }

@@ -1,0 +1,67 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/route"
+)
+
+// A reviewer produced a correct verdict — `request_changes`, routing "revise",
+// eight findings — nested under `verdict`. The router reads the field at the top
+// level of the artifact, found nothing, and the route stopped after two hours of
+// work. The edge conditions were printed; the artifact's own contract was not.
+func TestStepPromptStatesWhatTheRouterReads(t *testing.T) {
+	state := machine.State{
+		Agents: []string{"agent-plan-reviewer"},
+		Exit:   []string{"plan-review.verdict"},
+		Next: []machine.Edge{
+			{To: "implemented", When: []machine.Guard{{Evidence: "plan-review.verdict", Field: "routing", Equals: json.RawMessage(`"approve"`)}}},
+			{To: "planned", When: []machine.Guard{{Evidence: "plan-review.verdict", Field: "routing", Equals: json.RawMessage(`"revise"`)}}},
+		},
+	}
+	document := &machine.Machine{States: map[string]machine.State{
+		"plan-reviewed": state,
+		"implemented":   {Agents: []string{"agent-implementation"}},
+		"planned":       {Agents: []string{"agent-planning"}},
+	}}
+	prompt := string(stepPrompt("plan-reviewed-1", "plan-reviewed",
+		route.Step{Agent: "agent-plan-reviewer", Objective: "review the plan"}, state, document,
+		"/tmp/instance", "", "", nil, nil, ""))
+
+	for _, want := range []string{
+		"What the router reads from your artifacts",
+		"**top level**",
+		"`plan-review.verdict` → `routing` (top level)",
+		"`\"approve\"` → implemented",
+		"`\"revise\"` → planned",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the prompt does not state %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// A state whose edges carry no guards has nothing to contract about; an empty
+// heading would be noise in every such prompt.
+func TestStepPromptOmitsTheContractWithoutGuards(t *testing.T) {
+	state := machine.State{Agents: []string{"agent-implementation"}, Exit: []string{"change.checkpointed"}, Next: []machine.Edge{{To: "feature-reviewed"}}}
+	document := &machine.Machine{States: map[string]machine.State{
+		"implemented":      state,
+		"feature-reviewed": {Agents: []string{"agent-feature-reviewer"}},
+	}}
+	prompt := string(stepPrompt("implemented-1", "implemented",
+		route.Step{Agent: "agent-implementation", Objective: "implement"}, state, document,
+		"/tmp/instance", "", "", nil, nil, ""))
+	if strings.Contains(prompt, "What the router reads from your artifacts") {
+		t.Fatalf("an unguarded state rendered a contract:\n%s", prompt)
+	}
+}
