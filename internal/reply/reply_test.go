@@ -282,3 +282,27 @@ func TestExtractObjectToleratesAPreambleButRefusesTwoAnswers(t *testing.T) {
 		t.Fatal("an unterminated answer was accepted")
 	}
 }
+
+// The reply from plan-reviewed-3 was well-formed prose plus well-formed JSON except
+// for one bracket: `"yoursToDecide":["a","b"}}`. The first version of the scanner
+// reported "the reply contains 5 JSON objects", which would send the next reader
+// hunting an ambiguity that does not exist. The refusal must name the malformed
+// envelope and where it is — and must never accept one of its members instead.
+func TestExtractObjectNamesABrokenEnvelopeRatherThanCountingItsMembers(t *testing.T) {
+	reply := "The verdict is `request_changes` with routing `revise`. Writing the handoff now.\n\n" +
+		`{"version":1,"step":"plan-reviewed-3","evidence":[{"name":"plan-review.verdict","artifact":"plan-review.verdict.json"}],"handoff":{"to":"planned","yoursToDecide":["a","b"}}`
+	_, err := ExtractObject([]byte(reply))
+	if err == nil {
+		t.Fatal("a malformed envelope was accepted")
+	}
+	message := err.Error()
+	if strings.Contains(message, "JSON objects") {
+		t.Fatalf("the refusal counts the envelope's members as answers: %v", message)
+	}
+	if !strings.Contains(message, "does not parse") {
+		t.Fatalf("the refusal does not name the malformed envelope: %v", message)
+	}
+	if _, err := ExtractObject([]byte(`{"version":1,"handoff":{"to":"planned"}`)); err == nil {
+		t.Fatal("a member of an unclosed envelope was accepted as the answer")
+	}
+}

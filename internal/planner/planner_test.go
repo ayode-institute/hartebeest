@@ -217,6 +217,10 @@ func TestExtractObject(t *testing.T) {
 		"two-objects":         valid + valid,
 		"unterminated":        `{"version":1`,
 		"example-then-answer": `For example {"version":9} and the real answer is ` + valid,
+		// An envelope that forgets one bracket still carries members that parse on
+		// their own. Taking one would answer with something the step never said.
+		"broken-envelope":            `{"version":1,"step":"plan-reviewed-3","handoff":{"to":"planned","yoursToDecide":["a","b"}}`,
+		"broken-envelope-one-member": `{"version":1,"handoff":{"to":"planned"}`,
 	} {
 		if _, err := ExtractObject([]byte(reply)); err == nil {
 			t.Fatalf("%s: accepted", name)

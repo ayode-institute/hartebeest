@@ -312,11 +312,13 @@ func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, str
 // tolerated for exactly that reason; refusing one while accepting the other was
 // an inconsistency rather than a boundary.
 //
-// What is still refused is ambiguity. A message carrying more than one parseable
-// JSON object does not say which one answers the step, and this declines to guess
-// between the first and the last. The caller validates the object it receives
-// (version, step id, required evidence, no unknown fields), so tolerating a
-// preamble cannot let a reply name the wrong step.
+// What is still refused is ambiguity — two parseable objects do not say which one
+// answers the step — and a broken envelope. Both refusals must NAME what they
+// found: the first version of this counted a malformed envelope's inner members as
+// five separate answers, which sent the next reader hunting an ambiguity that did
+// not exist when the actual defect was one missing bracket. A balanced span that
+// does not parse, yet contains a parseable object inside it, is a container that
+// failed to close a member — never a candidate answer, and never prose.
 func ExtractObject(reply []byte) ([]byte, error) {
 	if len(reply) == 0 {
 		return nil, fmt.Errorf("%w: the reply is empty", ErrReply)
@@ -325,25 +327,61 @@ func ExtractObject(reply []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: the reply is %d bytes; the limit is %d", ErrReply, len(reply), maxReplyBytes)
 	}
 	text := strings.TrimSpace(string(reply))
-	objects := jsonObjects(text)
-	switch len(objects) {
+	if first := strings.IndexByte(text, '{'); first >= 0 {
+		if closingBrace(text, first) < 0 {
+			// The first object never closes. Whatever parses later is a member of
+			// the envelope that failed, not an answer in its own right — and an
+			// accepted member would be a reply the step never made.
+			return nil, fmt.Errorf("%w: the reply's JSON object at byte %d is never closed", ErrReply, first)
+		}
+	}
+	scanned := scanObjects(text)
+	parsed := []span{}
+	for _, candidate := range scanned {
+		if candidate.err == nil {
+			parsed = append(parsed, candidate)
+		}
+	}
+	for _, broken := range scanned {
+		if broken.err == nil {
+			continue
+		}
+		for _, good := range parsed {
+			if good.offset > broken.offset && good.offset < broken.offset+len(broken.text) {
+				return nil, fmt.Errorf("%w: the reply's JSON object does not parse at byte %d (%v); a member inside it did parse, so this is one malformed envelope rather than several answers", ErrReply, broken.offset, broken.err)
+			}
+		}
+	}
+	switch len(parsed) {
 	case 1:
-		return []byte(objects[0]), nil
+		return []byte(parsed[0].text), nil
 	case 0:
 		if strings.ContainsRune(text, '{') {
 			return nil, fmt.Errorf("%w: the reply contains an unterminated or malformed JSON object", ErrReply)
 		}
 		return nil, fmt.Errorf("%w: the reply contains no JSON object", ErrReply)
 	default:
-		return nil, fmt.Errorf("%w: the reply contains %d JSON objects, so it does not say which one answers the step", ErrReply, len(objects))
+		offsets := []string{}
+		for _, object := range parsed {
+			offsets = append(offsets, fmt.Sprintf("%d", object.offset))
+		}
+		return nil, fmt.Errorf("%w: the reply contains %d JSON objects (at bytes %s), so it does not say which one answers the step", ErrReply, len(parsed), strings.Join(offsets, ", "))
 	}
 }
 
-// jsonObjects returns every balanced span of text that parses as a JSON object,
-// in order, skipping past each object it accepts so an object's own members are
-// never reported as objects of their own.
-func jsonObjects(text string) []string {
-	objects := []string{}
+// span is a balanced brace region of the reply and what came of parsing it.
+type span struct {
+	text   string
+	offset int
+	err    error
+}
+
+// scanObjects returns every balanced brace region in the reply, in order, each
+// with the result of parsing it. Scanning skips past a span it has taken, so an
+// object's own members are never reported as spans of their own — unless the
+// container itself failed to parse, which is exactly the case the caller must see.
+func scanObjects(text string) []span {
+	scanned := []span{}
 	for index := 0; index < len(text); index++ {
 		if text[index] != '{' {
 			continue
@@ -352,15 +390,19 @@ func jsonObjects(text string) []string {
 		if end < 0 {
 			continue
 		}
-		span := text[index : end+1]
+		region := text[index : end+1]
 		var probe map[string]any
-		if err := json.Unmarshal([]byte(span), &probe); err != nil {
+		err := json.Unmarshal([]byte(region), &probe)
+		scanned = append(scanned, span{text: region, offset: index, err: err})
+		if err == nil {
+			index = end
 			continue
 		}
-		objects = append(objects, span)
-		index = end
+		// A container that failed to parse may be holding well-formed members, and
+		// the caller has to see them to recognise a malformed envelope rather than
+		// a serious answer. Keep scanning inside it.
 	}
-	return objects
+	return scanned
 }
 
 // closingBrace returns the index of the brace that closes the object opened at
