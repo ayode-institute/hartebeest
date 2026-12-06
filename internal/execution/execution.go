@@ -144,6 +144,10 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 	for index, entry := range entries {
 		switch entry.Outcome {
 		case "completed", "stopped":
+		case "progress":
+			// A checkpoint records what an attempt had produced, not that it
+			// completed. It moves neither the walk nor the visit counters.
+			continue
 		case "routed":
 			// A routing record is derived: the completed entry before it already
 			// re-selects the same edge from the same evidence.
@@ -271,8 +275,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if current == accepted.Entry {
 			background = data.Background
 		}
+		resume := resumeSection(current, previousArtifacts(runDir, current, position.attempts[current]+1))
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
-			stepPrompt(id, current, step, state, machineDocument, instanceDir, data.Facts, background, position.upstream, position.handoff), 0600); err != nil {
+			stepPrompt(id, current, step, state, machineDocument, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("write step prompt: %w", err))
 		}
@@ -317,8 +322,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err := os.WriteFile(filepath.Join(instanceDir, "launch.json"), envelope, 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
+		// The checkpoint watcher runs for the instance's lifetime: a step that is
+		// stopped halfway still leaves a record of what it had produced, which is
+		// what the next visit resumes from.
+		stopWatch := watchArtifacts(ctx, journal, Entry{
+			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+			InstanceRunDir: instanceDir,
+		})
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
+			stopWatch()
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		maxDuration := options.MaxDuration
@@ -327,6 +340,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		source := &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration}
 		raw, replyErr := source.LastAssistant(ctx)
+		stopWatch()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)
 		cancel()
@@ -345,6 +359,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		object, err := reply.ExtractObject(raw)
 		if err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+		}
+		if err := refuseDraft(object); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		records, rawHandoff, err := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)

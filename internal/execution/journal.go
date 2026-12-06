@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -33,22 +34,26 @@ type EvidenceRecord struct {
 
 // Entry is one journal record: a completed step, or the stop that ended a run.
 type Entry struct {
-	Version        int              `json:"version"`
-	RunID          string           `json:"runId"`
-	StepID         string           `json:"stepId,omitempty"`
-	State          string           `json:"state,omitempty"`
-	Agent          string           `json:"agent,omitempty"`
-	FromState      string           `json:"fromState,omitempty"`
-	Visit          int              `json:"visit,omitempty"`
-	ToState        string           `json:"toState,omitempty"`
-	Outcome        string           `json:"outcome"`
-	Reason         string           `json:"reason,omitempty"`
-	Evidence       []EvidenceRecord `json:"evidence,omitempty"`
-	Handoff        *Handoff         `json:"handoff,omitempty"`
-	InstanceRunDir string           `json:"instanceRunDir,omitempty"`
-	At             string           `json:"at"`
-	Previous       string           `json:"previous,omitempty"`
-	Digest         string           `json:"digest"`
+	Version   int              `json:"version"`
+	RunID     string           `json:"runId"`
+	StepID    string           `json:"stepId,omitempty"`
+	State     string           `json:"state,omitempty"`
+	Agent     string           `json:"agent,omitempty"`
+	FromState string           `json:"fromState,omitempty"`
+	Visit     int              `json:"visit,omitempty"`
+	ToState   string           `json:"toState,omitempty"`
+	Outcome   string           `json:"outcome"`
+	Reason    string           `json:"reason,omitempty"`
+	Evidence  []EvidenceRecord `json:"evidence,omitempty"`
+	// Artifacts is the set a progress record observed in the step's instance
+	// directory. It is set only on outcome "progress", which is a checkpoint and
+	// never a completed step.
+	Artifacts      []Artifact `json:"artifacts,omitempty"`
+	Handoff        *Handoff   `json:"handoff,omitempty"`
+	InstanceRunDir string     `json:"instanceRunDir,omitempty"`
+	At             string     `json:"at"`
+	Previous       string     `json:"previous,omitempty"`
+	Digest         string     `json:"digest"`
 }
 
 // Journal is an append-only, hash-chained record of one route execution.
@@ -62,6 +67,11 @@ type Journal struct {
 	path    string
 	entries []Entry
 	lock    *os.File
+	// mu serialises Append against itself. A step's artifact watcher appends
+	// progress records from its own goroutine while the step's main loop is
+	// blocked reading the reply, so the single-writer rule needs a lock, not
+	// just a convention.
+	mu sync.Mutex
 }
 
 // OpenJournal reads and verifies an existing journal. A missing journal is an
@@ -161,6 +171,8 @@ func (j *Journal) Close() error {
 }
 
 func (j *Journal) Append(entry Entry) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	entry.Version = 1
 	if entry.At == "" {
 		entry.At = time.Now().UTC().Format(time.RFC3339Nano)
@@ -192,10 +204,16 @@ func (j *Journal) Append(entry Entry) error {
 }
 
 // Entries returns the verified entries in order.
-func (j *Journal) Entries() []Entry { return append([]Entry(nil), j.entries...) }
+func (j *Journal) Entries() []Entry {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]Entry(nil), j.entries...)
+}
 
 // Completed reports the steps whose recorded outcome is completed.
 func (j *Journal) Completed() map[string]bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	completed := map[string]bool{}
 	for _, entry := range j.entries {
 		if entry.Outcome == "completed" && entry.StepID != "" {

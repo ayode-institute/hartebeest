@@ -17,7 +17,7 @@ import (
 // stepPrompt is the exact input one step's agent receives: the objective, the
 // state that must be left, the evidence that ends it, the brief its predecessor
 // wrote for this phase, and the edges its result will choose between.
-func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff) []byte {
+func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, resume string) []byte {
 	terminal := len(state.Next) == 0
 	var builder strings.Builder
 
@@ -27,6 +27,10 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	builder.WriteString("Do the objective above and nothing else. A following step needs its own instance, so stop when this step's evidence exists.\n\n")
 	fmt.Fprintf(&builder, "Write every artifact you produce in your instance directory: %s\n", instanceDir)
 	builder.WriteString("A later step reads them there. Do not explore the run's own bookkeeping directories; the brief below tells you what matters.\n\n")
+
+	if strings.TrimSpace(resume) != "" {
+		builder.WriteString(resume)
+	}
 
 	if strings.TrimSpace(background) != "" {
 		builder.WriteString("## Background (the material this phase was chosen to read)\n\n")
