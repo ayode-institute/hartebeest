@@ -241,15 +241,25 @@ func TestHandoffAcceptsAnArtifactOutsideTheRunAndCheckout(t *testing.T) {
 	}
 }
 
-func TestHandoffRefusesAMissingOrDirectoryArtifact(t *testing.T) {
+// A reference that cannot be read was ONCE a refusal, and this guard is kept — the
+// rule changed, the property it protects did not. The evidence list is the step's
+// proof and is still strict; a handoff reference is advice to the next phase, so an
+// unreadable one is dropped rather than allowed to discard a finished review. What
+// this asserts is that the brief never CARRIES a reference it cannot honour: a
+// dropped reference disappears, it is not silently handed on.
+func TestAHandoffReferenceThatCannotBeReadIsDropped(t *testing.T) {
 	resolve := resolveInRoots(t.TempDir())
 	for name, artifact := range map[string]string{
 		"missing":   filepath.Join(t.TempDir(), "absent.md"),
 		"directory": t.TempDir(),
 	} {
-		document := fmt.Sprintf(`{"to":"x","for":"y","summary":"s","read":[{"artifact":%q}]}`, artifact)
-		if _, err := parseHandoff([]byte(document), resolve); err == nil || !strings.Contains(err.Error(), "existing regular file") {
-			t.Fatalf("%s artifact was accepted: %v", name, err)
+		document := fmt.Sprintf(`{"to":"x","for":"y","summary":"s","read":[{"artifact":%q}],"doNotRead":[{"artifact":%q}]}`, artifact, artifact)
+		handoff, err := parseHandoff([]byte(document), resolve)
+		if err != nil {
+			t.Fatalf("%s reference refused the handoff: %v", name, err)
+		}
+		if len(handoff.Read) != 0 || len(handoff.NotRead) != 0 {
+			t.Fatalf("%s reference survived into the brief: %+v / %+v", name, handoff.Read, handoff.NotRead)
 		}
 	}
 }
