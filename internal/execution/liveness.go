@@ -15,17 +15,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 )
 
-// livenessEvery is how often an instance publishes @liveness. A record older than
-// three intervals has stopped being written, and an instance that has stopped
-// writing it is dead rather than quiet: the writer runs on a timer of its own.
-const livenessEvery = 10 * time.Second
-
-// livenessStale is the readiness allowance: three missed publications, plus a
-// margin for a slow disk.
-const livenessStale = 4 * livenessEvery
+// The cadence and the readiness allowance are DECLARED in the consumer contract, not
+// here: the writer and the reader both need them, and a reader that keeps its own copy
+// of a publishing interval is a reader that will disagree with the writer eventually.
+const (
+	livenessEvery = registry.LivenessEvery
+	livenessStale = registry.LivenessStale
+)
 
 // livenessRow is the newest row of <leaf>/@liveness — the instance's own statement
 // about whether it is producing anything. Only the fields a refusal cites are read;
