@@ -1,0 +1,97 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeCollection(t *testing.T, leaf, name string, rows ...string) {
+	t.Helper()
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Join(rows, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(leaf, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The instance's own record is what the reader obeys, counters and all.
+func TestLivenessDeclarationReadsTheNewestRow(t *testing.T) {
+	leaf := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	writeCollection(t, leaf, "@liveness",
+		`{"v":1,"ts":"2026-12-05T04:40:00Z","state":"thinking","verdict":"working"}`,
+		`{"v":1,"ts":"`+now+`","state":"tool_input","progressSeq":412,"lastProgressAt":"`+now+`","idleMs":1100,"verdict":"working","sinceStart":{"reasoningChars":10963,"contentChars":0,"toolArgChars":2216,"endedToolCalls":6,"turns":0}}`)
+	declaration, ok := livenessDeclaration(leaf)(context.Background())
+	if !ok {
+		t.Fatal("a published record produced no declaration")
+	}
+	if declaration.Verdict != "working" || declaration.Idle != 1100*time.Millisecond {
+		t.Fatalf("declaration = %+v", declaration)
+	}
+	for _, want := range []string{"reasoning 10963", "toolArgs 2216", "endedToolCalls 6", "turns 0"} {
+		if !strings.Contains(declaration.Evidence, want) {
+			t.Fatalf("evidence %q does not carry %q", declaration.Evidence, want)
+		}
+	}
+}
+
+// A record that stopped being published means the writer is gone, not that the
+// agent is quiet: the writer runs on its own timer.
+func TestLivenessDeclarationCallsAStaleRecordDead(t *testing.T) {
+	leaf := t.TempDir()
+	old := time.Now().Add(-5 * livenessStale).UTC().Format(time.RFC3339Nano)
+	writeCollection(t, leaf, "@liveness",
+		`{"v":1,"ts":"`+old+`","state":"thinking","verdict":"working","idleMs":100}`)
+	declaration, ok := livenessDeclaration(leaf)(context.Background())
+	if !ok || declaration.Verdict != "dead" {
+		t.Fatalf("a stale record read as %+v", declaration)
+	}
+	if !strings.Contains(declaration.Evidence, "has not been published") {
+		t.Fatalf("the refusal does not say why: %q", declaration.Evidence)
+	}
+}
+
+// No single observer is trusted: the supervisor sees the process, and an instance
+// that says it is working while its process is gone is dead.
+func TestLivenessDeclarationDefersToTheSupervisor(t *testing.T) {
+	leaf := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	writeCollection(t, leaf, "@liveness",
+		`{"v":1,"ts":"`+now+`","state":"thinking","verdict":"working","idleMs":100}`)
+	writeCollection(t, leaf, "@supervision", `{"v":1,"ts":"`+now+`","alive":false}`)
+	declaration, ok := livenessDeclaration(leaf)(context.Background())
+	if !ok || declaration.Verdict != "dead" {
+		t.Fatalf("a supervised-dead instance read as %+v", declaration)
+	}
+	if !strings.Contains(declaration.Evidence, "supervisor") {
+		t.Fatalf("the refusal does not name the supervisor: %q", declaration.Evidence)
+	}
+}
+
+// An instance that publishes nothing falls back to the window: silence is never
+// evidence of death on its own.
+func TestLivenessDeclarationIsAbsentWithoutARecord(t *testing.T) {
+	leaf := t.TempDir()
+	if _, ok := livenessDeclaration(leaf)(context.Background()); ok {
+		t.Fatal("an empty leaf produced a declaration")
+	}
+	// A run with no leaf has no record to read, and the reply reader is given no
+	// declaration at all rather than an empty one.
+	if declaration := livenessDeclaration(""); declaration != nil {
+		if _, ok := declaration(context.Background()); ok {
+			t.Fatal("a run with no leaf produced a declaration")
+		}
+	}
+}

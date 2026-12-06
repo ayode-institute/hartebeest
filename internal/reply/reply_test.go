@@ -306,3 +306,52 @@ func TestExtractObjectNamesABrokenEnvelopeRatherThanCountingItsMembers(t *testin
 		t.Fatal("a member of an unclosed envelope was accepted as the answer")
 	}
 }
+
+// An instance that publishes @liveness governs its own liveness. The message
+// snapshot serves a stub while a turn is in flight — measured flat for four
+// minutes, and eight in another case — so a working tool-argument write is
+// invisible there, and a window measured from the snapshot kills it.
+func TestLastAssistantObeysAWorkingDeclarationBeyondTheWindow(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture",
+		IdleTimeout: 120 * time.Millisecond, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			return Declaration{Verdict: "working", Idle: time.Second}, true
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if _, err := reader.LastAssistant(ctx); err == nil || !strings.Contains(err.Error(), "deadline") {
+		t.Fatalf("a working declaration was cut by the snapshot window: %v", err)
+	}
+}
+
+// The refusal cites the record, so the next investigation starts from a sentence
+// rather than from payload forensics.
+func TestLastAssistantRefusesAStalledDeclarationWithItsEvidence(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_tool","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture",
+		IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			return Declaration{
+				Verdict: "stalled", Idle: 20 * time.Minute, LastProgressAt: "2026-12-05T04:42:33Z",
+				Evidence: "reasoning 10963 chars, content 0, toolArgs 5579, endedToolCalls 6, turns 0",
+			}, true
+		},
+	}
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil {
+		t.Fatal("a stalled declaration was not refused")
+	}
+	for _, want := range []string{"declared stalled", "20m0s", "2026-12-05T04:42:33Z", "toolArgs 5579"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+}

@@ -386,7 +386,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		source := &reply.HTTP{
 			URL: session.URL, SessionID: session.SessionID, Password: password,
 			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
-			Activity: gatewayActivity(session.Ready.Gateway.TraceDir),
+			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
+			Declaration: livenessDeclaration(leaf),
 		}
 		raw, replyErr := source.LastAssistant(ctx)
 		stopNudge()

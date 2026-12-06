@@ -54,8 +54,41 @@ type HTTP struct {
 	// without this a working turn is indistinguishable from a dead session.
 	Activity func(context.Context) time.Time
 
+	// Declaration, when set, reports what the instance says about its own
+	// liveness — the @liveness record it publishes. When such a record exists it
+	// is authoritative: a working agent is never cut by a window measured from a
+	// message snapshot that cannot see it, and a stalled one is refused with the
+	// record's own counters. Without a record the window and the frame journal
+	// govern, which is the behaviour that predates the record.
+	Declaration func(context.Context) (Declaration, bool)
+
 	// Client is optional; tests and callers with a bounded transport may set it.
 	Client *http.Client
+}
+
+// Declaration is one instance's own statement about whether it is producing
+// anything. Verdict is `working`, `stalled` or `dead`; the rest is the evidence a
+// refusal cites, so the next investigation begins from a sentence rather than from
+// payload forensics.
+type Declaration struct {
+	Verdict        string
+	Idle           time.Duration
+	LastProgressAt string
+	Evidence       string
+}
+
+func (d Declaration) describe() string {
+	parts := []string{fmt.Sprintf("agent declared %s", d.Verdict)}
+	if d.Idle > 0 {
+		parts = append(parts, fmt.Sprintf("idle %s", d.Idle.Round(time.Second)))
+	}
+	if d.LastProgressAt != "" {
+		parts = append(parts, fmt.Sprintf("since %s", d.LastProgressAt))
+	}
+	if d.Evidence != "" {
+		parts = append(parts, d.Evidence)
+	}
+	return strings.Join(parts, " — ")
 }
 
 type fatalReplyError struct{ err error }
@@ -182,6 +215,18 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 		if r.Activity != nil {
 			if at := r.Activity(ctx); at.After(lastProgress) {
 				lastProgress = at
+			}
+		}
+		if r.Declaration != nil {
+			if declaration, exists := r.Declaration(ctx); exists {
+				switch declaration.Verdict {
+				case "working":
+					// The instance says it is producing. The snapshot's blind spot is
+					// not evidence about it, so the window measures from now.
+					lastProgress = now
+				case "stalled", "dead":
+					return nil, fmt.Errorf("%w: %s", ErrReply, declaration.describe())
+				}
 			}
 		}
 		if done {
