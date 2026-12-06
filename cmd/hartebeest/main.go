@@ -61,10 +61,14 @@ usage:
             --prompt TEXT [--context PATH] [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
             [--report PATH]
-  hartebeest run --route PATH              execute an accepted route, one instance per step
-            --accept evidence [--klipspringer PATH] [--opencode PATH]
-            [--blesbok PATH] [--provider-id blesbok|modelrouter]
-  hartebeest resume --run DIR              continue a run at its first incomplete step
+  hartebeest run --route PATH              execute an accepted route, one instance per step,
+            --accept evidence                launching the programs the plan recorded
+            [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
+            [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
+  hartebeest resume --run DIR              continue a run at its first incomplete step,
+            --accept evidence                launching the programs the plan recorded
+            [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
+            [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
   hartebeest status --run DIR              print a run's route and journal
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
                    [--interrupt]           interrupt the current turn and deliver immediately
@@ -462,6 +466,31 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// launchSelection is the set of programs one execution launches, named as the
+// flags name them.
+type launchSelection struct {
+	openCode, blesbok, provider, report string
+}
+
+// withRecorded overlays the selection the plan recorded on the flags the operator
+// did not give. An explicit flag always wins: an operator may be deliberately
+// resuming against a replacement runtime, and a resume must be able to say so.
+func withRecorded(flags launchSelection, provided map[string]bool, recorded execution.LaunchRecord) launchSelection {
+	if !provided["opencode"] && recorded.OpenCode != "" {
+		flags.openCode = recorded.OpenCode
+	}
+	if !provided["blesbok"] && recorded.Blesbok != "" {
+		flags.blesbok = recorded.Blesbok
+	}
+	if !provided["provider-id"] && recorded.ProviderID != "" {
+		flags.provider = recorded.ProviderID
+	}
+	if !provided["report"] && recorded.Report != "" {
+		flags.report = recorded.Report
+	}
+	return flags
+}
+
 func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	set := flag.NewFlagSet("run", flag.ContinueOnError)
 	set.SetOutput(stderr)
@@ -486,6 +515,8 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if *accept != "evidence" {
 		return fmt.Errorf("%w: --accept evidence is required", errUsage)
 	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
 	target := *routePath
 	if resume {
 		if strings.TrimSpace(*runDir) == "" {
@@ -496,6 +527,16 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if strings.TrimSpace(target) == "" {
 		return fmt.Errorf("%w: --route is required", errUsage)
 	}
+	// Both entry points launch the plan's steps, and the plan recorded the programs
+	// it was validated against. A launch that takes whatever the PATH resolves
+	// instead can run a different runtime than the plan ever saw — a klipspringer
+	// version check that fired on the wrong `opencode` is how this was found.
+	recorded, err := execution.RecordedLaunch(filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
+	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
 	outcome, err := execution.Run(context.Background(), execution.Options{
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,

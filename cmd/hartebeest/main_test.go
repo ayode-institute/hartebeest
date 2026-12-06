@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/ayode-institute/hartebeest/internal/execution"
 )
 
 // `make build` and install.sh stamp the Git tag into main.version with
@@ -60,5 +62,30 @@ func TestVersionCommand(t *testing.T) {
 	}
 	if stderr.String() != "" {
 		t.Fatalf("version stderr = %q, want empty", stderr.String())
+	}
+}
+
+// A resume launches the plan's programs, and an explicit flag still wins: an
+// operator resuming against a replacement runtime must be able to say so, and a
+// flag left out must not silently fall back to the PATH.
+func TestResumeUsesThePlansRecordedPrograms(t *testing.T) {
+	recorded := execution.LaunchRecord{
+		OpenCode: "/usr/local/bin/opencode", Blesbok: "/opt/blesbok",
+		ProviderID: "modelrouter", Report: "/state/report.json",
+	}
+	flags := launchSelection{openCode: "opencode", blesbok: "blesbok", provider: "blesbok", report: ""}
+
+	got := withRecorded(flags, map[string]bool{}, recorded)
+	if got.openCode != recorded.OpenCode || got.blesbok != recorded.Blesbok ||
+		got.provider != recorded.ProviderID || got.report != recorded.Report {
+		t.Fatalf("a resume ignored the plan's record: %+v", got)
+	}
+
+	given := withRecorded(flags, map[string]bool{"opencode": true, "blesbok": true, "provider-id": true}, recorded)
+	if given.openCode != "opencode" || given.blesbok != "blesbok" || given.provider != "blesbok" {
+		t.Fatalf("an explicit flag was overridden by the record: %+v", given)
+	}
+	if given.report != recorded.Report {
+		t.Fatalf("a flag left out lost the plan's record: %+v", given)
 	}
 }
