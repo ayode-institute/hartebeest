@@ -279,8 +279,11 @@ func TestEvidenceSchemaStatesTheRealLimits(t *testing.T) {
 	var builder strings.Builder
 	renderEvidenceSchema(&builder, "s1", []string{"e"}, false)
 	schema := builder.String()
-	if !strings.Contains(schema, "<=1000 characters") {
-		t.Fatalf("schema does not state the summary limit: %s", schema)
+	// The expectation is derived from the constant, because this test exists to
+	// prove the schema and the validator agree — a literal here would have to be
+	// edited in step with the rule, which is the failure it is meant to catch.
+	if want := fmt.Sprintf("<=%d characters", maxHandoffSummary); !strings.Contains(schema, want) {
+		t.Fatalf("schema does not state %q: %s", want, schema)
 	}
 	if strings.Contains(schema, "1200") {
 		t.Fatal("schema advertises a limit the validator does not enforce")
@@ -348,7 +351,9 @@ func TestRunRefusesABriefForAnAgentTheTargetDoesNotAdmit(t *testing.T) {
 func TestRunRefusesABriefThatIsATranscript(t *testing.T) {
 	fixture := newFixture(t, []string{
 		handoffReply("selected-1", "work.selected", "artifact-selected.json",
-			`{"to":"implemented","for":"implementer","summary":"`+strings.Repeat("x", 1300)+`"}`),
+			// Relative to the constant, not a literal: a fixed 1300 went vacuous the
+			// moment the ceiling moved, and a test that cannot fail is not a test.
+			`{"to":"implemented","for":"implementer","summary":"`+strings.Repeat("x", maxHandoffSummary+300)+`"}`),
 	})
 	if _, err := Run(context.Background(), fixture.options(fixture.planning)); err == nil || !strings.Contains(err.Error(), "summary must be") {
 		t.Fatalf("an unbounded summary was accepted: %v", err)
