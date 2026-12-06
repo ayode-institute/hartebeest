@@ -117,12 +117,16 @@ type planningRecord struct {
 }
 
 type manifest struct {
-	Inputs []struct {
-		Name   string `json:"name"`
-		Path   string `json:"path"`
-		SHA256 string `json:"sha256"`
-		Bytes  int64  `json:"bytes"`
-	} `json:"inputs"`
+	Inputs []inputRecord `json:"inputs"`
+}
+
+// inputRecord is one frozen input the plan recorded, named so the repin and the
+// verifier can share it rather than each restating the shape.
+type inputRecord struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
 }
 
 // walk is the state the router carries between visits.

@@ -98,3 +98,100 @@ func TestRepinRecordsADeliberateChangeToTheMachine(t *testing.T) {
 		t.Fatal("a repin without a reason was accepted")
 	}
 }
+
+// The configuration is a frozen input like the machine, and it lives outside the
+// run directory too: the verifier hashes the document the plan names, so the run's
+// copy keeps matching its old digest while the live file has moved. A repin that
+// reads the copy reports "nothing changed" about a run that cannot start.
+func TestRepinRecordsADeliberateChangeToTheConfiguration(t *testing.T) {
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")})
+	runDir := filepath.Dir(fixture.planning)
+	body, err := os.ReadFile(fixture.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Nothing has moved yet.
+	if changed, err := Repin(context.Background(), RepinOptions{RunDir: runDir, Reason: "nothing"}); err != nil || len(changed) != 0 {
+		t.Fatalf("an unchanged run reported %v %v", changed, err)
+	}
+
+	// The operator adds a provider model: a real change that keeps the document
+	// valid, and one that moves the projection as well as the document.
+	var document map[string]any
+	if err := json.Unmarshal(body, &document); err != nil {
+		t.Fatal(err)
+	}
+	providers := document["providers"].(map[string]any)
+	example := providers["example"].(map[string]any)
+	example["models"].(map[string]any)["alternate"] = map[string]any{"id": "alternate-model", "context_window_tokens": 131072}
+	updated, err := json.MarshalIndent(document, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.config, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := Repin(context.Background(), RepinOptions{RunDir: runDir, Reason: "the operator added a provider model"})
+	if err != nil {
+		t.Fatalf("repin: %v", err)
+	}
+	for _, name := range []string{"agents.authored.json", "agents.projection.json"} {
+		if !reportsInput(changed, name) {
+			t.Fatalf("a moved %s was not reported: %v", name, changed)
+		}
+	}
+
+	// The run's copy is untouched — proof the repin read the live document rather
+	// than the copy that still matches the planned digest.
+	copied, err := os.ReadFile(filepath.Join(runDir, "agents.authored.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(copied) != string(body) {
+		t.Fatal("the run's copy of the configuration was rewritten")
+	}
+	sum := sha256.Sum256(updated)
+	if recorded := recordedDigest(t, runDir, "agents.authored.json"); recorded != hex.EncodeToString(sum[:]) {
+		t.Fatalf("the manifest records %s, want the live document %s", recorded, hex.EncodeToString(sum[:]))
+	}
+	// And the freeze check the repin exists to satisfy now passes.
+	if _, err := Status(runDir); err != nil {
+		t.Fatalf("the run still refuses to load: %v", err)
+	}
+}
+
+// reportsInput reports whether a repin's detail names one changed input: each
+// entry reads "<name> <old> -> <new>".
+func reportsInput(detail []string, name string) bool {
+	for _, line := range detail {
+		if strings.HasPrefix(line, name+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func recordedDigest(t *testing.T, runDir, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(runDir, "inputs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Inputs []struct {
+			Name   string `json:"name"`
+			SHA256 string `json:"sha256"`
+		} `json:"inputs"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range manifest.Inputs {
+		if input.Name == name {
+			return input.SHA256
+		}
+	}
+	t.Fatalf("%s is not a recorded input", name)
+	return ""
+}

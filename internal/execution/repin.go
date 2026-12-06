@@ -18,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/config"
 )
 
 // ErrRepin reports a run whose frozen inputs cannot be re-recorded.
@@ -63,22 +65,24 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return nil, fmt.Errorf("%w: the inputs record is not readable: %v", ErrRepin, err)
 	}
+	// Three inputs live outside the run directory, and the verifier hashes the
+	// source the plan names rather than the run's copy: the configuration, the
+	// projection derived from it, and the machine. Reading the run's copy for any
+	// of them reports "nothing changed" about a run that cannot start.
+	var configuration *config.Config
+	if manifestNamesConfiguration(manifest) {
+		configuration, err = config.Load(planning.ConfigPath)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRepin, err)
+		}
+	}
 	changed := []string{}
 	detail := []string{}
 	for index := range manifest.Inputs {
 		input := &manifest.Inputs[index]
-		// Read the same source the freeze check reads. The machine is the one input
-		// that lives outside the run directory — the verifier hashes the file the plan
-		// names, not the run's copy of it — so the run's copy still matches its old
-		// digest while the live file has moved, and reading the wrong one reports
-		// "nothing changed" about a run that cannot start.
-		path := filepath.Join(options.RunDir, input.Name)
-		if input.Name == "machine.json" && planning.MachinePath != "" {
-			path = planning.MachinePath
-		}
-		body, err := os.ReadFile(path)
+		body, err := frozenInput(options.RunDir, input.Name, planning, configuration)
 		if err != nil {
-			return nil, fmt.Errorf("%w: input %s cannot be read: %v", ErrRepin, input.Name, err)
+			return nil, err
 		}
 		sum := sha256.Sum256(body)
 		digest := hex.EncodeToString(sum[:])
@@ -125,8 +129,6 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 							manifest.Inputs[index].Bytes = int64(len(updated))
 						}
 					}
-					copyBody, _ := os.ReadFile(filepath.Join(options.RunDir, "route.accepted.json"))
-					_ = copyBody
 				}
 			}
 		}
@@ -156,4 +158,51 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 		return nil, fmt.Errorf("%w: %v", ErrRepin, err)
 	}
 	return detail, nil
+}
+
+// manifestNamesConfiguration reports whether the plan froze the configuration or
+// the projection derived from it, which is the only reason a repin has to load
+// the document: a run that names neither needs no configuration to be corrected.
+func manifestNamesConfiguration(record manifest) bool {
+	for _, input := range record.Inputs {
+		if input.Name == "agents.authored.json" || input.Name == "agents.projection.json" {
+			return true
+		}
+	}
+	return false
+}
+
+// frozenInput reads the bytes the run's freeze check compares against one
+// recorded input. The verifier hashes the source the plan names, not the run's
+// copy of it, and three inputs live outside the run directory: the configuration,
+// the projection derived from it, and the machine. Everything else is the run's
+// own copy.
+func frozenInput(runDir, name string, planning planningRecord, configuration *config.Config) ([]byte, error) {
+	switch name {
+	case "agents.authored.json", "agents.projection.json":
+		if configuration == nil {
+			return nil, fmt.Errorf("%w: the plan names no readable configuration", ErrRepin)
+		}
+		if name == "agents.authored.json" {
+			return configuration.Raw(), nil
+		}
+		projection, err := configuration.Projection()
+		if err != nil {
+			return nil, fmt.Errorf("%w: the configuration projects no document: %v", ErrRepin, err)
+		}
+		return projection, nil
+	case "machine.json":
+		if planning.MachinePath != "" {
+			body, err := os.ReadFile(planning.MachinePath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: the machine cannot be read: %v", ErrRepin, err)
+			}
+			return body, nil
+		}
+	}
+	body, err := os.ReadFile(filepath.Join(runDir, name))
+	if err != nil {
+		return nil, fmt.Errorf("%w: input %s cannot be read: %v", ErrRepin, name, err)
+	}
+	return body, nil
 }
