@@ -49,13 +49,20 @@ var ErrConfig = errors.New("configuration refused")
 // RoutePlanner is the special role that plans a route through the state machine.
 const RoutePlanner = "route-planner"
 
+// Supervisor is the special role a state-transition hook may launch to judge an
+// answer. It is OPTIONAL: a configuration that names no supervisor runs the
+// deterministic reply validator, which is what every route did before this role
+// existed. A hook that names one the configuration does not declare is refused, so a
+// routing mistake cannot silently fall back to a different judge.
+const Supervisor = "supervisor"
+
 // MaxDocumentBytes bounds the configuration document Hartebeest will read.
 const MaxDocumentBytes = 8 << 20
 
 // knownSpecialAgents is closed on purpose. A misspelled or not-yet-supported
 // special role is refused rather than ignored, because a configuration that
 // silently loses its planner would look identical to one that has none.
-var knownSpecialAgents = map[string]bool{RoutePlanner: true}
+var knownSpecialAgents = map[string]bool{RoutePlanner: true, Supervisor: true}
 
 // SpecialAgent names the ordinary agent that fills a special role.
 type SpecialAgent struct {
@@ -377,6 +384,10 @@ func (c *Config) SpecialAgent(name string) (SpecialAgent, bool) {
 // RoutePlannerAgent is the agent that plans a route through the state machine.
 // Load and Parse guarantee it exists.
 func (c *Config) RoutePlannerAgent() string { return c.special[RoutePlanner].Agent }
+
+// SupervisorAgent names the agent that judges a state transition, or "" when the
+// configuration declares none and the deterministic hook governs.
+func (c *Config) SupervisorAgent() string { return c.special[Supervisor].Agent }
 
 // Packet is one agent's single role definition, available after Load.
 func (c *Config) Packet(agent string) (*packet.Packet, bool) {
