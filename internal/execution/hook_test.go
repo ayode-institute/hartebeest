@@ -86,7 +86,7 @@ func TestARefusedReplyIsReaskedWithTheRefusal(t *testing.T) {
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"},
 		[]byte(bad), "plan-reviewed-9", "plan-reviewed", state, runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"})
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil)
 	if err != nil {
 		t.Fatalf("re-ask: %v", err)
 	}
@@ -134,11 +134,77 @@ func TestAStateMayDisableTheHook(t *testing.T) {
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(`{"version":1}`),
 		"planned-1", "planned", machine.State{OnExit: hookNone, Exit: []string{"x"}}, runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"})
+		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"}, nil)
 	if err != nil || string(raw) != `{"version":1}` {
 		t.Fatalf("a disabled hook changed the reply: %q %v", raw, err)
 	}
 	if len(session.steered) != 0 {
 		t.Fatalf("a disabled hook steered the instance: %v", session.steered)
+	}
+}
+
+// The judge is consulted only after the answer is mechanically sound, and instructing
+// sends the same node back with the judge's own instruction.
+func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "verdict.json")
+	if err := os.WriteFile(artifact, []byte(`{"routing":"revise"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"plan-reviewed-9","evidence":[{"name":"plan-review.verdict","artifact":"` + artifact + `"}],"handoff":{"to":"planned","for":"agent-planning","summary":"s"}}`
+	session := &hookSession{turns: []string{good, good}}
+	server := httptest.NewServer(session.handler())
+	defer server.Close()
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond}
+
+	asked := 0
+	refused := 0
+	judge := func([]byte) (*SupervisorDecision, error) {
+		asked++
+		if asked == 1 {
+			refused++
+			return &SupervisorDecision{V: 1, Decision: supervisorInstruct,
+				Reason: "the verdict does not show the finding count", Instruction: "state the finding count in the verdict"}, nil
+		}
+		return &SupervisorDecision{V: 1, Decision: supervisorPass}, nil
+	}
+	if _, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(good),
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge); err != nil {
+		t.Fatalf("judge path: %v", err)
+	}
+	if asked != 2 || refused != 1 {
+		t.Fatalf("judge asked %d times (%d refusals), want 2 and 1", asked, refused)
+	}
+	session.mu.Lock()
+	steered := session.steered
+	session.mu.Unlock()
+	if len(steered) != 1 || !strings.Contains(steered[0], "state the finding count in the verdict") {
+		t.Fatalf("the judge's instruction was not delivered: %v", steered)
+	}
+
+	// A judge is never asked about an answer that does not parse.
+	session2 := &hookSession{turns: []string{`{"version":1`}}
+	server2 := httptest.NewServer(session2.handler())
+	defer server2.Close()
+	source2 := &reply.HTTP{URL: server2.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	asked2 := 0
+	probe := func([]byte) (*SupervisorDecision, error) { asked2++; return nil, nil }
+	if _, err := reaskInvalidReply(context.Background(), source2,
+		sessionClient{URL: server2.URL, SessionID: "ses_hook"}, []byte(`{"version":1`),
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, probe); err != nil {
+		t.Fatalf("invalid answer: %v", err)
+	}
+	if asked2 != 0 {
+		t.Fatalf("the judge was asked to adjudicate an unparseable answer (%d times)", asked2)
 	}
 }

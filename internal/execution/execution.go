@@ -431,10 +431,17 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// just exited, and nothing else — it cannot alter evidence, re-route, or
 		// complete the step.
 		if replyErr == nil {
+			var judge func([]byte) (*SupervisorDecision, error)
+			if state.OnExit == hookSupervisor && configuration.SupervisorAgent() != "" {
+				judge = func(answer []byte) (*SupervisorDecision, error) {
+					return runSupervisor(ctx, configuration, options, planning,
+						runDir, instanceDir, id, current, step.Agent, state, answer, nil, nil)
+				}
+			}
 			raw, replyErr = reaskInvalidReply(ctx, source,
 				sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password},
 				raw, id, current, state, planning.Cwd, instanceDir, runDir, journal,
-				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir})
+				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge)
 		}
 		stopWatch()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

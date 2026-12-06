@@ -36,6 +36,10 @@ const (
 	// value, because a state that disables the seam should say so.
 	hookNone = "none"
 
+	// hookSupervisor names the model-backed occupant of the seat, when the
+	// configuration declares one.
+	hookSupervisor = "supervisor"
+
 	// maxHookInstructions bounds how often one visit may be re-asked. A hook that can
 	// always instruct can hold a step open indefinitely, so the second option is
 	// bounded: after this many, the refusal stands and the step stops as it would
@@ -72,7 +76,7 @@ func validateReply(object []byte, id string, state machine.State, target, instan
 // refusal nobody received is the condition the hook exists to remove.
 func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte,
 	id, current string, state machine.State, target, instanceDir, runDir string,
-	journal *Journal, entry Entry) ([]byte, error) {
+	journal *Journal, entry Entry, judge func([]byte) (*SupervisorDecision, error)) ([]byte, error) {
 	if state.OnExit == hookNone {
 		return raw, nil
 	}
@@ -81,17 +85,39 @@ func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionCl
 		if err == nil {
 			err = validateReply(object, id, state, target, instanceDir, runDir)
 		}
-		if err == nil {
+		text := ""
+		switch {
+		case err != nil:
+			// The answer cannot be read at all: the deterministic validator's own
+			// sentence is the most useful thing anyone can say about it, and a judge is
+			// not asked to adjudicate a reply that does not parse.
+			text = replyInstruction(id, err)
+		case judge != nil:
+			// The answer is mechanically sound, so the only question left is the one a
+			// judge can answer: does it meet what this state requires?
+			decision, decisionErr := judge(raw)
+			if decisionErr != nil {
+				// A judge that cannot answer must not block a step whose answer already
+				// passed the checks; the seam exists to help, not to gate.
+				return raw, nil
+			}
+			if decision == nil || decision.Decision != supervisorInstruct {
+				return raw, nil
+			}
+			text = decision.Instruction
+			entry.Reason = decision.Reason
+		default:
 			return raw, nil
 		}
-		text := replyInstruction(id, err)
 		inboxID, serr := client.steer(ctx, text)
 		record := entry
 		record.Outcome = "steer"
 		record.Evidence = nil
 		record.Artifacts = nil
 		record.Handoff = nil
-		record.Reason = err.Error()
+		if record.Reason == "" && err != nil {
+			record.Reason = err.Error()
+		}
 		record.Steer = &SteerRecord{
 			SessionID: client.SessionID, InboxID: inboxID,
 			TextDigest: digestOfText(text), Hook: hookReplyValidator,
