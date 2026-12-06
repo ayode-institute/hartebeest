@@ -34,17 +34,21 @@ type EvidenceRecord struct {
 
 // Entry is one journal record: a completed step, or the stop that ended a run.
 type Entry struct {
-	Version   int              `json:"version"`
-	RunID     string           `json:"runId"`
-	StepID    string           `json:"stepId,omitempty"`
-	State     string           `json:"state,omitempty"`
-	Agent     string           `json:"agent,omitempty"`
-	FromState string           `json:"fromState,omitempty"`
-	Visit     int              `json:"visit,omitempty"`
-	ToState   string           `json:"toState,omitempty"`
-	Outcome   string           `json:"outcome"`
-	Reason    string           `json:"reason,omitempty"`
-	Evidence  []EvidenceRecord `json:"evidence,omitempty"`
+	Version   int    `json:"version"`
+	RunID     string `json:"runId"`
+	StepID    string `json:"stepId,omitempty"`
+	State     string `json:"state,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	FromState string `json:"fromState,omitempty"`
+	Visit     int    `json:"visit,omitempty"`
+	ToState   string `json:"toState,omitempty"`
+	Outcome   string `json:"outcome"`
+	Reason    string `json:"reason,omitempty"`
+	// Failure classifies a stop: "work" spends the state's retry budget, and
+	// "infrastructure" does not. An absent value is read as work, so a journal
+	// written before this field existed is bounded as it was.
+	Failure  string           `json:"failure,omitempty"`
+	Evidence []EvidenceRecord `json:"evidence,omitempty"`
 	// Artifacts is the set a progress record observed in the step's instance
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.

@@ -131,10 +131,29 @@ type walk struct {
 	handoff  *Handoff
 	visits   map[string]int
 	attempts map[string]int
+	// workAttempts counts the stops this state's own work caused. The retry
+	// budget is spent from here and from completions, never from an
+	// infrastructure failure: a provider that closed mid-stream is not a
+	// seventh attempt at the work.
+	workAttempts map[string]int
+}
+
+// recordStop accounts one failed attempt. Only a failure the work caused spends
+// the budget; an infrastructure stop is retried on its own.
+func (w *walk) recordStop(state, failure string) {
+	if failure != failureInfrastructure {
+		w.workAttempts[state]++
+	}
+}
+
+// retryBudgetUsed is what maxVisits bounds: completions plus failures the work
+// caused. Infrastructure stops are retried without consuming it.
+func (w *walk) retryBudgetUsed(state string) int {
+	return w.visits[state] + w.workAttempts[state]
 }
 
 func newWalk() *walk {
-	return &walk{visits: map[string]int{}, attempts: map[string]int{}}
+	return &walk{visits: map[string]int{}, attempts: map[string]int{}, workAttempts: map[string]int{}}
 }
 
 // replay folds the journal into the walk's current position. A completed entry
@@ -174,6 +193,7 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 				ErrExecution, index+1, entry.State, current)
 		}
 		if entry.Outcome == "stopped" {
+			position.recordStop(entry.State, entry.Failure)
 			continue
 		}
 		replayed = append(replayed, StepResult{
@@ -267,7 +287,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		// R7 at run time: a bounded loop, checked before the state is entered
 		// again, so an exhausted bound stops rather than starting a dead visit.
-		if position.visits[current] >= machineDocument.MaxVisits {
+		if position.retryBudgetUsed(current) >= machineDocument.MaxVisits {
 			return stop(outcome, journal, planning, now, current, step, position, visitID(current, position.attempts[current]+1), "",
 				fmt.Errorf("state %q has completed %d visit(s); maxVisits is %d",
 					current, position.visits[current], machineDocument.MaxVisits))
@@ -326,10 +346,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		envelope, err := klipspringer.Encode(launch)
 		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "launch.json"), envelope, 0600); err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 		}
 		// The checkpoint watcher runs for the instance's lifetime: a step that is
 		// stopped halfway still leaves a record of what it had produced, which is
@@ -342,7 +362,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
 			stopWatch()
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 		}
 		// The nudge enforces the draft budget: a step that completes turns without
 		// refreshing its checkpoint is told so, once per budget, at a turn boundary.
@@ -392,10 +412,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		where := entryOf(current, step, position, id, instanceDir)
 		if replyErr != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, replyErr)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(replyErr))
 		}
 		if stopErr != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, stopErr)
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(stopErr))
 		}
 		object, err := reply.ExtractObject(raw)
 		if err != nil {
@@ -514,6 +534,7 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	where.RunID = planning.RunID
 	where.Outcome = "stopped"
 	where.Reason = reason
+	where.Failure = classifyFailure(cause)
 	where.At = now().UTC().Format(time.RFC3339Nano)
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
