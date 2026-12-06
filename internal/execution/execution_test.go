@@ -41,11 +41,21 @@ func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 		}
 	}
 	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
-	if err != nil || completedEntries(journal.Entries()) != 3 {
-		t.Fatalf("journal: %d completed, %v", completedEntries(journal.Entries()), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completedEntries(journal.Entries()) != 3 {
+		t.Fatalf("journal: %d completed", completedEntries(journal.Entries()))
 	}
 	if len(journal.Entries()) != 5 {
 		t.Fatalf("journal should record each routing decision too: %d entries", len(journal.Entries()))
+	}
+	// The writer lock is held for the process's lifetime, so a test that reads the
+	// journal through the writer path must release it before resuming: otherwise
+	// the resume refuses its own run, and whether it does depends on when the GC
+	// finalizer happens to close the descriptor. That was a real flake (3 of 6).
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
 	}
 	report, err := Status(outcome.RunDir)
 	if err != nil || len(report.Route.Steps) != 4 || len(report.Entries) != 5 {
@@ -64,8 +74,14 @@ func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 		}
 	}
 	journal, err = OpenJournal(filepath.Join(resumed.RunDir, "journal.jsonl"))
-	if err != nil || len(journal.Entries()) != 5 {
-		t.Fatalf("resume appended: %d %v", len(journal.Entries()), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(journal.Entries()) != 5 {
+		t.Fatalf("resume appended: %d", len(journal.Entries()))
+	}
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -145,6 +161,7 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer journal.Close()
 	var reasons []string
 	for _, entry := range journal.Entries() {
 		if entry.Outcome == "routed" {
@@ -365,8 +382,12 @@ func TestRunStopsWhenEvidenceIsMissing(t *testing.T) {
 		t.Fatalf("outcome: %+v", outcome)
 	}
 	journal, journalErr := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
-	if journalErr != nil || completedEntries(journal.Entries()) != 1 {
-		t.Fatalf("journal: %d completed %v", completedEntries(journal.Entries()), journalErr)
+	if journalErr != nil {
+		t.Fatal(journalErr)
+	}
+	defer journal.Close()
+	if completedEntries(journal.Entries()) != 1 {
+		t.Fatalf("journal: %d completed", completedEntries(journal.Entries()))
 	}
 	entries := journal.Entries()
 	if entries[len(entries)-1].Outcome != "stopped" {

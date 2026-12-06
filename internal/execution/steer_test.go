@@ -1,0 +1,163 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// steerRun builds a run directory whose single step is live: the ready file
+// names this very process, so the liveness check has something real to find.
+func steerRun(t *testing.T) (string, string) {
+	t.Helper()
+	runDir := t.TempDir()
+	planning := map[string]any{
+		"version": 1, "runId": "run-steer",
+		"configPath": "/tmp/config.json", "machinePath": "/tmp/machine.json",
+		"cwd": "/tmp", "sassabyRoot": "/tmp",
+	}
+	body, _ := json.Marshal(planning)
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	steps := filepath.Join(runDir, "steps", "planned-1")
+	if err := os.MkdirAll(steps, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_live", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(filepath.Join(steps, "ready.json"), ready, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\necho '{\"sessionID\":\"ses_live\",\"inboxID\":\"msg_steer\",\"interrupted\":false}'\n"
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return runDir, binary
+}
+
+// A steer must leave a durable trace: the instruction, its digest, the inbox
+// item, and which step it addressed.
+func TestSteerJournalsTheIntervention(t *testing.T) {
+	runDir, binary := steerRun(t)
+	result, err := Steer(context.Background(), SteerOptions{
+		RunDir: runDir, Text: "write the plan now", Klipspringer: binary,
+	})
+	if err != nil {
+		t.Fatalf("steer refused: %v", err)
+	}
+	if result.StepID != "planned-1" || result.InboxID != "msg_steer" || result.SessionID != "ses_live" {
+		t.Fatalf("result: %+v", result)
+	}
+	journal, err := OpenJournalRead(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row *Entry
+	for _, entry := range journal.Entries() {
+		if entry.Outcome == "steer" {
+			copy := entry
+			row = &copy
+		}
+	}
+	if row == nil || row.Steer == nil {
+		t.Fatalf("no steer row: %+v", journal.Entries())
+	}
+	if row.StepID != "planned-1" || row.RunID != "run-steer" || row.Steer.InboxID != "msg_steer" {
+		t.Fatalf("steer row: %+v", row)
+	}
+	if row.Steer.Text != "write the plan now" || row.Steer.TextDigest == "" {
+		t.Fatalf("steer row lost the instruction: %+v", row.Steer)
+	}
+}
+
+// The steer command must reach Klipspringer with the ready file and the text,
+// and must not ask for an interrupt unless it was asked for.
+func TestSteerPassesTheInstanceAndText(t *testing.T) {
+	runDir, binary := steerRun(t)
+	argsPath := ""
+	if _, err := Steer(context.Background(), SteerOptions{RunDir: runDir, Text: "hello", Klipspringer: binary}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(t.TempDir())
+	_ = entries
+	// The script wrote its argv next to itself; find it by re-reading the run's
+	// journal is not enough, so the path is recovered from the script's content.
+	script, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(script))
+	for _, field := range fields {
+		if strings.HasSuffix(field, "args.txt") {
+			argsPath = field
+		}
+	}
+	if argsPath == "" {
+		t.Fatal("fixture script did not name its argument file")
+	}
+	body, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Fields(string(body))
+	joined := strings.Join(lines, " ")
+	for _, want := range []string{"steer", "--ready-file", "ready.json", "--text", "hello"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("klipspringer was not told %q: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "--interrupt") {
+		t.Fatalf("an interrupt was requested without being asked for: %s", joined)
+	}
+}
+
+func TestSteerRefusesWithoutALiveInstance(t *testing.T) {
+	runDir, binary := steerRun(t)
+	if err := os.Remove(filepath.Join(runDir, "steps", "planned-1", "ready.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Steer(context.Background(), SteerOptions{RunDir: runDir, Text: "hello", Klipspringer: binary})
+	if err == nil || !strings.Contains(err.Error(), "no live step instance") {
+		t.Fatalf("a stopped run accepted a steer: %v", err)
+	}
+}
+
+// The reader's tolerance is scoped: a steer recorded before the instance started
+// belongs to an earlier visit and must not excuse an interruption now.
+func TestSteeredSinceIsScopedToTheInstance(t *testing.T) {
+	runDir, _ := steerRun(t)
+	path := filepath.Join(runDir, "journal.jsonl")
+	journal, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Add(-time.Hour)
+	if err := journal.Append(Entry{RunID: "run-steer", StepID: "planned-1", State: "planned",
+		Outcome: "steer", Steer: &SteerRecord{InboxID: "old"}, At: before.Format(time.RFC3339Nano)}); err != nil {
+		t.Fatal(err)
+	}
+	journal.Close()
+	if steeredSince(path, "planned-1", time.Now().Add(-time.Minute)) {
+		t.Fatal("an hour-old steer excused a new instance's interruption")
+	}
+	if !steeredSince(path, "planned-1", before.Add(-time.Minute)) {
+		t.Fatal("a steer inside the window was not seen")
+	}
+	if steeredSince(path, "implemented-1", before.Add(-time.Minute)) {
+		t.Fatal("a steer for another step counted")
+	}
+}

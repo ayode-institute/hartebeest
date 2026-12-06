@@ -144,6 +144,10 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 	for index, entry := range entries {
 		switch entry.Outcome {
 		case "completed", "stopped":
+		case "steer":
+			// An intervention is recorded so a later investigation can see it; it
+			// moves neither the walk nor the visit counters.
+			continue
 		case "progress":
 			// A checkpoint records what an attempt had produced, not that it
 			// completed. It moves neither the walk nor the visit counters.
@@ -325,6 +329,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// The checkpoint watcher runs for the instance's lifetime: a step that is
 		// stopped halfway still leaves a record of what it had produced, which is
 		// what the next visit resumes from.
+		instanceStarted := now()
 		stopWatch := watchArtifacts(ctx, journal, Entry{
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			InstanceRunDir: instanceDir,
@@ -340,6 +345,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		source := &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration}
 		raw, replyErr := source.LastAssistant(ctx)
+		if replyErr != nil && steeredSince(filepath.Join(runDir, "journal.jsonl"), id, instanceStarted) {
+			// An interrupted turn is not an answer, but it is also not the end of
+			// the step when the interruption was the delivery mechanism for a
+			// steer. Wait for the steered turn to appear and complete.
+			deadline := time.Now().Add(2 * time.Minute)
+			for replyErr != nil && time.Now().Before(deadline) && ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				raw, replyErr = source.LastAssistant(ctx)
+			}
+		}
 		stopWatch()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)

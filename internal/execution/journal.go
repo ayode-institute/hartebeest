@@ -48,12 +48,15 @@ type Entry struct {
 	// Artifacts is the set a progress record observed in the step's instance
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.
-	Artifacts      []Artifact `json:"artifacts,omitempty"`
-	Handoff        *Handoff   `json:"handoff,omitempty"`
-	InstanceRunDir string     `json:"instanceRunDir,omitempty"`
-	At             string     `json:"at"`
-	Previous       string     `json:"previous,omitempty"`
-	Digest         string     `json:"digest"`
+	Artifacts []Artifact `json:"artifacts,omitempty"`
+	// Steer is set only on outcome "steer": one out-of-band instruction delivered
+	// to a live instance, with the inbox item that carried it.
+	Steer          *SteerRecord `json:"steer,omitempty"`
+	Handoff        *Handoff     `json:"handoff,omitempty"`
+	InstanceRunDir string       `json:"instanceRunDir,omitempty"`
+	At             string       `json:"at"`
+	Previous       string       `json:"previous,omitempty"`
+	Digest         string       `json:"digest"`
 }
 
 // Journal is an append-only, hash-chained record of one route execution.

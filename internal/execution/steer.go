@@ -1,0 +1,228 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// SteerRecord is the durable trace of one out-of-band instruction. Without it an
+// operator's steer is an unverifiable referent: invisible to the next
+// investigation, and indistinguishable from a claim about what an agent was told.
+type SteerRecord struct {
+	SessionID   string `json:"sessionID,omitempty"`
+	InboxID     string `json:"inboxID,omitempty"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	TextDigest  string `json:"textDigest,omitempty"`
+	// Text is the instruction, capped and marked as an excerpt when it was cut.
+	// It is what a later reader needs to know what the agent was told.
+	Text    string `json:"text,omitempty"`
+	Excerpt bool   `json:"excerpt,omitempty"`
+}
+
+// SteerOptions is one steer invocation.
+type SteerOptions struct {
+	RunDir       string
+	Text         string
+	Interrupt    bool
+	Klipspringer string
+}
+
+// SteerResult is what the command reports.
+type SteerResult struct {
+	StepID      string
+	Instance    string
+	SessionID   string
+	InboxID     string
+	Interrupted bool
+}
+
+// instance is one running step instance, as its ready file describes it.
+type instance struct {
+	StepID    string
+	State     string
+	ReadyFile string
+	SessionID string
+	PID       int
+	Started   time.Time
+}
+
+// steerExcerpt bounds the text kept in the journal. The digest is the identity;
+// the text is the explanation, and a capped explanation is still one.
+const steerExcerpt = 4096
+
+// Steer delivers an instruction into the live instance of a stopped-or-running
+// run. It is the only lever that does not begin by discarding the step's work:
+// stopping and retrying throws away everything the attempt has produced.
+func Steer(ctx context.Context, options SteerOptions) (*SteerResult, error) {
+	if strings.TrimSpace(options.Text) == "" {
+		return nil, fmt.Errorf("%w: steer needs text", ErrExecution)
+	}
+	directory, err := filepath.Abs(options.RunDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	planning, err := loadPlanning(directory)
+	if err != nil {
+		return nil, err
+	}
+	live, err := liveInstance(directory)
+	if err != nil {
+		return nil, err
+	}
+	binary := defaultName(options.Klipspringer, "klipspringer")
+	arguments := []string{"steer", "--ready-file", live.ReadyFile, "--text", options.Text}
+	if options.Interrupt {
+		arguments = append(arguments, "--interrupt")
+	}
+	command := exec.CommandContext(ctx, binary, arguments...)
+	var out, errOut bytes.Buffer
+	command.Stdout = &out
+	command.Stderr = &errOut
+	if err := command.Run(); err != nil {
+		detail := strings.TrimSpace(errOut.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		return nil, fmt.Errorf("%w: klipspringer steer refused: %s", ErrExecution, detail)
+	}
+	var response struct {
+		SessionID   string `json:"sessionID"`
+		InboxID     string `json:"inboxID"`
+		Interrupted bool   `json:"interrupted"`
+		Item        struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &response); err != nil {
+		return nil, fmt.Errorf("%w: klipspringer steer answered with %q", ErrExecution, strings.TrimSpace(out.String()))
+	}
+	inboxID := response.InboxID
+	if inboxID == "" {
+		inboxID = response.Item.Data.ID
+	}
+	if inboxID == "" {
+		return nil, fmt.Errorf("%w: klipspringer steer did not name the inbox item", ErrExecution)
+	}
+
+	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	defer journal.Close()
+	text, excerpt := capText(options.Text, steerExcerpt)
+	sum := sha256.Sum256([]byte(options.Text))
+	record := SteerRecord{
+		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
+		TextDigest: hex.EncodeToString(sum[:]), Text: text, Excerpt: excerpt,
+	}
+	if err := journal.Append(Entry{
+		RunID: planning.RunID, StepID: live.StepID, State: live.State, Agent: "",
+		Outcome: "steer", Steer: &record,
+		At: time.Now().UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		return nil, err
+	}
+	return &SteerResult{
+		StepID: live.StepID, Instance: filepath.Base(filepath.Dir(live.ReadyFile)),
+		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
+	}, nil
+}
+
+func capText(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	return text[:limit] + "…", true
+}
+
+// liveInstance finds the step instance that is still running: a ready file whose
+// process exists. A stopped instance leaves its ready file behind, so existence
+// alone is not liveness.
+func liveInstance(runDir string) (instance, error) {
+	paths, err := filepath.Glob(filepath.Join(runDir, "steps", "*", "ready.json"))
+	if err != nil {
+		return instance{}, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	sort.Strings(paths)
+	candidates := make([]instance, 0, len(paths))
+	for _, path := range paths {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var ready struct {
+			URL       string `json:"url"`
+			SessionID string `json:"sessionID"`
+			PID       int    `json:"pid"`
+		}
+		if json.Unmarshal(body, &ready) != nil || ready.PID <= 0 || ready.SessionID == "" || ready.URL == "" {
+			continue
+		}
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", ready.PID)); err != nil {
+			continue
+		}
+		started := time.Time{}
+		if info, err := os.Stat(path); err == nil {
+			started = info.ModTime()
+		}
+		stepID := filepath.Base(filepath.Dir(path))
+		state := stepID
+		if index := strings.LastIndex(stepID, "-"); index > 0 {
+			state = stepID[:index]
+		}
+		candidates = append(candidates, instance{
+			StepID: stepID, State: state, ReadyFile: path,
+			SessionID: ready.SessionID, PID: ready.PID, Started: started,
+		})
+	}
+	if len(candidates) == 0 {
+		return instance{}, fmt.Errorf("%w: this run has no live step instance to steer", ErrExecution)
+	}
+	newest := candidates[0]
+	for _, candidate := range candidates[1:] {
+		if candidate.Started.After(newest.Started) {
+			newest = candidate
+		}
+	}
+	return newest, nil
+}
+
+// steeredSince reports whether a steer was issued for this step at or after the
+// instance started. It reads the journal rather than the in-memory entries
+// because a steer is issued by another process, which appended to the file while
+// this one was blocked reading the reply.
+func steeredSince(path, stepID string, since time.Time) bool {
+	journal, err := OpenJournalRead(path)
+	if err != nil {
+		return false
+	}
+	for _, entry := range journal.Entries() {
+		if entry.Outcome != "steer" || entry.StepID != stepID || entry.Steer == nil {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, entry.At)
+		if err != nil || at.Before(since) {
+			continue
+		}
+		return true
+	}
+	return false
+}

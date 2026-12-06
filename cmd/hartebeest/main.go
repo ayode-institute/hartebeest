@@ -65,6 +65,9 @@ usage:
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
   hartebeest resume --run DIR              continue a run at its first incomplete step
   hartebeest status --run DIR              print a run's route and journal
+  hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
+                   [--interrupt]           interrupt the current turn and deliver immediately
+                   [--klipspringer PATH]
   hartebeest materialize --role NAME       build one self-contained instruction root
             --packet DIR --pool DIR --root DIR
   hartebeest version                       print the build version
@@ -111,6 +114,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCommand(args[1:], stdout, stderr, true)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
+	case "steer":
+		return steerCommand(args[1:], stdout, stderr)
 	case "version":
 		if len(args) > 1 {
 			return fmt.Errorf("%w: version takes no arguments", errUsage)
@@ -123,6 +128,39 @@ func run(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("%w: unknown command %q", errUsage, args[0])
 	}
+}
+
+// steerCommand delivers one instruction into a running step. It exists because a
+// step that is going wrong has no other lever: stopping it throws away the work
+// the attempt has already produced, and waiting can cost hours.
+func steerCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("steer", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "the run to steer")
+	text := set.String("text", "", "the instruction to deliver")
+	interrupt := set.Bool("interrupt", false, "interrupt the running turn and deliver immediately")
+	klipspringer := set.String("klipspringer", "", "path to the klipspringer binary")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*runDir) == "" {
+		return fmt.Errorf("%w: --run is required", errUsage)
+	}
+	if strings.TrimSpace(*text) == "" {
+		return fmt.Errorf("%w: --text is required", errUsage)
+	}
+	result, err := execution.Steer(context.Background(), execution.SteerOptions{
+		RunDir: *runDir, Text: *text, Interrupt: *interrupt, Klipspringer: *klipspringer,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "steer %s %s %s interrupted=%t\n", result.StepID, result.SessionID, result.InboxID, result.Interrupted)
+	return nil
 }
 
 func validate(args []string, stdout, stderr io.Writer) error {
