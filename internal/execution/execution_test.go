@@ -479,6 +479,7 @@ func (f *runFixture) options(routePath string) Options {
 		Env:            []string{"FAKE_URL=" + f.server.URL, "FAKE_RUN_DIR=" + f.sassaby},
 		ReadyTimeout:   5 * time.Second,
 		IdleTimeout:    5 * time.Second,
+		DisableNudge:   true,
 	}
 }
 

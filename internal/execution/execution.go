@@ -64,6 +64,11 @@ type Options struct {
 	// route to advance on it. There is no implicit mode.
 	AcceptEvidence bool
 
+	// DisableNudge turns off the checkpoint nudge. Tests that assert reply
+	// sequencing use it: the nudge polls the session, and a fixture that counts
+	// every request would see one reply consumed by the poll.
+	DisableNudge bool
+
 	Now func() time.Time
 }
 
@@ -339,12 +344,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			stopWatch()
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
+		// The nudge enforces the draft budget: a step that completes turns without
+		// refreshing its checkpoint is told so, once per budget, at a turn boundary.
+		stopNudge := func() {}
+		if !options.DisableNudge {
+			stopNudge = watchNudge(ctx, journal, filepath.Join(runDir, "journal.jsonl"), Entry{
+				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+				InstanceRunDir: instanceDir,
+			}, sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password})
+		}
 		maxDuration := options.MaxDuration
 		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
 			maxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
 		}
 		source := &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration}
 		raw, replyErr := source.LastAssistant(ctx)
+		stopNudge()
 		if replyErr != nil && steeredSince(filepath.Join(runDir, "journal.jsonl"), id, instanceStarted) {
 			// An interrupted turn is not an answer, but it is also not the end of
 			// the step when the interruption was the delivery mechanism for a

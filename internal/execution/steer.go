@@ -33,6 +33,9 @@ type SteerRecord struct {
 	// It is what a later reader needs to know what the agent was told.
 	Text    string `json:"text,omitempty"`
 	Excerpt bool   `json:"excerpt,omitempty"`
+	// Nudge marks a steer the harness issued itself because the step stopped
+	// checkpointing, as distinct from one an operator sent.
+	Nudge bool `json:"nudge,omitempty"`
 }
 
 // SteerOptions is one steer invocation.
