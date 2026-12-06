@@ -113,8 +113,15 @@ func parseHandoff(raw json.RawMessage, resolve func(string) (string, error)) (*H
 		if len(*refs) > maxHandoffReads {
 			return nil, fmt.Errorf("%w: handoff names %d artifacts; the limit is %d", ErrExecution, len(*refs), maxHandoffReads)
 		}
-		for index := range *refs {
-			ref := &(*refs)[index]
+		// A handoff reference is ADVICE to the next phase; the step's own proof is the
+		// evidence list, which is checked separately and strictly. So a reference that
+		// does not resolve to an existing regular file is DROPPED, not fatal: dropping
+		// it costs the next phase one hint, while refusing the handoff costs the step
+		// the whole step. A reviewer cited its own instance directory — a directory, not
+		// a file — after finishing a review whose verdict was complete, and the refusal
+		// discarded forty minutes of work over a reference nobody needed.
+		kept := (*refs)[:0]
+		for _, ref := range *refs {
 			if ref.Artifact == "" {
 				return nil, fmt.Errorf("%w: handoff artifact reference is empty", ErrExecution)
 			}
@@ -124,10 +131,12 @@ func parseHandoff(raw json.RawMessage, resolve func(string) (string, error)) (*H
 			}
 			resolved, err := resolve(ref.Artifact)
 			if err != nil {
-				return nil, fmt.Errorf("%w: handoff artifact %q: %v", ErrExecution, ref.Artifact, err)
+				continue
 			}
 			ref.Artifact = resolved
+			kept = append(kept, ref)
 		}
+		*refs = kept
 	}
 	return &handoff, nil
 }
