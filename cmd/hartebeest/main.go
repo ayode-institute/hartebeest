@@ -25,6 +25,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/execution"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/planner"
+	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
 	"github.com/ayode-institute/hartebeest/materialize"
@@ -56,7 +57,7 @@ usage:
   hartebeest route validate --machine P    validate one planned route against its machine
             --route P [--config P] [--special-agent NAME] [--prompt TEXT]
   hartebeest plan --config PATH            plan one route and record the evidence
-            --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR
+            --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR [--registry-root DIR]
             --prompt TEXT [--context PATH] [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
             [--report PATH]
@@ -385,6 +386,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	cwd := set.String("cwd", "", "the checkout the planner works against")
 	stateRoot := set.String("state-root", "", "the durable state root; it must lie outside the checkout")
 	sassabyRoot := set.String("sassaby-root", "", "a mounted Sassaby filesystem for the launch's evidence")
+	registryRoot := set.String("registry-root", "", "the per-issue record registry this run writes into (default $XDG_STATE_HOME/registry)")
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
 	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
 	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
@@ -420,9 +422,20 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		contextText = string(data)
 	}
+	root := strings.TrimSpace(*registryRoot)
+	if root == "" {
+		resolved, err := registry.DefaultRoot()
+		if err != nil {
+			return err
+		}
+		root = resolved
+	}
+	if !filepath.IsAbs(root) {
+		return fmt.Errorf("%w: --registry-root must be an absolute path: %q", errUsage, root)
+	}
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
-		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, Prompt: *prompt, Context: contextText,
+		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, RegistryRoot: root, Prompt: *prompt, Context: contextText,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 	})

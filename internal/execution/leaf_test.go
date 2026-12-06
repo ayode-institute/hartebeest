@@ -1,0 +1,113 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func leafFixture(t *testing.T) (planningRecord, string, string) {
+	t.Helper()
+	runDir := t.TempDir()
+	instanceDir := t.TempDir()
+	planning := planningRecord{Version: 1, RunID: "run-fixture", RegistryRoot: filepath.Join(t.TempDir(), "registry")}
+	return planning, runDir, instanceDir
+}
+
+func writeSelection(t *testing.T, instanceDir, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(instanceDir, "issue.selected.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Before the plan has selected an issue there is nothing to address, and that is
+// not an error: the run has to reach its triage step before it can have a leaf.
+func TestResolveLeafWaitsForTheSelection(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	leaf, err := resolveLeaf(planning, runDir, instanceDir)
+	if err != nil {
+		t.Fatalf("no selection yet was an error: %v", err)
+	}
+	if leaf != "" {
+		t.Fatalf("leaf = %q, want none", leaf)
+	}
+}
+
+// The leaf is computed once, created owner-only, and recorded so a resumed run
+// lands on the same address even if the selection is rewritten.
+func TestResolveLeafRecordsTheAddressOnce(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	writeSelection(t, instanceDir,
+		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":true},{"number":2,"selected":false}]}`)
+	leaf, err := resolveLeaf(planning, runDir, instanceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	if leaf != want {
+		t.Fatalf("leaf = %q, want %q", leaf, want)
+	}
+	info, err := os.Stat(leaf)
+	if err != nil {
+		t.Fatalf("the leaf was not created: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("leaf mode = %04o, want 0700", mode)
+	}
+
+	// A rewritten selection does not move an address that has already been served.
+	writeSelection(t, instanceDir,
+		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":2,"selected":true}]}`)
+	again, err := resolveLeaf(planning, runDir, instanceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != leaf {
+		t.Fatalf("a rewritten selection moved the leaf: %q, want %q", again, leaf)
+	}
+}
+
+// A record that disagrees with the address function is the silent two-leaves
+// failure, so it is a refusal rather than a quiet preference for one of them.
+func TestResolveLeafRefusesARecordThatDisagreesWithTheAddress(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	record := leafRecord{Version: 1, Project: "blesbok", Issue: 1,
+		Leaf: filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "02", "blesbok-00000002")}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, leafFile), encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = resolveLeaf(planning, runDir, instanceDir)
+	if err == nil {
+		t.Fatal("a record naming another issue's leaf was accepted")
+	}
+	if !strings.Contains(err.Error(), "disagree") {
+		t.Fatalf("the refusal does not name the disagreement: %v", err)
+	}
+}
+
+// A selection that selects two issues is refused before another instance starts.
+func TestResolveLeafRefusesTwoIssues(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	writeSelection(t, instanceDir,
+		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":true},{"number":2,"selected":true}]}`)
+	_, err := resolveLeaf(planning, runDir, instanceDir)
+	if err == nil {
+		t.Fatal("two selected issues were accepted")
+	}
+	if !strings.Contains(err.Error(), "umbrella") {
+		t.Fatalf("the refusal does not name the remedy: %v", err)
+	}
+}

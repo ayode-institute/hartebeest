@@ -110,6 +110,7 @@ type planningRecord struct {
 	StateRoot          string `json:"stateRoot"`
 	SassabyRoot        string `json:"sassabyRoot"`
 	Report             string `json:"report,omitempty"`
+	RegistryRoot       string `json:"registryRoot,omitempty"`
 	PlannerAgent       string `json:"plannerAgent"`
 	Context            string `json:"context,omitempty"`
 	MaxDurationSeconds int64  `json:"maxDurationSeconds,omitempty"`
@@ -327,6 +328,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("could not generate a session secret"))
 		}
+		leaf, err := resolveLeaf(planning, runDir, instanceDir)
+		if err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
 			ConfigPath:       filepath.Join(runDir, "agents.projection.json"),
@@ -340,6 +345,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			OpenCode:         options.OpenCode,
 			Blesbok:          options.Blesbok,
 			ProviderID:       options.ProviderID,
+			RegistryLeaf:     leaf,
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
 			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 			ReadyTimeout:     options.ReadyTimeout,
@@ -472,6 +478,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		// The step that selects the issue is the step that makes the run addressable:
+		// its artifacts now exist, so the leaf can be computed once and every later
+		// spawn receives it. A refusal here fails closed, before another instance
+		// starts, because a run whose record has no address is not deliverable.
+		if _, err := resolveLeaf(planning, runDir, instanceDir); err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		position.visits[current]++
 		position.attempts[current]++

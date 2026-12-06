@@ -55,6 +55,7 @@ type Options struct {
 	OpenCode         string
 	Blesbok          string
 	ProviderID       string
+	RegistryLeaf     string
 	LogPath          string
 	Env              []string
 	ReadyTimeout     time.Duration
@@ -108,6 +109,12 @@ func Encode(options Options) ([]byte, error) {
 			return nil, fmt.Errorf("%w: prompt-file must be an absolute path", ErrLaunch)
 		}
 		values["prompt-file"] = options.PromptFile
+	}
+	if options.RegistryLeaf != "" {
+		if !filepath.IsAbs(options.RegistryLeaf) {
+			return nil, fmt.Errorf("%w: registry-leaf must be an absolute path", ErrLaunch)
+		}
+		values["registry-leaf"] = options.RegistryLeaf
 	}
 	if options.Report != "" {
 		if !filepath.IsAbs(options.Report) {

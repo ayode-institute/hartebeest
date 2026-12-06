@@ -1,0 +1,105 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/ayode-institute/hartebeest/internal/registry"
+)
+
+// leafFile is where a run records the one leaf it writes into. It is written once,
+// the first time the plan has declared its issue, and read back on resume: the leaf
+// is an address, so a resumed run must land on the same one even if the selection
+// artifact that produced it has since been rewritten.
+const leafFile = "registry-leaf.json"
+
+// leafRecord is that record. The project and issue are kept beside the leaf so the
+// address can be re-derived and proved: a record that disagrees with the address
+// function is the silent two-leaves failure the single implementation exists to
+// prevent, and it must be a refusal rather than a file somebody happens to read.
+type leafRecord struct {
+	Version int    `json:"version"`
+	Project string `json:"project"`
+	Issue   int    `json:"issue"`
+	Leaf    string `json:"leaf"`
+}
+
+// recordedLeaf returns the leaf this run has already recorded, if any.
+func recordedLeaf(runDir string) (leafRecord, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(runDir, leafFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return leafRecord{}, false, nil
+	}
+	if err != nil {
+		return leafRecord{}, false, fmt.Errorf("%w: the run's leaf record cannot be read: %v", ErrExecution, err)
+	}
+	var record leafRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return leafRecord{}, false, fmt.Errorf("%w: the run's leaf record is not readable JSON: %v", ErrExecution, err)
+	}
+	return record, true, nil
+}
+
+// resolveLeaf records the one leaf this run writes into.
+//
+// It is computed here, once, from the issue selection the plan produced, and passed
+// to every writer afterwards. A writer that computed its own address would be a
+// second implementation of the same pure function, and two implementations disagree
+// silently. Absence is not yet an error: before the plan has selected an issue there
+// is nothing to address. A selection that names zero issues, or more than one, is a
+// refusal — the plan's precondition, not a warning.
+func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, error) {
+	record, found, err := recordedLeaf(runDir)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		expected, err := registry.Leaf(planning.RegistryRoot, record.Project, record.Issue)
+		if err != nil {
+			return "", err
+		}
+		if expected != record.Leaf {
+			return "", fmt.Errorf("%w: the run's leaf record says %s but %s#%d addresses %s; the record and the address function disagree",
+				ErrExecution, record.Leaf, record.Project, record.Issue, expected)
+		}
+		return record.Leaf, nil
+	}
+	if planning.RegistryRoot == "" {
+		return "", nil
+	}
+	selectionPath := filepath.Join(instanceDir, "issue.selected.json")
+	if _, err := os.Stat(selectionPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
+	}
+	project, number, err := registry.ReadSelection(selectionPath)
+	if err != nil {
+		return "", err
+	}
+	leaf, err := registry.Leaf(planning.RegistryRoot, project, number)
+	if err != nil {
+		return "", err
+	}
+	if err := registry.Ensure(leaf); err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(leafRecord{Version: 1, Project: project, Issue: number, Leaf: leaf})
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, leafFile), append(encoded, '\n'), 0o600); err != nil {
+		return "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
+	}
+	return leaf, nil
+}

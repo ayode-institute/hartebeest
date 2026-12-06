@@ -69,14 +69,15 @@ var (
 // Options is one planning run. Every path is absolute except the binary names,
 // which may be resolved on PATH.
 type Options struct {
-	ConfigPath  string
-	MachinePath string
-	Cwd         string
-	StateRoot   string
-	SassabyRoot string
-	Prompt      string
-	Context     string
-	Report      string
+	ConfigPath   string
+	MachinePath  string
+	Cwd          string
+	StateRoot    string
+	SassabyRoot  string
+	RegistryRoot string
+	Prompt       string
+	Context      string
+	Report       string
 
 	Klipspringer string
 	OpenCode     string
@@ -130,6 +131,7 @@ type planningRecord struct {
 	StateRoot           string `json:"stateRoot"`
 	Report              string `json:"report,omitempty"`
 	SassabyRoot         string `json:"sassabyRoot"`
+	RegistryRoot        string `json:"registryRoot,omitempty"`
 	PlannerAgent        string `json:"plannerAgent"`
 	ConfigurationSHA256 string `json:"configurationSha256"`
 	ProjectionSHA256    string `json:"projectionSha256"`
@@ -318,6 +320,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		StateRoot:           options.StateRoot,
 		Report:              options.Report,
 		SassabyRoot:         options.SassabyRoot,
+		RegistryRoot:        options.RegistryRoot,
 		PlannerAgent:        plannerAgent,
 		ConfigurationSHA256: authored.SHA256,
 		ProjectionSHA256:    projected.SHA256,
