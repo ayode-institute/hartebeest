@@ -44,6 +44,12 @@ type SteerRecord struct {
 	Delivered bool `json:"delivered,omitempty"`
 	// Reason carries what the hook was responding to, or why delivery failed.
 	Reason string `json:"reason,omitempty"`
+	// AdoptedFrom names the file this row was recorded in when the sender could not
+	// reach the journal, so a reader can see the row was recorded out of band.
+	AdoptedFrom string `json:"adoptedFrom,omitempty"`
+	// AdoptedDigest is the sha256 of that entry, so the adopted row can be proved
+	// against the file it came from and a repeated adoption can be recognised.
+	AdoptedDigest string `json:"adoptedDigest,omitempty"`
 }
 
 // SteerOptions is one steer invocation.

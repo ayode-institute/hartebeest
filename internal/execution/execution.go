@@ -282,6 +282,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
 	defer journal.Close()
+	// A steer delivered while the run was stopped — or left beside the journal by a run
+	// that could not adopt it — is folded in before the walk is replayed, so the record
+	// is complete before anything reads it.
+	if _, adoptErr := adoptSteers(journal, journal.Path(), runDir); adoptErr != nil {
+		return nil, fmt.Errorf("%w: adopting steers written beside the journal: %v", ErrExecution, adoptErr)
+	}
 	now := options.Now
 	if now == nil {
 		now = time.Now
@@ -391,6 +397,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		// The nudge enforces the draft budget: a step that completes turns without
 		// refreshing its checkpoint is told so, once per budget, at a turn boundary.
+		// Steers written beside the journal — the only way to record an instruction
+		// delivered to a live step — are folded into the journal on the run's own
+		// clock, so the journal stays the single record of what the agent was told.
+		stopSteers := watchSteers(ctx, journal, filepath.Join(runDir, "journal.jsonl"), runDir)
 		stopNudge := func() {}
 		if !options.DisableNudge {
 			stopNudge = watchNudge(ctx, journal, filepath.Join(runDir, "journal.jsonl"), Entry{
@@ -410,6 +420,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		raw, replyErr := source.LastAssistant(ctx)
 		stopNudge()
+		stopSteers()
 		if replyErr != nil && steeredSince(filepath.Join(runDir, "journal.jsonl"), id, instanceStarted) {
 			// An interrupted turn is not an answer, but it is also not the end of
 			// the step when the interruption was the delivery mechanism for a
