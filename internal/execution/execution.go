@@ -426,6 +426,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				raw, replyErr = source.LastAssistant(ctx)
 			}
 		}
+		// The hook seam: a reply that fails validation is re-asked before the instance
+		// is stopped, bounded and journaled. A hook may pass, or instruct the node that
+		// just exited, and nothing else — it cannot alter evidence, re-route, or
+		// complete the step.
+		if replyErr == nil {
+			raw, replyErr = reaskInvalidReply(ctx, source,
+				sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password},
+				raw, id, current, state, planning.Cwd, instanceDir, runDir, journal,
+				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir})
+		}
 		stopWatch()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)

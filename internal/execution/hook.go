@@ -1,0 +1,128 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/reply"
+)
+
+// The state-transition hook is a seam, not a policy. After a node answers, one hook
+// may run; it has exactly two options:
+//
+//	pass      — do nothing, and the graph is followed as written;
+//	instruct  — hand the node that just exited an instruction and let it answer again.
+//
+// It may not alter evidence, choose a different artifact, change the routing, or
+// complete the step. A hook that could do any of those would be a second decision
+// maker with no accountability, and the graph would stop being the contract.
+const (
+	// hookReplyValidator is the built-in hook every state runs when it names none.
+	// It exists because six of one route's eight stops were the harness refusing a
+	// correct answer for its form — an absent field, a missing bracket, an extra
+	// field, a directory where a file was wanted — and every one of those messages
+	// was already written, shown only to an operator hours later.
+	hookReplyValidator = "reply-validator"
+
+	// hookNone opts a state out. It is spelled out rather than left to an empty
+	// value, because a state that disables the seam should say so.
+	hookNone = "none"
+
+	// maxHookInstructions bounds how often one visit may be re-asked. A hook that can
+	// always instruct can hold a step open indefinitely, so the second option is
+	// bounded: after this many, the refusal stands and the step stops as it would
+	// have without the seam.
+	maxHookInstructions = 2
+)
+
+// replyInstruction is what the agent is told. It names the refusal and the envelope,
+// and it says which part was refused, so a model does not rewrite work that was fine.
+func replyInstruction(stepID string, failure error) string {
+	return fmt.Sprintf(`Your reply was refused: %v
+
+Answer again with exactly one JSON object and nothing else:
+
+{"version":1,"step":%q,"evidence":[{"name":"<the evidence this state requires>","artifact":"<path to the file that shows it>"}],"handoff":{"to":"<the state above that your evidence routes to>","for":"<the agent named for that state>","summary":"<what you established>"}}
+
+Fix only what the refusal names. The artifacts you wrote are not in question; the reply envelope is.`, failure, stepID)
+}
+
+// validateReply applies the reply's own checks without keeping the parsed result, so
+// a hook can see the same refusal the step would have stopped on.
+func validateReply(object []byte, id string, state machine.State, target, instanceDir, runDir string) error {
+	if err := refuseDraft(object); err != nil {
+		return err
+	}
+	_, _, err := parseEvidence(object, id, state.Exit, target, instanceDir, runDir)
+	return err
+}
+
+// reaskInvalidReply runs the reply-validator hook: when the answer fails validation,
+// the validator's own sentence is delivered to the instance and the next answer is
+// read, up to maxHookInstructions times. A delivery that fails ends the attempt — the
+// instruction is recorded as undelivered rather than silently retried, because a
+// refusal nobody received is the condition the hook exists to remove.
+func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte,
+	id, current string, state machine.State, target, instanceDir, runDir string,
+	journal *Journal, entry Entry) ([]byte, error) {
+	if state.OnExit == hookNone {
+		return raw, nil
+	}
+	for attempt := 1; attempt <= maxHookInstructions; attempt++ {
+		object, err := reply.ExtractObject(raw)
+		if err == nil {
+			err = validateReply(object, id, state, target, instanceDir, runDir)
+		}
+		if err == nil {
+			return raw, nil
+		}
+		text := replyInstruction(id, err)
+		inboxID, serr := client.steer(ctx, text)
+		record := entry
+		record.Outcome = "steer"
+		record.Evidence = nil
+		record.Artifacts = nil
+		record.Handoff = nil
+		record.Reason = err.Error()
+		record.Steer = &SteerRecord{
+			SessionID: client.SessionID, InboxID: inboxID,
+			TextDigest: digestOfText(text), Hook: hookReplyValidator,
+			Delivered: serr == nil,
+		}
+		if serr == nil {
+			record.Steer.Text = capForRecord(text)
+		} else {
+			record.Steer.Reason = serr.Error()
+		}
+		record.At = time.Now().UTC().Format(time.RFC3339Nano)
+		if appendErr := journal.Append(record); appendErr != nil {
+			return raw, nil
+		}
+		if serr != nil {
+			return raw, nil
+		}
+		next, nerr := source.LastAssistant(ctx)
+		if nerr != nil {
+			return next, nerr
+		}
+		raw = next
+	}
+	return raw, nil
+}
+
+// capForRecord bounds the instruction kept in the journal. The digest is the
+// identity; the text is the explanation, and a capped one is still an explanation.
+func capForRecord(text string) string {
+	if len(text) <= steerExcerpt {
+		return text
+	}
+	return text[:steerExcerpt] + "…"
+}

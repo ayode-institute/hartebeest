@@ -36,6 +36,14 @@ type SteerRecord struct {
 	// Nudge marks a steer the harness issued itself because the step stopped
 	// checkpointing, as distinct from one an operator sent.
 	Nudge bool `json:"nudge,omitempty"`
+	// Hook names the state-transition hook that issued the instruction, so a steer
+	// from the reply validator is distinguishable from an operator's and from a nudge.
+	Hook string `json:"hook,omitempty"`
+	// Delivered is false for an instruction the instance never received. A refusal
+	// nobody got is indistinguishable from one never sent unless the record says so.
+	Delivered bool `json:"delivered,omitempty"`
+	// Reason carries what the hook was responding to, or why delivery failed.
+	Reason string `json:"reason,omitempty"`
 }
 
 // SteerOptions is one steer invocation.

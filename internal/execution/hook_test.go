@@ -1,0 +1,144 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/reply"
+)
+
+// hookSession serves a sequence of assistant turns and records the steers it receives.
+type hookSession struct {
+	turns   []string
+	call    int64
+	mu      sync.Mutex
+	steered []string
+}
+
+func (h *hookSession) handler() http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if request.Method == http.MethodPost {
+			var body struct {
+				Text     string `json:"text"`
+				Delivery string `json:"delivery"`
+			}
+			_ = json.NewDecoder(request.Body).Decode(&body)
+			h.mu.Lock()
+			h.steered = append(h.steered, body.Delivery+"|"+body.Text)
+			h.mu.Unlock()
+			_, _ = writer.Write([]byte(`{"data":{"id":"msg_steer"}}`))
+			return
+		}
+		// The turn index follows the number of instructions delivered, not the number
+		// of reads: the reader polls, and a poll must not consume the next answer.
+		_ = atomic.AddInt64(&h.call, 1)
+		h.mu.Lock()
+		n := len(h.steered)
+		h.mu.Unlock()
+		if n >= len(h.turns) {
+			n = len(h.turns) - 1
+		}
+		payload, _ := json.Marshal(map[string]any{"data": []map[string]any{
+			{"id": "msg_1", "type": "assistant", "finish": "stop", "text": h.turns[n]},
+		}})
+		_, _ = writer.Write(payload)
+	})
+}
+
+// The seam: a reply refused for its form is re-asked with the validator's own
+// sentence, so a visit is not spent on a missing bracket.
+func TestARefusedReplyIsReaskedWithTheRefusal(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "verdict.json")
+	if err := os.WriteFile(artifact, []byte(`{"routing":"revise"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"plan-reviewed-9","evidence":[{"name":"plan-review.verdict","artifact":"` + artifact + `"}],"handoff":{"to":"planned","for":"agent-planning","summary":"s"}}`
+	bad := `{"version":1,"step":"plan-reviewed-9","evidence":[{"name":"plan-review.verdict","artifact":"` + artifact + `"}`
+	session := &hookSession{turns: []string{bad, good}}
+	server := httptest.NewServer(session.handler())
+	defer server.Close()
+
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	state := machine.State{Exit: []string{"plan-review.verdict"}}
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond}
+	raw, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"},
+		[]byte(bad), "plan-reviewed-9", "plan-reviewed", state, runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"})
+	if err != nil {
+		t.Fatalf("re-ask: %v", err)
+	}
+	if !strings.Contains(string(raw), `"handoff"`) {
+		t.Fatalf("the second answer was not read: %s", raw)
+	}
+	session.mu.Lock()
+	steered := session.steered
+	session.mu.Unlock()
+	if len(steered) != 1 || !strings.HasPrefix(steered[0], "steer|") {
+		t.Fatalf("the instance was not steered: %v", steered)
+	}
+	if !strings.Contains(steered[0], "Your reply was refused") {
+		t.Fatalf("the instruction does not name the refusal: %s", steered[0])
+	}
+	recorded := 0
+	for _, entry := range journal.Entries() {
+		if entry.Steer != nil && entry.Steer.Hook == hookReplyValidator {
+			recorded++
+			if !entry.Steer.Delivered {
+				t.Fatal("a delivered instruction is recorded as undelivered")
+			}
+			if entry.Reason == "" {
+				t.Fatal("the record does not say what was refused")
+			}
+		}
+	}
+	if recorded != 1 {
+		t.Fatalf("interventions recorded = %d, want 1", recorded)
+	}
+}
+
+// A state that disables the seam says so, and nothing is steered.
+func TestAStateMayDisableTheHook(t *testing.T) {
+	session := &hookSession{turns: []string{`{"version":1}`}}
+	server := httptest.NewServer(session.handler())
+	defer server.Close()
+	runDir := t.TempDir()
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	raw, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(`{"version":1}`),
+		"planned-1", "planned", machine.State{OnExit: hookNone, Exit: []string{"x"}}, runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"})
+	if err != nil || string(raw) != `{"version":1}` {
+		t.Fatalf("a disabled hook changed the reply: %q %v", raw, err)
+	}
+	if len(session.steered) != 0 {
+		t.Fatalf("a disabled hook steered the instance: %v", session.steered)
+	}
+}

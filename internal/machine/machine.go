@@ -45,6 +45,10 @@ type State struct {
 	Agents []string `json:"agents"`
 	Next   []Edge   `json:"next"`
 	Exit   []string `json:"exit"`
+	// OnExit names the state-transition hook that may run when this state's node
+	// answers. Absent means the built-in reply validator; `"none"` disables the seam
+	// for this state and says so, rather than leaving it to an empty value.
+	OnExit string `json:"onExit,omitempty"`
 }
 
 // Guard is one machine-owned condition over the exit evidence a state produced.
