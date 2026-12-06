@@ -357,7 +357,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
 			maxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
 		}
-		source := &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration}
+		source := &reply.HTTP{
+			URL: session.URL, SessionID: session.SessionID, Password: password,
+			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
+			Activity: gatewayActivity(session.Ready.Gateway.TraceDir),
+		}
 		raw, replyErr := source.LastAssistant(ctx)
 		stopNudge()
 		if replyErr != nil && steeredSince(filepath.Join(runDir, "journal.jsonl"), id, instanceStarted) {

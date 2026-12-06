@@ -220,3 +220,46 @@ func TestProgressSignalsReadBothFieldNamesAndToolShapes(t *testing.T) {
 		t.Fatalf("text() = %q; a text part is still the answer", got)
 	}
 }
+
+// The session snapshot serves a stub while a turn is in flight, so a working turn
+// and a dead session look identical there. A provider frame is the difference, and
+// a reader that ignores it refuses work that is arriving.
+func TestLastAssistantWaitsWhileProviderFramesArrive(t *testing.T) {
+	const idle = 120 * time.Millisecond
+	started := time.Now()
+	handler := server(t, func(int) string {
+		if time.Since(started) > 3*idle {
+			return `{"data":[{"id":"msg_done","type":"assistant","finish":"stop","text":"{\"version\":1}"}]}`
+		}
+		return `{"data":[{"id":"msg_work","type":"assistant","finish":"tool-calls","text":""}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: idle, Poll: 5 * time.Millisecond,
+		Activity: func(context.Context) time.Time { return time.Now() }}
+	text, err := reader.LastAssistant(context.Background())
+	if err != nil || string(text) != `{"version":1}` {
+		t.Fatalf("frames did not keep the reader waiting: %q %v", text, err)
+	}
+	if elapsed := time.Since(started); elapsed < 2*idle {
+		t.Fatalf("returned after %s, before the frames ran out", elapsed)
+	}
+}
+
+// The same fixture without a fresh frame is refused at the window: the activity
+// reader must be the reason the first test passes, not a wider window.
+func TestLastAssistantRefusesWhenTheFramesStop(t *testing.T) {
+	const idle = 120 * time.Millisecond
+	handler := server(t, func(int) string {
+		return `{"data":[{"id":"msg_work","type":"assistant","finish":"tool-calls","text":""}]}`
+	})
+	stale := time.Now().Add(-time.Hour)
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: idle, Poll: 5 * time.Millisecond,
+		Activity: func(context.Context) time.Time { return stale }}
+	started := time.Now()
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no provider frame") {
+		t.Fatalf("a silent stream was accepted: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("refusal took %s", elapsed)
+	}
+}

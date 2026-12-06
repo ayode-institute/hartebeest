@@ -48,6 +48,12 @@ type HTTP struct {
 	MaxDuration time.Duration
 	Poll        time.Duration
 
+	// Activity, when set, reports the newest moment the model was known to be
+	// streaming from a source other than the message snapshot — the gateway's own
+	// frame journal. The snapshot serves a stub while a turn is in flight, so
+	// without this a working turn is indistinguishable from a dead session.
+	Activity func(context.Context) time.Time
+
 	// Client is optional; tests and callers with a bounded transport may set it.
 	Client *http.Client
 }
@@ -173,6 +179,11 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 			signature = progress
 			lastProgress = now
 		}
+		if r.Activity != nil {
+			if at := r.Activity(ctx); at.After(lastProgress) {
+				lastProgress = at
+			}
+		}
 		if done {
 			return text, nil
 		}
@@ -188,9 +199,9 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 		}
 		if now.Sub(lastProgress) > idle {
 			if lastErr != nil {
-				return nil, fmt.Errorf("%w: no completed assistant turn for %s: %v", ErrReply, idle, lastErr)
+				return nil, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
 			}
-			return nil, fmt.Errorf("%w: no completed assistant turn for %s", ErrReply, idle)
+			return nil, fmt.Errorf("%w: %s", ErrReply, r.stalledFor(idle))
 		}
 		select {
 		case <-ctx.Done():
@@ -198,6 +209,15 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// stalledFor names what the window measured, so a refusal that saw frames reads
+// differently from one that saw nothing at all.
+func (r *HTTP) stalledFor(idle time.Duration) string {
+	if r.Activity != nil {
+		return fmt.Sprintf("no completed assistant turn and no provider frame for %s", idle)
+	}
+	return fmt.Sprintf("no completed assistant turn for %s", idle)
 }
 
 // read returns the newest text-bearing, non-tool-call turn (if any), plus a

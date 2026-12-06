@@ -144,6 +144,10 @@ type Ready struct {
 	// Klipspringer process, and these survive it.
 	Gateway struct {
 		PID int `json:"pid"`
+		// TraceDir is where the gateway records its own journal. The reply reader
+		// reads its tail as transport liveness: the session snapshot cannot see a
+		// turn in flight, and a frame can.
+		TraceDir string `json:"trace_dir"`
 	} `json:"gateway"`
 	OpenCode struct {
 		PID int `json:"pid"`
