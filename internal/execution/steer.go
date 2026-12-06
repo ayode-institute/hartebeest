@@ -53,6 +53,9 @@ type SteerResult struct {
 	SessionID   string
 	InboxID     string
 	Interrupted bool
+	// Recorded names the file the intervention was written to: the run's journal when
+	// it is stopped, and a sidecar beside it when the run is live and holds the lock.
+	Recorded string
 }
 
 // instance is one running step instance, as its ready file describes it.
@@ -64,6 +67,10 @@ type instance struct {
 	PID       int
 	Started   time.Time
 }
+
+// steerSidecar records a steer the run's own journal could not: the running process
+// holds the writer lock, so a live steer has to be recorded beside it.
+const steerSidecar = "steers.jsonl"
 
 // steerExcerpt bounds the text kept in the journal. The digest is the identity;
 // the text is the explanation, and a capped explanation is still one.
@@ -125,28 +132,52 @@ func Steer(ctx context.Context, options SteerOptions) (*SteerResult, error) {
 		return nil, fmt.Errorf("%w: klipspringer steer did not name the inbox item", ErrExecution)
 	}
 
-	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
-	if err != nil {
-		return nil, err
-	}
-	defer journal.Close()
 	text, excerpt := capText(options.Text, steerExcerpt)
 	sum := sha256.Sum256([]byte(options.Text))
 	record := SteerRecord{
 		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
 		TextDigest: hex.EncodeToString(sum[:]), Text: text, Excerpt: excerpt,
 	}
-	if err := journal.Append(Entry{
+	entry := Entry{
 		RunID: planning.RunID, StepID: live.StepID, State: live.State, Agent: "",
 		Outcome: "steer", Steer: &record,
 		At: time.Now().UTC().Format(time.RFC3339Nano),
-	}); err != nil {
-		return nil, err
 	}
-	return &SteerResult{
+	result := &SteerResult{
 		StepID: live.StepID, Instance: filepath.Base(filepath.Dir(live.ReadyFile)),
 		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
-	}, nil
+		Recorded: filepath.Join(directory, "journal.jsonl"),
+	}
+	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
+	if err == nil {
+		defer journal.Close()
+		if err := journal.Append(entry); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+	// The run owns its journal WHILE IT IS LIVE — which is exactly when a steer is
+	// useful — so requiring the writer lock made the only lever for correcting a
+	// running step unusable on a running step. The instruction has already been
+	// delivered; the record goes to a sidecar beside the journal, and the result says
+	// where, so a delivery is never failed for the sake of its own bookkeeping.
+	sidecar := filepath.Join(directory, steerSidecar)
+	file, ferr := os.OpenFile(sidecar, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if ferr != nil {
+		return nil, fmt.Errorf("%w: the steer was delivered as inbox item %s, but neither the journal nor %s could record it: %v",
+			ErrExecution, inboxID, sidecar, ferr)
+	}
+	defer file.Close()
+	encoded, merr := json.Marshal(entry)
+	if merr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, merr)
+	}
+	if _, werr := file.Write(append(encoded, '\n')); werr != nil {
+		return nil, fmt.Errorf("%w: the steer was delivered as inbox item %s, but %s could not record it: %v",
+			ErrExecution, inboxID, sidecar, werr)
+	}
+	result.Recorded = sidecar
+	return result, nil
 }
 
 func capText(text string, limit int) (string, bool) {

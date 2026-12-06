@@ -161,3 +161,36 @@ func TestSteeredSinceIsScopedToTheInstance(t *testing.T) {
 		t.Fatal("a steer for another step counted")
 	}
 }
+
+// A steer is most useful on a RUNNING step, and a running step holds its journal's
+// writer lock. Requiring that lock made the one lever for correcting a live step
+// unusable on a live step: the delivery happened and the record failed, so the caller
+// saw a refusal for a steer that had already landed.
+func TestSteerRecordsBesideTheJournalWhenTheRunHoldsIt(t *testing.T) {
+	runDir, binary := steerRun(t)
+	held, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	result, err := Steer(context.Background(), SteerOptions{
+		RunDir: runDir, Text: "resolve F-new-1 with the owner's decision", Klipspringer: binary,
+	})
+	if err != nil {
+		t.Fatalf("a live-run steer was refused: %v", err)
+	}
+	if result.Recorded != filepath.Join(runDir, steerSidecar) {
+		t.Fatalf("recorded in %q, want the sidecar", result.Recorded)
+	}
+	body, err := os.ReadFile(filepath.Join(runDir, steerSidecar))
+	if err != nil {
+		t.Fatalf("the sidecar was not written: %v", err)
+	}
+	if !strings.Contains(string(body), "resolve F-new-1") {
+		t.Fatalf("the sidecar does not carry the instruction: %s", body)
+	}
+	if !strings.Contains(string(body), `"outcome":"steer"`) {
+		t.Fatalf("the sidecar is not a journal entry: %s", body)
+	}
+}
