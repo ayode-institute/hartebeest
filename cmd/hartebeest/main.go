@@ -71,6 +71,8 @@ usage:
                    [--klipspringer PATH]
   hartebeest forgive --run DIR --step ID   stop charging a state for a stop the harness caused
                     --reason TEXT          (the stop stays in the journal; the reason is recorded)
+  hartebeest repin --run DIR --reason TEXT re-record the digests of inputs an operator changed
+                                          deliberately (each old -> new digest is journaled)
   hartebeest materialize --role NAME       build one self-contained instruction root
             --packet DIR --pool DIR --root DIR
   hartebeest version                       print the build version
@@ -121,6 +123,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return steerCommand(args[1:], stdout, stderr)
 	case "forgive":
 		return forgiveCommand(args[1:], stdout, stderr)
+	case "repin":
+		return repinCommand(args[1:], stdout, stderr)
 	case "version":
 		if len(args) > 1 {
 			return fmt.Errorf("%w: version takes no arguments", errUsage)
@@ -609,5 +613,36 @@ func forgiveCommand(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "exonerated %s in state %s\n", *step, state)
+	return nil
+}
+
+// repinCommand re-records a run's frozen inputs after an authorised change.
+//
+// A run refuses to resume against an input that moved since it was planned, which is
+// right. An operator changing a machine's bounds deliberately is the other case, and
+// without this the run could only be abandoned for having been judged.
+func repinCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("repin", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "the run to re-record")
+	reason := set.String("reason", "", "why the input changed")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	changed, err := execution.Repin(context.Background(), execution.RepinOptions{RunDir: *runDir, Reason: *reason})
+	if err != nil {
+		return err
+	}
+	if len(changed) == 0 {
+		fmt.Fprintln(stdout, "nothing has changed")
+		return nil
+	}
+	for _, line := range changed {
+		fmt.Fprintf(stdout, "re-recorded %s\n", line)
+	}
 	return nil
 }

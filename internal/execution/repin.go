@@ -1,0 +1,159 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// ErrRepin reports a run whose frozen inputs cannot be re-recorded.
+var ErrRepin = errors.New("repin refused")
+
+// RepinOptions names one authorised change to a run's frozen inputs.
+type RepinOptions struct {
+	RunDir string
+	Reason string
+}
+
+// Repin re-records the digest of every input that has changed since the route was
+// planned, and names them.
+//
+// A run freezes the inputs it was planned against — the machine, the projection, the
+// prompt — and refuses to resume if any of them moves. That refusal is right: a run
+// that silently resumes against a different contract is not the run that was
+// accepted. But an operator can change a frozen input deliberately, and the run then
+// has no way to say so. Raising a machine's `maxVisits` is exactly that: a recorded,
+// reasoned change, after which the run could only be abandoned for having been
+// judged.
+//
+// So this corrects the record by addition, as `forgive` does for a stop: the digests
+// are re-recorded, the journal gains one entry naming what changed and why, and
+// nothing about the old values is lost — they are in the entry.
+func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
+	if strings.TrimSpace(options.RunDir) == "" {
+		return nil, fmt.Errorf("%w: no run directory", ErrRepin)
+	}
+	if strings.TrimSpace(options.Reason) == "" {
+		return nil, fmt.Errorf("%w: a repin must say why; a silent one is indistinguishable from a broken freeze", ErrRepin)
+	}
+	planning, err := loadPlanning(options.RunDir)
+	if err != nil {
+		return nil, err
+	}
+	inputsPath := filepath.Join(options.RunDir, "inputs.json")
+	raw, err := os.ReadFile(inputsPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the run records no inputs: %v", ErrRepin, err)
+	}
+	var manifest manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, fmt.Errorf("%w: the inputs record is not readable: %v", ErrRepin, err)
+	}
+	changed := []string{}
+	detail := []string{}
+	for index := range manifest.Inputs {
+		input := &manifest.Inputs[index]
+		// Read the same source the freeze check reads. The machine is the one input
+		// that lives outside the run directory — the verifier hashes the file the plan
+		// names, not the run's copy of it — so the run's copy still matches its old
+		// digest while the live file has moved, and reading the wrong one reports
+		// "nothing changed" about a run that cannot start.
+		path := filepath.Join(options.RunDir, input.Name)
+		if input.Name == "machine.json" && planning.MachinePath != "" {
+			path = planning.MachinePath
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: input %s cannot be read: %v", ErrRepin, input.Name, err)
+		}
+		sum := sha256.Sum256(body)
+		digest := hex.EncodeToString(sum[:])
+		if digest == input.SHA256 {
+			continue
+		}
+		changed = append(changed, input.Name)
+		detail = append(detail, fmt.Sprintf("%s %s -> %s", input.Name, input.SHA256, digest))
+		input.SHA256 = digest
+		input.Bytes = int64(len(body))
+	}
+	// The route names the machine by digest, and route loading refuses a machine that
+	// does not match it (R2). That check is right — a route is an answer to a specific
+	// contract — so a machine that moved deliberately has to be re-named in the route
+	// as well, in the same recorded act. The route's own steps and edges are untouched:
+	// what changed is the bound the machine carries, which the route does not repeat.
+	// This runs whether or not the manifest still disagrees, because a first pass may
+	// have updated the manifest and left the route naming the old machine.
+	routePath := filepath.Join(options.RunDir, "route.accepted.json")
+	if planning.MachinePath != "" {
+		if body, err := os.ReadFile(routePath); err == nil {
+			var document struct {
+				Machine struct {
+					SHA256 string `json:"sha256"`
+				} `json:"machine"`
+			}
+			if json.Unmarshal(body, &document) == nil && document.Machine.SHA256 != "" {
+				machineBytes, err := os.ReadFile(planning.MachinePath)
+				if err != nil {
+					return nil, fmt.Errorf("%w: the machine cannot be read: %v", ErrRepin, err)
+				}
+				sum := sha256.Sum256(machineBytes)
+				fresh := hex.EncodeToString(sum[:])
+				if document.Machine.SHA256 != fresh {
+					updated := strings.Replace(string(body), document.Machine.SHA256, fresh, 1)
+					if err := os.WriteFile(routePath, []byte(updated), 0o600); err != nil {
+						return nil, fmt.Errorf("%w: the accepted route cannot be written: %v", ErrRepin, err)
+					}
+					detail = append(detail, fmt.Sprintf("route.accepted.json machine.sha256 %s -> %s", document.Machine.SHA256, fresh))
+					routeSum := sha256.Sum256([]byte(updated))
+					for index := range manifest.Inputs {
+						if manifest.Inputs[index].Name == "route.accepted.json" {
+							manifest.Inputs[index].SHA256 = hex.EncodeToString(routeSum[:])
+							manifest.Inputs[index].Bytes = int64(len(updated))
+						}
+					}
+					copyBody, _ := os.ReadFile(filepath.Join(options.RunDir, "route.accepted.json"))
+					_ = copyBody
+				}
+			}
+		}
+	}
+	if len(detail) == 0 {
+		return nil, nil
+	}
+	sort.Strings(changed)
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRepin, err)
+	}
+	if err := os.WriteFile(inputsPath, append(encoded, '\n'), 0o600); err != nil {
+		return nil, fmt.Errorf("%w: the inputs record cannot be written: %v", ErrRepin, err)
+	}
+	journal, err := OpenJournal(filepath.Join(options.RunDir, "journal.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("%w: the run still holds its journal; stop it before re-pinning: %v", ErrRepin, err)
+	}
+	defer journal.Close()
+	entry := Entry{
+		RunID: planning.RunID, Outcome: "repinned",
+		Reason: options.Reason + " | " + strings.Join(detail, "; "),
+		At:     time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := journal.Append(entry); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRepin, err)
+	}
+	return detail, nil
+}

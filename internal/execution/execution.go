@@ -191,6 +191,10 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 				position.workAttempts[entry.State]--
 			}
 			continue
+		case "repinned":
+			// An operator authorised a change to a frozen input, and the digests were
+			// re-recorded with a reason. It moves neither the walk nor the counters.
+			continue
 		case "routed":
 			// A routing record is derived: the completed entry before it already
 			// re-selects the same edge from the same evidence.
