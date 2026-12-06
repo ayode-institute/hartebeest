@@ -64,9 +64,11 @@ func (s *nudgeSession) handler() http.Handler {
 
 func startNudge(t *testing.T, session *nudgeSession, interval time.Duration, turns, limit int) (string, func(), *Journal) {
 	t.Helper()
-	previousInterval, previousTurns, previousLimit := nudgeInterval, nudgeTurns, nudgeLimit
-	nudgeInterval, nudgeTurns, nudgeLimit = interval, turns, limit
-	t.Cleanup(func() { nudgeInterval, nudgeTurns, nudgeLimit = previousInterval, previousTurns, previousLimit })
+	previousInterval, previousTurns, previousLimit, previousSpacing := nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing
+	nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = interval, turns, limit, 0
+	t.Cleanup(func() {
+		nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = previousInterval, previousTurns, previousLimit, previousSpacing
+	})
 
 	server := httptest.NewServer(session.handler())
 	t.Cleanup(server.Close)
@@ -168,5 +170,31 @@ func TestNudgeStopsAtTheLimit(t *testing.T) {
 	}
 	if steers != 2 {
 		t.Fatalf("nudges issued: %d, want 2", steers)
+	}
+}
+
+// Spacing is the other half of the budget. A step making small tool calls turns
+// three times a minute, so the turn budget alone spent every nudge in three
+// minutes and left the rest of the visit with no intervention to make.
+func TestNudgeRespectsTheSpacingBetweenNudges(t *testing.T) {
+	session := &nudgeSession{counts: []int{0, 3, 6, 9, 12, 15, 18, 21, 24}}
+	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 3)
+	defer stop()
+	nudgeSpacing = 5 * time.Second
+
+	time.Sleep(900 * time.Millisecond)
+	steers := 0
+	for _, entry := range journal.Entries() {
+		if entry.Outcome == "steer" {
+			steers++
+		}
+	}
+	if steers > 3 {
+		t.Fatalf("nudges issued: %d; the budget is 3", steers)
+	}
+	if steers != 1 {
+		// A five-second spacing inside a 900ms window permits exactly one; a second
+		// means the spacing did not apply and the budget would burn in seconds.
+		t.Fatalf("nudges issued: %d, want 1 inside the spacing window", steers)
 	}
 }

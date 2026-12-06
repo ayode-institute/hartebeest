@@ -31,6 +31,12 @@ var (
 	nudgeInterval = 60 * time.Second
 	nudgeTurns    = 3
 	nudgeLimit    = 3
+	// nudgeSpacing is the least time between two nudges. The turn budget alone
+	// spent all three inside three minutes on a fast-turning step — three turns per
+	// minute is ordinary for a step making small tool calls — which left the rest of
+	// the visit with no intervention available. The budget is for a step that has
+	// genuinely stopped checkpointing, and a minute of fast turns is not that.
+	nudgeSpacing = 2 * time.Minute
 )
 
 const nudgeText = "You have completed %d turns since your last checkpoint. Write the artifact you are " +
@@ -161,6 +167,7 @@ func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry
 		}
 		checkpoints := progressCount(journalPath, entry.StepID)
 		issued := 0
+		lastIssued := time.Time{}
 		timer := time.NewTicker(nudgeInterval)
 		defer timer.Stop()
 		for {
@@ -183,6 +190,9 @@ func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry
 				if turns-baseline < nudgeTurns || issued >= nudgeLimit {
 					continue
 				}
+				if !lastIssued.IsZero() && time.Since(lastIssued) < nudgeSpacing {
+					continue
+				}
 				text := fmt.Sprintf(nudgeText, turns-baseline)
 				inboxID, err := session.steer(ctx, text)
 				if err != nil {
@@ -202,6 +212,7 @@ func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry
 					continue
 				}
 				issued++
+				lastIssued = time.Now()
 				baseline = turns
 			}
 		}
