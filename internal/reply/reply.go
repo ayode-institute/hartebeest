@@ -300,10 +300,23 @@ func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, str
 	}
 }
 
-// ExtractObject returns exactly one JSON object from the planner reply. A
-// fenced block is accepted when it wraps the whole reply; prose outside the
-// object is refused rather than stripped, because a reply that needed trimming
-// is not the contract the planner was given.
+// ExtractObject returns the one JSON object that answers the step.
+//
+// A reply is written by a model, and models habitually introduce an answer: a
+// sentence of summary first, a fenced block, a closing remark. The contract asks
+// for the object alone, and this used to refuse anything else "because a reply
+// that needed trimming is not the contract" — a strictness that on 2026-12-06
+// discarded a completed plan review: fifteen kilobytes of finished, verified work
+// on disk, refused for one sentence of prose before a well-formed object. A
+// preamble is a habit, not a second answer, and a fenced block was already
+// tolerated for exactly that reason; refusing one while accepting the other was
+// an inconsistency rather than a boundary.
+//
+// What is still refused is ambiguity. A message carrying more than one parseable
+// JSON object does not say which one answers the step, and this declines to guess
+// between the first and the last. The caller validates the object it receives
+// (version, step id, required evidence, no unknown fields), so tolerating a
+// preamble cannot let a reply name the wrong step.
 func ExtractObject(reply []byte) ([]byte, error) {
 	if len(reply) == 0 {
 		return nil, fmt.Errorf("%w: the reply is empty", ErrReply)
@@ -312,30 +325,54 @@ func ExtractObject(reply []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: the reply is %d bytes; the limit is %d", ErrReply, len(reply), maxReplyBytes)
 	}
 	text := strings.TrimSpace(string(reply))
-	if strings.HasPrefix(text, "```") {
-		firstNewline := strings.IndexByte(text, '\n')
-		if firstNewline < 0 {
-			return nil, fmt.Errorf("%w: an unterminated code fence", ErrReply)
+	objects := jsonObjects(text)
+	switch len(objects) {
+	case 1:
+		return []byte(objects[0]), nil
+	case 0:
+		if strings.ContainsRune(text, '{') {
+			return nil, fmt.Errorf("%w: the reply contains an unterminated or malformed JSON object", ErrReply)
 		}
-		text = strings.TrimSpace(text[firstNewline+1:])
-		if !strings.HasSuffix(text, "```") {
-			return nil, fmt.Errorf("%w: an unterminated code fence", ErrReply)
-		}
-		text = strings.TrimSpace(strings.TrimSuffix(text, "```"))
-	}
-	start := strings.IndexByte(text, '{')
-	if start < 0 {
 		return nil, fmt.Errorf("%w: the reply contains no JSON object", ErrReply)
+	default:
+		return nil, fmt.Errorf("%w: the reply contains %d JSON objects, so it does not say which one answers the step", ErrReply, len(objects))
 	}
-	if strings.TrimSpace(text[:start]) != "" {
-		return nil, fmt.Errorf("%w: prose precedes the JSON object", ErrReply)
+}
+
+// jsonObjects returns every balanced span of text that parses as a JSON object,
+// in order, skipping past each object it accepts so an object's own members are
+// never reported as objects of their own.
+func jsonObjects(text string) []string {
+	objects := []string{}
+	for index := 0; index < len(text); index++ {
+		if text[index] != '{' {
+			continue
+		}
+		end := closingBrace(text, index)
+		if end < 0 {
+			continue
+		}
+		span := text[index : end+1]
+		var probe map[string]any
+		if err := json.Unmarshal([]byte(span), &probe); err != nil {
+			continue
+		}
+		objects = append(objects, span)
+		index = end
 	}
+	return objects
+}
+
+// closingBrace returns the index of the brace that closes the object opened at
+// start, or -1 when it is never closed. Quoted strings are skipped, so a brace
+// inside a string value does not change the depth.
+func closingBrace(text string, start int) int {
 	depth := 0
 	inString := false
 	escaped := false
 	for position := start; position < len(text); position++ {
-		switch character := text[position]; {
-		case inString:
+		character := text[position]
+		if inString {
 			if escaped {
 				escaped = false
 				continue
@@ -346,19 +383,19 @@ func ExtractObject(reply []byte) ([]byte, error) {
 			case '"':
 				inString = false
 			}
-		case character == '"':
+			continue
+		}
+		switch character {
+		case '"':
 			inString = true
-		case character == '{':
+		case '{':
 			depth++
-		case character == '}':
+		case '}':
 			depth--
 			if depth == 0 {
-				if trailing := strings.TrimSpace(text[position+1:]); trailing != "" {
-					return nil, fmt.Errorf("%w: content follows the JSON object", ErrReply)
-				}
-				return []byte(text[start : position+1]), nil
+				return position
 			}
 		}
 	}
-	return nil, fmt.Errorf("%w: the JSON object is not closed", ErrReply)
+	return -1
 }

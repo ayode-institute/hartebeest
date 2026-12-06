@@ -263,3 +263,22 @@ func TestLastAssistantRefusesWhenTheFramesStop(t *testing.T) {
 		t.Fatalf("refusal took %s", elapsed)
 	}
 }
+
+// The step that stopped on 2026-12-06 was not ambiguous. Its reply carried one
+// well-formed answer object after one sentence of preamble, and the parser refused
+// it because the prose was there at all — while a fenced block, the same kind of
+// habit, was accepted. The verdict file was already on disk: 15 KB, thirteen
+// findings, twelve of them Verified. The visit was spent anyway.
+func TestExtractObjectToleratesAPreambleButRefusesTwoAnswers(t *testing.T) {
+	answer := `{"version":1,"step":"plan-reviewed-2","evidence":[{"name":"plan-review.verdict","artifact":"plan-review.verdict.json"}]}`
+	preamble := "Findings F1 through F9 and N1 through N5 are recorded; the verdict is below.\n\n"
+	if object, err := ExtractObject([]byte(preamble + answer)); err != nil || string(object) != answer {
+		t.Fatalf("a preamble refused a well-formed answer: %q %v", object, err)
+	}
+	if _, err := ExtractObject([]byte(preamble + answer + "\n" + answer)); err == nil {
+		t.Fatal("two answers were accepted; the reply does not say which one is the step's")
+	}
+	if _, err := ExtractObject([]byte(preamble + answer[:40])); err == nil {
+		t.Fatal("an unterminated answer was accepted")
+	}
+}

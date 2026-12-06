@@ -196,16 +196,27 @@ func TestExtractObject(t *testing.T) {
 	if err != nil || string(accepted) != valid {
 		t.Fatalf("plain object: %q %v", accepted, err)
 	}
-	if accepted, err := ExtractObject([]byte("```json\n" + valid + "\n```\n")); err != nil || string(accepted) != valid {
-		t.Fatalf("fenced object: %q %v", accepted, err)
-	}
+	// A preamble and a fenced block are habits of the writer, not second answers:
+	// the object is still the one thing the reply says.
 	for name, reply := range map[string]string{
-		"empty":        "",
-		"no-object":    "no json here",
-		"prose-first":  "Here is the route: " + valid,
-		"prose-after":  valid + " and that is all",
-		"two-objects":  valid + valid,
-		"unterminated": `{"version":1`,
+		"fenced":                   "```json\n" + valid + "\n```\n",
+		"prose-first":              "Here is the route: " + valid,
+		"prose-after":              valid + " and that is all",
+		"prose-both-sides":         "Summary follows.\n" + valid + "\nThat is the whole route.",
+		"fenced-with-prose":        "The route follows.\n```json\n" + valid + "\n```\nNothing else moved.",
+		"unmatched-brace-in-prose": "See {below} for the route: " + valid,
+	} {
+		if accepted, err := ExtractObject([]byte(reply)); err != nil || string(accepted) != valid {
+			t.Fatalf("%s: %q %v", name, accepted, err)
+		}
+	}
+	// Ambiguity is what still refuses: two objects, or none that parses.
+	for name, reply := range map[string]string{
+		"empty":               "",
+		"no-object":           "no json here",
+		"two-objects":         valid + valid,
+		"unterminated":        `{"version":1`,
+		"example-then-answer": `For example {"version":9} and the real answer is ` + valid,
 	} {
 		if _, err := ExtractObject([]byte(reply)); err == nil {
 			t.Fatalf("%s: accepted", name)
