@@ -181,6 +181,11 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// A checkpoint records what an attempt had produced, not that it
 			// completed. It moves neither the walk nor the visit counters.
 			continue
+		case "hook-failed":
+			// A state-transition hook that could not answer passes the transition — the
+			// answer already met the state's own checks — but the failure is recorded so
+			// a seam that never runs cannot be invisible. It moves nothing.
+			continue
 		case "exonerated":
 			// A stop an operator judged to be the harness's fault rather than the
 			// work's. The stop stays in the journal; this entry stops the state being

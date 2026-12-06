@@ -9,6 +9,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -206,5 +207,57 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 	}
 	if asked2 != 0 {
 		t.Fatalf("the judge was asked to adjudicate an unparseable answer (%d times)", asked2)
+	}
+}
+
+// A judge that cannot answer lets the transition through — and says so. A seam that
+// fails silently is indistinguishable from a state that named no seam, which is how
+// the supervisor spent its whole life failing to launch while every transition read
+// as judged.
+func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "verdict.json")
+	if err := os.WriteFile(artifact, []byte(`{"routing":"revise"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"plan-reviewed-9","evidence":[{"name":"plan-review.verdict","artifact":"` + artifact + `"}],"handoff":{"to":"planned","for":"agent-planning","summary":"s"}}`
+	session := &hookSession{turns: []string{good}}
+	server := httptest.NewServer(session.handler())
+	defer server.Close()
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	judge := func([]byte) (*SupervisorDecision, error) {
+		return nil, errors.New("klipspringer refused the launch: invalid command arguments")
+	}
+	raw, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(good),
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge)
+	if err != nil {
+		t.Fatalf("a judge that cannot answer stopped the step: %v", err)
+	}
+	if string(raw) != good {
+		t.Fatalf("the transition's answer changed: %q", raw)
+	}
+	session.mu.Lock()
+	steered := len(session.steered)
+	session.mu.Unlock()
+	if steered != 0 {
+		t.Fatalf("a judge that cannot answer steered the instance: %d", steered)
+	}
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := OpenJournalRead(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := entries.Entries()
+	if len(list) != 1 || list[0].Outcome != "hook-failed" || !strings.Contains(list[0].Reason, "invalid command arguments") {
+		t.Fatalf("the failed judge is not on the record: %+v", list)
 	}
 }

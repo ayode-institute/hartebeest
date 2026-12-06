@@ -98,7 +98,16 @@ func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionCl
 			decision, decisionErr := judge(raw)
 			if decisionErr != nil {
 				// A judge that cannot answer must not block a step whose answer already
-				// passed the checks; the seam exists to help, not to gate.
+				// passed the checks; the seam exists to help, not to gate. But a seam that
+				// fails silently is indistinguishable from a state that named none, which
+				// is how this one ran for its whole life without launching: the judge's
+				// failure is on the record even though the step proceeds.
+				failed := entry
+				failed.Outcome = "hook-failed"
+				failed.Evidence, failed.Artifacts, failed.Handoff, failed.Steer = nil, nil, nil, nil
+				failed.Reason = decisionErr.Error()
+				failed.At = time.Now().UTC().Format(time.RFC3339Nano)
+				_ = journal.Append(failed)
 				return raw, nil
 			}
 			if decision == nil || decision.Decision != supervisorInstruct {

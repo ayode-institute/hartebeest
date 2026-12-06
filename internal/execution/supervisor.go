@@ -132,7 +132,20 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
 	}
-	session, err := klipspringer.Launch(ctx, launch, filepath.Join(directory, "launch.json"))
+	// The envelope is the launch: Klipspringer consumes a document, not arguments, so
+	// the file has to exist before it is named. Writing the prompt and handing over a
+	// path to a document nobody wrote is what this seam did in its first production
+	// run — the launch refused with "invalid command arguments", and because a judge
+	// that cannot answer must not block the step, every transition passed unjudged.
+	envelope, err := klipspringer.Encode(launch)
+	if err != nil {
+		return nil, fmt.Errorf("%w: supervisor launch: %v", ErrExecution, err)
+	}
+	envelopePath := filepath.Join(directory, "launch.json")
+	if err := os.WriteFile(envelopePath, envelope, 0o600); err != nil {
+		return nil, fmt.Errorf("%w: supervisor launch record: %v", ErrExecution, err)
+	}
+	session, err := klipspringer.Launch(ctx, launch, envelopePath)
 	if err != nil {
 		return nil, err
 	}
