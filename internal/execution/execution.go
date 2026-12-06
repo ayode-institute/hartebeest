@@ -177,6 +177,20 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// A checkpoint records what an attempt had produced, not that it
 			// completed. It moves neither the walk nor the visit counters.
 			continue
+		case "exonerated":
+			// A stop an operator judged to be the harness's fault rather than the
+			// work's. The stop stays in the journal; this entry stops the state being
+			// charged for it, because a budget that counts the harness's own defects
+			// abandons work the harness broke. `attempts` is NOT decremented: it names
+			// instance directories, and reusing an id would land on an existing one.
+			if entry.State != current {
+				return nil, "", nil, fmt.Errorf("%w: journal entry %d exonerates %q, but the walk is at %q",
+					ErrExecution, index+1, entry.State, current)
+			}
+			if position.workAttempts[entry.State] > 0 {
+				position.workAttempts[entry.State]--
+			}
+			continue
 		case "routed":
 			// A routing record is derived: the completed entry before it already
 			// re-selects the same edge from the same evidence.
@@ -290,8 +304,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// again, so an exhausted bound stops rather than starting a dead visit.
 		if position.retryBudgetUsed(current) >= machineDocument.MaxVisits {
 			return stop(outcome, journal, planning, now, current, step, position, visitID(current, position.attempts[current]+1), "",
-				fmt.Errorf("state %q has completed %d visit(s); maxVisits is %d",
-					current, position.visits[current], machineDocument.MaxVisits))
+				fmt.Errorf("state %q has used %d of its %d visits (%d completed, %d stopped for work reasons)",
+					current, position.retryBudgetUsed(current), machineDocument.MaxVisits,
+					position.visits[current], position.workAttempts[current]))
 		}
 		id := visitID(current, position.attempts[current]+1)
 		instanceDir := filepath.Join(runDir, "steps", id)

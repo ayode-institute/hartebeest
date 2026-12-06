@@ -69,6 +69,8 @@ usage:
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
                    [--interrupt]           interrupt the current turn and deliver immediately
                    [--klipspringer PATH]
+  hartebeest forgive --run DIR --step ID   stop charging a state for a stop the harness caused
+                    --reason TEXT          (the stop stays in the journal; the reason is recorded)
   hartebeest materialize --role NAME       build one self-contained instruction root
             --packet DIR --pool DIR --root DIR
   hartebeest version                       print the build version
@@ -117,6 +119,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return statusCommand(args[1:], stdout, stderr)
 	case "steer":
 		return steerCommand(args[1:], stdout, stderr)
+	case "forgive":
+		return forgiveCommand(args[1:], stdout, stderr)
 	case "version":
 		if len(args) > 1 {
 			return fmt.Errorf("%w: version takes no arguments", errUsage)
@@ -576,4 +580,34 @@ func sortedKeys[V any](values map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// forgiveCommand stops charging a state for a stop the harness caused.
+//
+// The budget counts completions and work stops. When a stop turns out to have been
+// the harness's own defect — a router reading a field the prompt never named, a
+// parser refusing a well-formed reply — the run should not abandon good work for
+// it. The stop stays in the journal and the exoneration is appended, so the
+// history is corrected by addition rather than rewritten.
+func forgiveCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("forgive", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "the run to correct")
+	step := set.String("step", "", "the stopped step to exonerate")
+	reason := set.String("reason", "", "why the stop was the harness's fault")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	state, err := execution.Forgive(context.Background(), execution.ForgiveOptions{
+		RunDir: *runDir, StepID: *step, Reason: *reason,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "exonerated %s in state %s\n", *step, state)
+	return nil
 }
