@@ -31,11 +31,19 @@ const (
 	LivenessStale = 4 * LivenessEvery
 )
 
+// HeaderFields is the identity EVERY published row carries, whatever collection
+// it belongs to: version and instant, the canonical issue, the writer's run and
+// host, and the instance's step, instance and agent. `run` and `host` name the
+// writer (the Blesbok gateway run for @liveness, the Klipspringer run for
+// @supervision), not a second copy of the instance.
+var HeaderFields = []string{
+	"v", "ts", "issue", "run", "host", "step", "instance", "agent",
+}
+
 // LivenessFields is the set @liveness must carry for the harness to judge a step.
 // `sinceStart` is a nested object whose components are its own contract below.
-var LivenessFields = []string{
-	"v", "ts", "state", "progressSeq", "lastProgressAt", "idleMs", "verdict", "sinceStart",
-}
+var LivenessFields = append(append([]string{}, HeaderFields...),
+	"state", "progressSeq", "lastProgressAt", "idleMs", "verdict", "sinceStart")
 
 // SinceStartFields are the counters a refusal cites, because they are the five
 // components of the progress rule: a step that is producing reasons, content or tool
@@ -48,10 +56,8 @@ var SinceStartFields = []string{
 // over an instance's own account of itself. `alive` is the one that decides: an
 // instance that says it is working while the supervisor says its process is gone is
 // dead, and the supervisor is the one that can see the process.
-var SupervisionFields = []string{
-	"v", "ts", "agent", "step", "instance", "pid", "alive", "rssBytes", "cpuTicks",
-	"lastJournalSeq", "lastJournalAgeMs", "openFiles",
-}
+var SupervisionFields = append(append([]string{}, HeaderFields...),
+	"pid", "alive", "rssBytes", "cpuTicks", "lastJournalSeq", "lastJournalAgeMs", "openFiles")
 
 // Collection names one record and the rule for reading it.
 type Collection struct {

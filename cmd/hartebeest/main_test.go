@@ -97,9 +97,12 @@ func TestResumeUsesThePlansRecordedPrograms(t *testing.T) {
 // address function and created before any launch.
 func TestResolvePlanningLeaf(t *testing.T) {
 	root := t.TempDir()
-	leaf, err := resolvePlanningLeaf(root, "owner/project#7")
+	leaf, ref, err := resolvePlanningLeaf(root, "owner/project#7")
 	if err != nil {
 		t.Fatalf("a planning issue was refused: %v", err)
+	}
+	if ref != "owner/project#7" {
+		t.Fatalf("planning ref = %q", ref)
 	}
 	want, err := registry.Leaf(root, "project", 7)
 	if err != nil {
@@ -111,8 +114,8 @@ func TestResolvePlanningLeaf(t *testing.T) {
 	if info, err := os.Stat(leaf); err != nil || !info.IsDir() {
 		t.Fatalf("the planning leaf was not created: %v", err)
 	}
-	for _, raw := range []string{"", "project", "#7", "project#", "project#0", "project#abc", "project#100000000"} {
-		if _, err := resolvePlanningLeaf(root, raw); err == nil {
+	for _, raw := range []string{"", "project", "#7", "project#", "project#0", "project#abc", "project#7", "owner/project#100000000"} {
+		if _, _, err := resolvePlanningLeaf(root, raw); err == nil {
 			t.Fatalf("planning issue %q was accepted", raw)
 		}
 	}

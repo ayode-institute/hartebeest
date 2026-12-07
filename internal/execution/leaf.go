@@ -22,6 +22,11 @@ import (
 // artifact that produced it has since been rewritten.
 const leafFile = "registry-leaf.json"
 
+// leafRecordVersion is the record shape this run writes: project, issue, the
+// canonical ref, and the leaf. A record of another version is refused rather
+// than read as if it carried the canonical issue it predates.
+const leafRecordVersion = 2
+
 // leafRecord is that record. The project and issue are kept beside the leaf so the
 // address can be re-derived and proved: a record that disagrees with the address
 // function is the silent two-leaves failure the single implementation exists to
@@ -30,6 +35,7 @@ type leafRecord struct {
 	Version int    `json:"version"`
 	Project string `json:"project"`
 	Issue   int    `json:"issue"`
+	Ref     string `json:"ref"`
 	Leaf    string `json:"leaf"`
 }
 
@@ -49,7 +55,8 @@ func recordedLeaf(runDir string) (leafRecord, bool, error) {
 	return record, true, nil
 }
 
-// resolveLeaf records the one leaf this run writes into.
+// resolveLeaf records the one leaf this run writes into, and the canonical issue
+// address every row must name.
 //
 // It is computed here, once, from the issue selection the plan produced, and passed
 // to every writer afterwards. A writer that computed its own address would be a
@@ -57,49 +64,62 @@ func recordedLeaf(runDir string) (leafRecord, bool, error) {
 // silently. Absence is not yet an error: before the plan has selected an issue there
 // is nothing to address. A selection that names zero issues, or more than one, is a
 // refusal — the plan's precondition, not a warning.
-func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, error) {
+func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, string, error) {
 	record, found, err := recordedLeaf(runDir)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if found {
+		if record.Version != leafRecordVersion {
+			return "", "", fmt.Errorf("%w: the run's leaf record version %d is not %d; it predates the canonical issue and must be re-recorded",
+				ErrExecution, record.Version, leafRecordVersion)
+		}
 		expected, err := registry.Leaf(planning.RegistryRoot, record.Project, record.Issue)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if expected != record.Leaf {
-			return "", fmt.Errorf("%w: the run's leaf record says %s but %s#%d addresses %s; the record and the address function disagree",
+			return "", "", fmt.Errorf("%w: the run's leaf record says %s but %s#%d addresses %s; the record and the address function disagree",
 				ErrExecution, record.Leaf, record.Project, record.Issue, expected)
 		}
-		return record.Leaf, nil
+		// The canonical issue is not derivable from the leaf: the owner lives in
+		// the selection. A record written before the canonical form existed cannot
+		// be attributed, and inventing an owner would be worse than refusing.
+		if record.Ref == "" {
+			return "", "", fmt.Errorf("%w: the run's leaf record names no canonical issue; the selection must be re-recorded", ErrExecution)
+		}
+		if err := registry.CheckRef(record.Ref, record.Project, record.Issue); err != nil {
+			return "", "", fmt.Errorf("%w: the run's leaf record and its issue disagree: %v", ErrExecution, err)
+		}
+		return record.Leaf, record.Ref, nil
 	}
 	if planning.RegistryRoot == "" {
-		return "", nil
+		return "", "", nil
 	}
 	selectionPath := filepath.Join(instanceDir, "issue.selected.json")
 	if _, err := os.Stat(selectionPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			return "", "", nil
 		}
-		return "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
+		return "", "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
 	}
-	project, number, err := registry.ReadSelection(selectionPath)
+	selected, err := registry.ReadSelection(selectionPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	leaf, err := registry.Leaf(planning.RegistryRoot, project, number)
+	leaf, err := registry.Leaf(planning.RegistryRoot, selected.Project, selected.Number)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := registry.Ensure(leaf); err != nil {
-		return "", err
+		return "", "", err
 	}
-	encoded, err := json.Marshal(leafRecord{Version: 1, Project: project, Issue: number, Leaf: leaf})
+	encoded, err := json.Marshal(leafRecord{Version: leafRecordVersion, Project: selected.Project, Issue: selected.Number, Ref: selected.Ref(), Leaf: leaf})
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrExecution, err)
+		return "", "", fmt.Errorf("%w: %v", ErrExecution, err)
 	}
 	if err := os.WriteFile(filepath.Join(runDir, leafFile), append(encoded, '\n'), 0o600); err != nil {
-		return "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
+		return "", "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
 	}
-	return leaf, nil
+	return leaf, selected.Ref(), nil
 }

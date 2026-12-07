@@ -56,6 +56,10 @@ type Options struct {
 	Blesbok          string
 	ProviderID       string
 	RegistryLeaf     string
+	// IssueRef is the canonical issue every per-agent row names, in
+	// `owner/repository#number` form. The owner exists only in the selection, so
+	// the leaf alone cannot supply it.
+	IssueRef string
 	// Step is the route step this instance serves, in the same `<state>-<visit>`
 	// form the execution journal records. It is part of the agent-log identity,
 	// so a registry leaf without it is refused.
@@ -125,13 +129,17 @@ func Encode(options Options) ([]byte, error) {
 		if !filepath.IsAbs(options.RegistryLeaf) {
 			return nil, fmt.Errorf("%w: registry-leaf must be an absolute path", ErrLaunch)
 		}
-		// The leaf is the agent log's address; the step is its identity. A leaf
-		// without a step is refused by Klipspringer at initialization, so it is
-		// refused here before any process exists.
+		// The leaf is the agent log's address; the canonical issue and the step are
+		// its identity. A leaf without either is refused by Klipspringer at
+		// initialization, so it is refused here before any process exists.
+		if strings.TrimSpace(options.IssueRef) == "" {
+			return nil, fmt.Errorf("%w: a registry leaf needs the canonical issue every row names", ErrLaunch)
+		}
 		if strings.TrimSpace(options.Step) == "" {
 			return nil, fmt.Errorf("%w: a registry leaf needs the step the instance serves", ErrLaunch)
 		}
 		values["registry-leaf"] = options.RegistryLeaf
+		values["issue-ref"] = options.IssueRef
 		values["step"] = options.Step
 		if options.AgentObserver {
 			values["agent-observer"] = true

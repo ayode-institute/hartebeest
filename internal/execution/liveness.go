@@ -34,7 +34,7 @@ type livenessRow struct {
 	V              int    `json:"v"`
 	TS             string `json:"ts"`
 	State          string `json:"state"`
-	ProgressSeq    int64  `json:"progressSeq"`
+	ProgressSeq    uint64 `json:"progressSeq"`
 	LastProgressAt string `json:"lastProgressAt"`
 	IdleMs         int64  `json:"idleMs"`
 	Verdict        string `json:"verdict"`

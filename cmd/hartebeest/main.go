@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/catalog"
@@ -396,31 +395,29 @@ func projectionCommand(args []string, stdout, stderr io.Writer) error {
 // own, so the operator must name the single issue the plan serves or the
 // umbrella that covers the plan's issues. The leaf is computed once here, by the
 // registry's own address function, and handed to every writer.
-func resolvePlanningLeaf(root, raw string) (string, error) {
+func resolvePlanningLeaf(root, raw string) (string, string, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" {
-		return "", fmt.Errorf("%w: --planning-issue is required; a planning launch has no address of its own", errUsage)
+		return "", "", fmt.Errorf("%w: --planning-issue is required; a planning launch has no address of its own", errUsage)
 	}
-	hash := strings.LastIndexByte(value, '#')
-	if hash <= 0 || hash == len(value)-1 {
-		return "", fmt.Errorf("%w: --planning-issue %q must be <project>#<number>", errUsage, raw)
+	// The operator names the issue canonically, owner and all: the owner is the one
+	// piece the leaf cannot supply, and every row must name it.
+	repository, number, err := registry.ParseRef(value)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: --planning-issue %v", errUsage, err)
 	}
-	project := value[:hash]
+	project := repository
 	if slash := strings.LastIndexByte(project, '/'); slash >= 0 {
 		project = project[slash+1:]
 	}
-	number, err := strconv.Atoi(value[hash+1:])
-	if err != nil || number <= 0 {
-		return "", fmt.Errorf("%w: --planning-issue %q has no positive issue number", errUsage, raw)
-	}
 	leaf, err := registry.Leaf(root, project, number)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errUsage, err)
+		return "", "", fmt.Errorf("%w: %v", errUsage, err)
 	}
 	if err := registry.Ensure(leaf); err != nil {
-		return "", fmt.Errorf("%w: %v", errUsage, err)
+		return "", "", fmt.Errorf("%w: %v", errUsage, err)
 	}
-	return leaf, nil
+	return leaf, fmt.Sprintf("%s#%d", repository, number), nil
 }
 
 func planCommand(args []string, stdout, stderr io.Writer) error {
@@ -433,7 +430,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	stateRoot := set.String("state-root", "", "the durable state root; it must lie outside the checkout")
 	sassabyRoot := set.String("sassaby-root", "", "a mounted Sassaby filesystem for the launch's evidence")
 	registryRoot := set.String("registry-root", "", "the per-issue record registry this run writes into (default $XDG_STATE_HOME/registry)")
-	planningIssue := set.String("planning-issue", "", "the issue whose leaf receives the planner's agent log: <project>#<number> (required)")
+	planningIssue := set.String("planning-issue", "", "the issue whose leaf receives the planner's agent log: owner/repository#number (required)")
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
 	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
 	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
@@ -480,13 +477,13 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if !filepath.IsAbs(root) {
 		return fmt.Errorf("%w: --registry-root must be an absolute path: %q", errUsage, root)
 	}
-	planningLeaf, err := resolvePlanningLeaf(root, *planningIssue)
+	planningLeaf, planningIssueRef, err := resolvePlanningLeaf(root, *planningIssue)
 	if err != nil {
 		return err
 	}
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
-		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, RegistryRoot: root, RegistryLeaf: planningLeaf,
+		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
 		Prompt: *prompt, Context: contextText,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,

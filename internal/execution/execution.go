@@ -362,7 +362,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("could not generate a session secret"))
 		}
-		leaf, err := resolveLeaf(planning, runDir, instanceDir)
+		leaf, issueRef, err := resolveLeaf(planning, runDir, instanceDir)
 		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
@@ -380,6 +380,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			Blesbok:          options.Blesbok,
 			ProviderID:       options.ProviderID,
 			RegistryLeaf:     leaf,
+			IssueRef:         issueRef,
 			Step:             id,
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
 			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
@@ -460,7 +461,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if state.OnExit == hookSupervisor && configuration.SupervisorAgent() != "" {
 				judge = func(answer []byte) (*SupervisorDecision, error) {
 					return runSupervisor(ctx, configuration, options, planning,
-						runDir, instanceDir, leaf, id, current, step.Agent, state, answer, nil, nil)
+						runDir, instanceDir, leaf, issueRef, id, current, step.Agent, state, answer, nil, nil)
 				}
 			}
 			raw, replyErr = reaskInvalidReply(ctx, source,
@@ -545,7 +546,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// its artifacts now exist, so the leaf can be computed once and every later
 		// spawn receives it. A refusal here fails closed, before another instance
 		// starts, because a run whose record has no address is not deliverable.
-		if _, err := resolveLeaf(planning, runDir, instanceDir); err != nil {
+		if _, _, err := resolveLeaf(planning, runDir, instanceDir); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		position.visits[current]++

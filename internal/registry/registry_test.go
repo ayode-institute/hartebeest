@@ -125,27 +125,54 @@ func TestReadSelectionTakesExactlyOneIssue(t *testing.T) {
 		}
 		return path
 	}
-	project, number, err := ReadSelection(write("one.json",
+	selected, err := ReadSelection(write("one.json",
 		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":true},{"number":2,"selected":false}]}`))
 	if err != nil {
 		t.Fatalf("one selected issue refused: %v", err)
 	}
-	if project != "blesbok" || number != 1 {
-		t.Fatalf("selection = %s#%d, want blesbok#1", project, number)
+	if selected.Project != "blesbok" || selected.Number != 1 || selected.Ref() != "ayode-institute/blesbok#1" {
+		t.Fatalf("selection = %+v, want ayode-institute/blesbok#1", selected)
 	}
 
-	if _, _, err := ReadSelection(write("none.json",
+	if _, err := ReadSelection(write("none.json",
 		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":false}]}`)); err == nil ||
 		!strings.Contains(err.Error(), "selects no issue") {
 		t.Fatalf("an empty selection was not refused by name: %v", err)
 	}
 
-	_, _, err = ReadSelection(write("two.json",
+	_, err = ReadSelection(write("two.json",
 		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":true},{"number":2,"selected":true}]}`))
 	if err == nil {
 		t.Fatal("two selected issues were accepted; one instance serves one issue")
 	}
 	if !strings.Contains(err.Error(), "#1, #2") || !strings.Contains(err.Error(), "umbrella") {
 		t.Fatalf("the refusal does not name both issues and the remedy: %v", err)
+	}
+}
+
+// The canonical issue form is one grammar shared by the launcher and every
+// writer: owner/repository#number. A bare project, a missing owner, or a
+// non-positive number is not an issue address.
+func TestParseRefReadsTheCanonicalIssue(t *testing.T) {
+	repository, number, err := ParseRef("ayode-institute/blesbok#2")
+	if err != nil || repository != "ayode-institute/blesbok" || number != 2 {
+		t.Fatalf("ParseRef = %q %d %v", repository, number, err)
+	}
+	for _, ref := range []string{"blesbok#2", "ayode-institute/blesbok", "ayode-institute/blesbok#0",
+		"ayode-institute/blesbok#x", "ayode-institute/blesbok#2#3", " ayode-institute/blesbok#2"} {
+		if _, _, err := ParseRef(ref); err == nil {
+			t.Fatalf("ref %q was accepted", ref)
+		}
+	}
+	if err := CheckRef("ayode-institute/blesbok#2", "blesbok", 2); err != nil {
+		t.Fatalf("a matching ref was refused: %v", err)
+	}
+	for name, check := range map[string]func() error{
+		"another project": func() error { return CheckRef("ayode-institute/blesbok#2", "klipspringer", 2) },
+		"another number":  func() error { return CheckRef("ayode-institute/blesbok#2", "blesbok", 3) },
+	} {
+		if err := check(); err == nil {
+			t.Fatalf("a ref naming %s was accepted", name)
+		}
 	}
 }

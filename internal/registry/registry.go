@@ -26,11 +26,52 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 // ErrAddress reports a leaf that cannot be addressed.
 var ErrAddress = errors.New("registry address refused")
+
+// refPattern is the canonical issue form every row carries:
+// `owner/repository#number`.
+var refPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*$`)
+
+// ParseRef reads the canonical `owner/repository#number` form. The repository is
+// returned whole; the leaf's project is its final component.
+func ParseRef(ref string) (string, int, error) {
+	if !refPattern.MatchString(ref) {
+		return "", 0, fmt.Errorf("%w: issue %q must be owner/repository#number", ErrAddress, ref)
+	}
+	hash := strings.LastIndexByte(ref, '#')
+	number, err := strconv.Atoi(ref[hash+1:])
+	if err != nil || number <= 0 {
+		return "", 0, fmt.Errorf("%w: issue %q carries no positive number", ErrAddress, ref)
+	}
+	return ref[:hash], number, nil
+}
+
+// CheckRef proves that a canonical issue names the project and number a leaf
+// addresses. The owner is the piece a leaf cannot supply, so a launch that has
+// both must state them once and be checked rather than trusted twice.
+func CheckRef(ref, project string, number int) error {
+	repository, parsed, err := ParseRef(ref)
+	if err != nil {
+		return err
+	}
+	if parsed != number {
+		return fmt.Errorf("%w: issue %q carries #%d but the leaf addresses #%d", ErrAddress, ref, parsed, number)
+	}
+	name := repository
+	if index := strings.LastIndexByte(repository, '/'); index >= 0 {
+		name = repository[index+1:]
+	}
+	if name != project {
+		return fmt.Errorf("%w: issue %q names repository %q but the leaf's project is %q", ErrAddress, ref, name, project)
+	}
+	return nil
+}
 
 // maxIssue is the largest issue number the eight-digit geometry can name.
 const maxIssue = 99_999_999
@@ -147,22 +188,31 @@ type Selection struct {
 	} `json:"issues"`
 }
 
-// ReadSelection parses an issue-selection artifact and returns the project and the
-// one issue it selects. Zero issues and more than one are both refusals: work that
-// spans issues is a single instance serving a single umbrella issue, and the
-// remedy is named so the caller can say it.
-func ReadSelection(path string) (string, int, error) {
+// SelectedIssue is the one issue a selection names: the canonical repository
+// (`owner/repository`), the project its leaf is addressed by, and the number.
+// The owner exists only in the selection; the leaf supplies project and number.
+type SelectedIssue struct {
+	Repository string
+	Project    string
+	Number     int
+}
+
+// ReadSelection parses an issue-selection artifact and returns the one issue it
+// selects. Zero issues and more than one are both refusals: work that spans
+// issues is a single instance serving a single umbrella issue, and the remedy is
+// named so the caller can say it.
+func ReadSelection(path string) (SelectedIssue, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "", 0, fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrAddress, path, err)
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrAddress, path, err)
 	}
 	var selection Selection
 	if err := json.Unmarshal(raw, &selection); err != nil {
-		return "", 0, fmt.Errorf("%w: the issue selection %s is not readable JSON: %v", ErrAddress, path, err)
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s is not readable JSON: %v", ErrAddress, path, err)
 	}
 	repository := strings.TrimSpace(selection.Repository)
 	if repository == "" {
-		return "", 0, fmt.Errorf("%w: the issue selection %s names no repository", ErrAddress, path)
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s names no repository", ErrAddress, path)
 	}
 	name := repository
 	if index := strings.LastIndex(repository, "/"); index >= 0 {
@@ -177,16 +227,21 @@ func ReadSelection(path string) (string, int, error) {
 	switch len(selected) {
 	case 1:
 		if _, err := Address(name, selected[0]); err != nil {
-			return "", 0, err
+			return SelectedIssue{}, err
 		}
-		return name, selected[0], nil
+		return SelectedIssue{Repository: repository, Project: name, Number: selected[0]}, nil
 	case 0:
-		return "", 0, fmt.Errorf("%w: the issue selection %s selects no issue; nothing launches without an issue", ErrAddress, path)
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects no issue; nothing launches without an issue", ErrAddress, path)
 	default:
 		numbers := make([]string, 0, len(selected))
 		for _, number := range selected {
 			numbers = append(numbers, fmt.Sprintf("#%d", number))
 		}
-		return "", 0, fmt.Errorf("%w: the issue selection %s selects %s; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, strings.Join(numbers, ", "))
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects %s; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, strings.Join(numbers, ", "))
 	}
+}
+
+// Ref is the canonical `owner/repository#number` form every row names.
+func (issue SelectedIssue) Ref() string {
+	return fmt.Sprintf("%s#%d", issue.Repository, issue.Number)
 }

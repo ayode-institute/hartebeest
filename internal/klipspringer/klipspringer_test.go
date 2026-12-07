@@ -53,7 +53,7 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 	}
 }
 
-func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
+func TestEncodeRequiresAnAddressWithARegistryLeaf(t *testing.T) {
 	directory := t.TempDir()
 	options := Options{
 		Binary:           "klipspringer",
@@ -66,9 +66,13 @@ func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
 		RegistryLeaf:     filepath.Join(directory, "leaf"),
 	}
 	if _, err := Encode(options); err == nil {
-		t.Fatal("a registry leaf without a step was accepted")
+		t.Fatal("a registry leaf without an issue or a step was accepted")
 	}
 	options.Step = "plan-reviewed-4"
+	if _, err := Encode(options); err == nil {
+		t.Fatal("a registry leaf without a canonical issue was accepted")
+	}
+	options.IssueRef = "owner/project#7"
 	options.AgentObserver = true
 	encoded, err := Encode(options)
 	if err != nil {
@@ -81,6 +85,9 @@ func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
 	if envelope.Options["step"] != "plan-reviewed-4" {
 		t.Fatalf("step = %v, want plan-reviewed-4", envelope.Options["step"])
 	}
+	if envelope.Options["issue-ref"] != "owner/project#7" {
+		t.Fatalf("issue-ref = %v, want owner/project#7", envelope.Options["issue-ref"])
+	}
 	if envelope.Options["agent-observer"] != true {
 		t.Fatalf("agent-observer = %v, want true", envelope.Options["agent-observer"])
 	}
@@ -91,6 +98,7 @@ func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
 	options.AgentObserver = true
 	options.RegistryLeaf = ""
 	options.Step = ""
+	options.IssueRef = ""
 	if _, err := Encode(options); err == nil {
 		t.Fatal("an observer without a leaf was accepted")
 	}

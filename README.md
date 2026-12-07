@@ -65,7 +65,7 @@ bin/hartebeest route validate --machine examples/machine.json --route <route.jso
   [--config examples/agents.json] [--prompt "<operator prompt>"]
 bin/hartebeest plan --config examples/agents.json --machine examples/machine.json \
   --cwd /path/to/checkout --state-root ~/.local/state/hartebeest \
-  --sassaby-root /path/to/mount --planning-issue project#42 \
+  --sassaby-root /path/to/mount --planning-issue owner/project#42 \
   --prompt "Resolve issue #42 from repo"
 bin/hartebeest run --route <run>/route.accepted.json --accept evidence
 bin/hartebeest status --run <run>
@@ -90,10 +90,12 @@ bin/hartebeest resume --run <run> --accept evidence
 A refusal is a first-class result: it exits non-zero, never starts a step, and
 never rewrites the answer.
 
-The planning issue is **required**. Planning has no issue address of its own, so
-`--planning-issue` names the single issue the plan serves or the umbrella that
-covers its issues. Its leaf receives the planner's `@tools`, `@liveness`,
-`@session` and `@supervision` rows; a planning launch without one is refused.
+The planning issue is **required** and **canonical** (`owner/repository#number`):
+the owner is the one part of the issue the leaf cannot encode, and every
+`@tools`, `@liveness`, `@session` and `@supervision` row must name it. Planning
+has no issue address of its own, so `--planning-issue` names the single issue the
+plan serves or the umbrella that covers its issues. Its leaf receives the
+planner's rows; a planning launch without one is refused.
 
 ## Execution
 

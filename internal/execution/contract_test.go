@@ -96,3 +96,16 @@ func TestEveryConsumedCollectionNamesItsWriterAndStaleness(t *testing.T) {
 		}
 	}
 }
+
+// Every collection the harness consumes carries the same row header, so a row
+// from a shared leaf can always name its issue, its writer and its instance
+// without consulting another collection.
+func TestEveryConsumedCollectionDeclaresTheRowHeader(t *testing.T) {
+	for _, collection := range registry.Consumed {
+		for _, name := range registry.HeaderFields {
+			if !contains(collection.Fields, name) {
+				t.Fatalf("%s does not declare the header member %q", collection.Path, name)
+			}
+		}
+	}
+}

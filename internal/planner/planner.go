@@ -85,9 +85,13 @@ type Options struct {
 	// Planning has no address of its own, so the caller must name one: the
 	// single issue the plan serves, or an umbrella covering the plan's issues.
 	RegistryLeaf string
-	Prompt       string
-	Context      string
-	Report       string
+	// IssueRef is that issue's canonical address, `owner/repository#number`. The
+	// owner exists only in the operator's declaration; the leaf carries project
+	// and number.
+	IssueRef string
+	Prompt   string
+	Context  string
+	Report   string
 
 	Klipspringer string
 	OpenCode     string
@@ -271,6 +275,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		Blesbok:          options.Blesbok,
 		ProviderID:       options.ProviderID,
 		RegistryLeaf:     options.RegistryLeaf,
+		IssueRef:         options.IssueRef,
 		Step:             planningStep,
 		LogPath:          filepath.Join(directory.Path(), "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
@@ -422,6 +427,9 @@ func validate(options Options) error {
 	}
 	if strings.TrimSpace(options.RegistryLeaf) == "" {
 		return fmt.Errorf("%w: a planning launch needs the leaf its agent log publishes into (--planning-issue)", ErrPlanner)
+	}
+	if strings.TrimSpace(options.IssueRef) == "" {
+		return fmt.Errorf("%w: a planning launch needs the canonical issue its rows name (--planning-issue)", ErrPlanner)
 	}
 	if !filepath.IsAbs(options.RegistryLeaf) {
 		return fmt.Errorf("%w: registry leaf must be an absolute path", ErrPlanner)

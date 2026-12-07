@@ -379,13 +379,14 @@ hartebeest plan \
   --cwd /path/to/checkout \
   --state-root ~/.local/state/hartebeest \
   --sassaby-root ~/.local/state/hartebeest/sassaby \
-  --planning-issue project#42 \
+  --planning-issue owner/project#42 \
   --prompt "Resolve issue #42 from repo"
 ```
 
-`--planning-issue` is required: the planner is a live agent instance and its
-`@tools`/`@liveness`/`@session`/`@supervision` rows must be addressed. Use the
-single issue the plan serves, or one umbrella issue when the plan covers several.
+`--planning-issue` is required and canonical (`owner/repository#number`): the
+planner is a live agent instance and its `@tools`/`@liveness`/`@session`/
+`@supervision` rows must name the issue they serve. Use the single issue the plan
+serves, or one umbrella issue when the plan covers several.
 
 1. Load the configuration: validate the document, every packet and the catalog.
    Refuse before any process starts.

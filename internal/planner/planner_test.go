@@ -293,6 +293,7 @@ func fixture(t *testing.T, reply string) Options {
 		SassabyRoot:  t.TempDir(),
 		RegistryRoot: filepath.Join(t.TempDir(), "registry"),
 		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
+		IssueRef:     "owner/project#1",
 		Prompt:       "Resolve issue #8121 from repo",
 		Klipspringer: fakeBinary(t),
 		Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},

@@ -86,7 +86,7 @@ func supervisorPrompt(id, current, agent string, state machine.State, answer []b
 // caller keeps the deterministic validator: no judge is better than a judge nobody
 // configured.
 func runSupervisor(ctx context.Context, configuration *config.Config, options Options, planning planningRecord,
-	runDir, instanceDir, leaf, id, current, agent string, state machine.State,
+	runDir, instanceDir, leaf, issueRef, id, current, agent string, state machine.State,
 	answer []byte, refusal error, evidence []EvidenceRecord) (*SupervisorDecision, error) {
 	role := configuration.SupervisorAgent()
 	if strings.TrimSpace(role) == "" {
@@ -129,6 +129,7 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		Blesbok:          options.Blesbok,
 		ProviderID:       options.ProviderID,
 		RegistryLeaf:     leaf,
+		IssueRef:         issueRef,
 		Step:             id,
 		AgentObserver:    true,
 		LogPath:          filepath.Join(directory, "launch.log"),
