@@ -52,6 +52,14 @@ func ParseRef(ref string) (string, int, error) {
 	return ref[:hash], number, nil
 }
 
+// normalizeProject applies the address function's project rule: dots become
+// hyphens and the name is lowercased. A canonical issue keeps the repository's
+// dots, so the two forms must be normalized before they are compared.
+func normalizeProject(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	return strings.ReplaceAll(name, ".", "-")
+}
+
 // CheckRef proves that a canonical issue names the project and number a leaf
 // addresses. The owner is the piece a leaf cannot supply, so a launch that has
 // both must state them once and be checked rather than trusted twice.
@@ -67,7 +75,7 @@ func CheckRef(ref, project string, number int) error {
 	if index := strings.LastIndexByte(repository, '/'); index >= 0 {
 		name = repository[index+1:]
 	}
-	if name != project {
+	if normalizeProject(name) != normalizeProject(project) {
 		return fmt.Errorf("%w: issue %q names repository %q but the leaf's project is %q", ErrAddress, ref, name, project)
 	}
 	return nil
@@ -226,10 +234,14 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	}
 	switch len(selected) {
 	case 1:
-		if _, err := Address(name, selected[0]); err != nil {
+		normalized, err := project(name)
+		if err != nil {
 			return SelectedIssue{}, err
 		}
-		return SelectedIssue{Repository: repository, Project: name, Number: selected[0]}, nil
+		if _, err := Address(normalized, selected[0]); err != nil {
+			return SelectedIssue{}, err
+		}
+		return SelectedIssue{Repository: repository, Project: normalized, Number: selected[0]}, nil
 	case 0:
 		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects no issue; nothing launches without an issue", ErrAddress, path)
 	default:

@@ -133,6 +133,14 @@ func TestReadSelectionTakesExactlyOneIssue(t *testing.T) {
 	if selected.Project != "blesbok" || selected.Number != 1 || selected.Ref() != "ayode-institute/blesbok#1" {
 		t.Fatalf("selection = %+v, want ayode-institute/blesbok#1", selected)
 	}
+	dotted, err := ReadSelection(write("dotted.json",
+		`{"v":1,"repository":"ayode-institute/codermerlin.academy-backend","issues":[{"number":4979,"selected":true}]}`))
+	if err != nil {
+		t.Fatalf("a dotted repository was refused: %v", err)
+	}
+	if dotted.Project != "codermerlin-academy-backend" || dotted.Ref() != "ayode-institute/codermerlin.academy-backend#4979" {
+		t.Fatalf("dotted selection = %+v", dotted)
+	}
 
 	if _, err := ReadSelection(write("none.json",
 		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":false}]}`)); err == nil ||
@@ -166,6 +174,13 @@ func TestParseRefReadsTheCanonicalIssue(t *testing.T) {
 	}
 	if err := CheckRef("ayode-institute/blesbok#2", "blesbok", 2); err != nil {
 		t.Fatalf("a matching ref was refused: %v", err)
+	}
+	// The leaf project is the repository name with dots replaced by hyphens; the
+	// canonical issue keeps the dots. Both written forms normalize to one address.
+	for _, project := range []string{"codermerlin-academy-backend", "codermerlin.academy-backend"} {
+		if err := CheckRef("ayode-institute/codermerlin.academy-backend#2", project, 2); err != nil {
+			t.Fatalf("a dotted repository was refused against project %q: %v", project, err)
+		}
 	}
 	for name, check := range map[string]func() error{
 		"another project": func() error { return CheckRef("ayode-institute/blesbok#2", "klipspringer", 2) },
