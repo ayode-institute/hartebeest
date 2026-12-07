@@ -456,7 +456,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if state.OnExit == hookSupervisor && configuration.SupervisorAgent() != "" {
 				judge = func(answer []byte) (*SupervisorDecision, error) {
 					return runSupervisor(ctx, configuration, options, planning,
-						runDir, instanceDir, id, current, step.Agent, state, answer, nil, nil)
+						runDir, instanceDir, leaf, id, current, step.Agent, state, answer, nil, nil)
 				}
 			}
 			raw, replyErr = reaskInvalidReply(ctx, source,

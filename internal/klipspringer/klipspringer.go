@@ -59,10 +59,14 @@ type Options struct {
 	// Step is the route step this instance serves, in the same `<state>-<visit>`
 	// form the execution journal records. It is part of the agent-log identity,
 	// so a registry leaf without it is refused.
-	Step         string
-	LogPath      string
-	Env          []string
-	ReadyTimeout time.Duration
+	Step string
+	// AgentObserver marks an instance that observes a step rather than executing
+	// it. It claims an observer slot on the same leaf, so it can log beside the
+	// live worker instead of replacing or being refused by it.
+	AgentObserver bool
+	LogPath       string
+	Env           []string
+	ReadyTimeout  time.Duration
 }
 
 // Envelope is the closed versioned document `klipspringer run --run-config`
@@ -114,6 +118,9 @@ func Encode(options Options) ([]byte, error) {
 		}
 		values["prompt-file"] = options.PromptFile
 	}
+	if options.AgentObserver && options.RegistryLeaf == "" {
+		return nil, fmt.Errorf("%w: an observer needs a registry leaf to publish into", ErrLaunch)
+	}
 	if options.RegistryLeaf != "" {
 		if !filepath.IsAbs(options.RegistryLeaf) {
 			return nil, fmt.Errorf("%w: registry-leaf must be an absolute path", ErrLaunch)
@@ -126,6 +133,9 @@ func Encode(options Options) ([]byte, error) {
 		}
 		values["registry-leaf"] = options.RegistryLeaf
 		values["step"] = options.Step
+		if options.AgentObserver {
+			values["agent-observer"] = true
+		}
 	}
 	if options.Report != "" {
 		if !filepath.IsAbs(options.Report) {

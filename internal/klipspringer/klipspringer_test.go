@@ -69,6 +69,7 @@ func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
 		t.Fatal("a registry leaf without a step was accepted")
 	}
 	options.Step = "plan-reviewed-4"
+	options.AgentObserver = true
 	encoded, err := Encode(options)
 	if err != nil {
 		t.Fatal(err)
@@ -80,8 +81,18 @@ func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
 	if envelope.Options["step"] != "plan-reviewed-4" {
 		t.Fatalf("step = %v, want plan-reviewed-4", envelope.Options["step"])
 	}
+	if envelope.Options["agent-observer"] != true {
+		t.Fatalf("agent-observer = %v, want true", envelope.Options["agent-observer"])
+	}
 	if envelope.Options["registry-leaf"] != options.RegistryLeaf {
 		t.Fatalf("registry leaf = %v", envelope.Options["registry-leaf"])
+	}
+	// An observer with no leaf has nowhere to publish and is refused.
+	options.AgentObserver = true
+	options.RegistryLeaf = ""
+	options.Step = ""
+	if _, err := Encode(options); err == nil {
+		t.Fatal("an observer without a leaf was accepted")
 	}
 }
 

@@ -49,7 +49,7 @@ func TestTheSupervisorLaunchesWithTheEnvelopeItNames(t *testing.T) {
 			ReadyTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
 		},
 		planningRecord{RunID: "run-fixture", Cwd: t.TempDir(), SassabyRoot: t.TempDir()},
-		t.TempDir(), instanceDir, "plan-reviewed-1", "plan-reviewed", "agent-plan-reviewer",
+		t.TempDir(), instanceDir, filepath.Join(t.TempDir(), "leaf"), "plan-reviewed-1", "plan-reviewed", "agent-plan-reviewer",
 		machine.State{Exit: []string{"plan-review.verdict"}},
 		[]byte(`{"version":1,"step":"plan-reviewed-1"}`), nil, nil)
 	if err != nil {

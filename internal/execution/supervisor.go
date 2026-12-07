@@ -86,7 +86,7 @@ func supervisorPrompt(id, current, agent string, state machine.State, answer []b
 // caller keeps the deterministic validator: no judge is better than a judge nobody
 // configured.
 func runSupervisor(ctx context.Context, configuration *config.Config, options Options, planning planningRecord,
-	runDir, instanceDir, id, current, agent string, state machine.State,
+	runDir, instanceDir, leaf, id, current, agent string, state machine.State,
 	answer []byte, refusal error, evidence []EvidenceRecord) (*SupervisorDecision, error) {
 	role := configuration.SupervisorAgent()
 	if strings.TrimSpace(role) == "" {
@@ -128,6 +128,9 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		OpenCode:         options.OpenCode,
 		Blesbok:          options.Blesbok,
 		ProviderID:       options.ProviderID,
+		RegistryLeaf:     leaf,
+		Step:             id,
+		AgentObserver:    true,
 		LogPath:          filepath.Join(directory, "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,

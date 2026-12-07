@@ -29,9 +29,13 @@ func main() {
 		os.Exit(2)
 	}
 	var document struct {
-		Options map[string]string `json:"options"`
+		Options map[string]any `json:"options"`
 	}
 	if err := json.Unmarshal(raw, &document); err != nil {
+		os.Exit(3)
+	}
+	readyFile, ok := document.Options["ready-file"].(string)
+	if !ok {
 		os.Exit(3)
 	}
 	payload, err := json.Marshal(map[string]any{
@@ -43,7 +47,7 @@ func main() {
 	if err != nil {
 		os.Exit(4)
 	}
-	if err := os.WriteFile(document.Options["ready-file"], append(payload, '\n'), 0600); err != nil {
+	if err := os.WriteFile(readyFile, append(payload, '\n'), 0600); err != nil {
 		os.Exit(5)
 	}
 	signals := make(chan os.Signal, 1)
