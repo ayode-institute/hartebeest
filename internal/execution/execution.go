@@ -422,11 +422,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
 			maxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
 		}
+		// The worker's row identity is the Klipspringer run name. A supervisor
+		// observer may be publishing to the same leaf at the same time, so the
+		// declaration must select this instance rather than the newest row.
+		instance := filepath.Base(session.Ready.RunDir)
 		source := &reply.HTTP{
 			URL: session.URL, SessionID: session.SessionID, Password: password,
 			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
 			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
-			Declaration: livenessDeclaration(leaf),
+			Declaration: livenessDeclaration(leaf, instance),
 		}
 		raw, replyErr := source.LastAssistant(ctx)
 		stopNudge()

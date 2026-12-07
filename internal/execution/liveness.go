@@ -47,13 +47,16 @@ type livenessRow struct {
 	} `json:"sinceStart"`
 }
 
-// supervisionRow is the newest row of <leaf>/@supervision. It exists because no
-// single observer is trusted: an instance that says it is working while the
-// supervisor says its process is gone is dead, and the supervisor is the one that
-// can see the process.
+// supervisionRow is the newest row of <leaf>/@supervision for the instance
+// being judged. It exists because no single observer is trusted: an instance
+// that says it is working while the supervisor says its process is gone is dead,
+// and the supervisor is the one that can see the process. A leaf shared by a
+// worker and its observers holds several instances' rows, so the instance is
+// part of the selection.
 type supervisionRow struct {
-	Alive *bool  `json:"alive"`
-	TS    string `json:"ts"`
+	Alive    *bool  `json:"alive"`
+	TS       string `json:"ts"`
+	Instance string `json:"instance"`
 }
 
 // newestJSONRow returns the last non-empty line of a collection file.
@@ -76,6 +79,40 @@ func newestJSONRow(path string) ([]byte, bool, error) {
 	return nil, false, nil
 }
 
+// newestInstanceRow returns the newest row of a shared collection that belongs
+// to one instance. A leaf holds every instance that served the issue, and a
+// worker and its observer write to the same collection; the last line as a whole
+// is not evidence about either of them.
+func newestInstanceRow(path, instance string) ([]byte, bool, error) {
+	if instance == "" {
+		return newestJSONRow(path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		line := strings.TrimSpace(lines[index])
+		if line == "" {
+			continue
+		}
+		var probe struct {
+			Instance string `json:"instance"`
+		}
+		if json.Unmarshal([]byte(line), &probe) != nil {
+			continue
+		}
+		if probe.Instance == instance {
+			return []byte(line), true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 func parseTimestamp(raw string) (time.Time, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return time.Time{}, false
@@ -94,12 +131,12 @@ func parseTimestamp(raw string) (time.Time, bool) {
 // window measured from a message snapshot that cannot see it, which is how a
 // twenty-minute tool-argument write was killed. The snapshot and the gateway frame
 // journal remain only as the fallback for an instance that publishes no record.
-func livenessDeclaration(leaf string) func(context.Context) (reply.Declaration, bool) {
+func livenessDeclaration(leaf, instance string) func(context.Context) (reply.Declaration, bool) {
 	if strings.TrimSpace(leaf) == "" {
 		return nil
 	}
 	declaration := func(context.Context) (reply.Declaration, bool) {
-		raw, found, err := newestJSONRow(filepath.Join(leaf, "@liveness"))
+		raw, found, err := newestInstanceRow(filepath.Join(leaf, "@liveness"), instance)
 		if err != nil || !found {
 			return reply.Declaration{}, false
 		}
@@ -120,7 +157,7 @@ func livenessDeclaration(leaf string) func(context.Context) (reply.Declaration, 
 			evidence = fmt.Sprintf("%s; the record has not been published for %s", evidence, time.Since(published).Round(time.Second))
 		}
 		if verdict == "working" {
-			if dead, why := supervisedDead(leaf); dead {
+			if dead, why := supervisedDead(leaf, instance); dead {
 				verdict = "dead"
 				evidence = fmt.Sprintf("%s; %s", evidence, why)
 			}
@@ -137,8 +174,8 @@ func livenessDeclaration(leaf string) func(context.Context) (reply.Declaration, 
 
 // supervisedDead reports a supervisor that says the instance is not running. An
 // absent or unreadable record is not evidence of death: silence never kills a step.
-func supervisedDead(leaf string) (bool, string) {
-	raw, found, err := newestJSONRow(filepath.Join(leaf, "@supervision"))
+func supervisedDead(leaf, instance string) (bool, string) {
+	raw, found, err := newestInstanceRow(filepath.Join(leaf, "@supervision"), instance)
 	if err != nil || !found {
 		return false, ""
 	}
