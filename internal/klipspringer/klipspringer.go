@@ -56,9 +56,13 @@ type Options struct {
 	Blesbok          string
 	ProviderID       string
 	RegistryLeaf     string
-	LogPath          string
-	Env              []string
-	ReadyTimeout     time.Duration
+	// Step is the route step this instance serves, in the same `<state>-<visit>`
+	// form the execution journal records. It is part of the agent-log identity,
+	// so a registry leaf without it is refused.
+	Step         string
+	LogPath      string
+	Env          []string
+	ReadyTimeout time.Duration
 }
 
 // Envelope is the closed versioned document `klipspringer run --run-config`
@@ -114,7 +118,14 @@ func Encode(options Options) ([]byte, error) {
 		if !filepath.IsAbs(options.RegistryLeaf) {
 			return nil, fmt.Errorf("%w: registry-leaf must be an absolute path", ErrLaunch)
 		}
+		// The leaf is the agent log's address; the step is its identity. A leaf
+		// without a step is refused by Klipspringer at initialization, so it is
+		// refused here before any process exists.
+		if strings.TrimSpace(options.Step) == "" {
+			return nil, fmt.Errorf("%w: a registry leaf needs the step the instance serves", ErrLaunch)
+		}
 		values["registry-leaf"] = options.RegistryLeaf
+		values["step"] = options.Step
 	}
 	if options.Report != "" {
 		if !filepath.IsAbs(options.Report) {

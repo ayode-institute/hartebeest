@@ -380,6 +380,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			Blesbok:          options.Blesbok,
 			ProviderID:       options.ProviderID,
 			RegistryLeaf:     leaf,
+			Step:             id,
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
 			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 			ReadyTimeout:     options.ReadyTimeout,

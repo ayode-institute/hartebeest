@@ -53,6 +53,38 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 	}
 }
 
+func TestEncodeRequiresAStepWithARegistryLeaf(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{
+		Binary:           "klipspringer",
+		ConfigPath:       filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"),
+		SassabyRoot:      filepath.Join(directory, "mount"),
+		Cwd:              directory,
+		ReadyFile:        filepath.Join(directory, "ready.json"),
+		RegistryLeaf:     filepath.Join(directory, "leaf"),
+	}
+	if _, err := Encode(options); err == nil {
+		t.Fatal("a registry leaf without a step was accepted")
+	}
+	options.Step = "plan-reviewed-4"
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Options["step"] != "plan-reviewed-4" {
+		t.Fatalf("step = %v, want plan-reviewed-4", envelope.Options["step"])
+	}
+	if envelope.Options["registry-leaf"] != options.RegistryLeaf {
+		t.Fatalf("registry leaf = %v", envelope.Options["registry-leaf"])
+	}
+}
+
 func TestParseReadyRequiresAUsableSession(t *testing.T) {
 	valid := `{"url":"http://127.0.0.1:4096","sessionID":"ses_fixture","runDir":"/tmp/run"}`
 	if _, err := ParseReady([]byte(valid)); err != nil {
