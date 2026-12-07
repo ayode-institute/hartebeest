@@ -517,6 +517,8 @@ func planRoute(t *testing.T, fixture *runFixture) string {
 		Cwd:          fixture.target,
 		StateRoot:    t.TempDir(),
 		SassabyRoot:  fixture.sassaby,
+		RegistryRoot: filepath.Join(t.TempDir(), "registry"),
+		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
 		Prompt:       "Resolve the fixture",
 		Context:      `{"background":"background-marker","facts":"facts-marker"}`,
 		Klipspringer: fixture.fake,

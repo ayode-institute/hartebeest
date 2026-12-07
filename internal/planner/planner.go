@@ -30,6 +30,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
@@ -38,6 +39,11 @@ import (
 
 // ErrPlanner classifies a planning run that could not produce a verdict.
 var ErrPlanner = errors.New("planning refused")
+
+// planningStep names the planner's instance in the per-agent logs. Planning is
+// not a route state, so it uses a fixed, honest step id rather than borrowing a
+// state name the machine never entered.
+const planningStep = "planning-1"
 
 // maxPromptBytes bounds the composed planning prompt; Klipspringer reads a
 // prompt file of at most 8 MiB.
@@ -75,6 +81,10 @@ type Options struct {
 	StateRoot    string
 	SassabyRoot  string
 	RegistryRoot string
+	// RegistryLeaf is the issue leaf the planner's agent log publishes into.
+	// Planning has no address of its own, so the caller must name one: the
+	// single issue the plan serves, or an umbrella covering the plan's issues.
+	RegistryLeaf string
 	Prompt       string
 	Context      string
 	Report       string
@@ -132,6 +142,8 @@ type planningRecord struct {
 	Report              string `json:"report,omitempty"`
 	SassabyRoot         string `json:"sassabyRoot"`
 	RegistryRoot        string `json:"registryRoot,omitempty"`
+	RegistryLeaf        string `json:"registryLeaf,omitempty"`
+	PlanningStep        string `json:"planningStep,omitempty"`
 	PlannerAgent        string `json:"plannerAgent"`
 	ConfigurationSHA256 string `json:"configurationSha256"`
 	ProjectionSHA256    string `json:"projectionSha256"`
@@ -149,6 +161,9 @@ type planningRecord struct {
 func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err := validate(options); err != nil {
 		return nil, err
+	}
+	if err := registry.Ensure(options.RegistryLeaf); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
 	now := options.Now
 	if now == nil {
@@ -255,6 +270,8 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		OpenCode:         options.OpenCode,
 		Blesbok:          options.Blesbok,
 		ProviderID:       options.ProviderID,
+		RegistryLeaf:     options.RegistryLeaf,
+		Step:             planningStep,
 		LogPath:          filepath.Join(directory.Path(), "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
@@ -321,6 +338,8 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		Report:              options.Report,
 		SassabyRoot:         options.SassabyRoot,
 		RegistryRoot:        options.RegistryRoot,
+		RegistryLeaf:        options.RegistryLeaf,
+		PlanningStep:        planningStep,
 		PlannerAgent:        plannerAgent,
 		ConfigurationSHA256: authored.SHA256,
 		ProjectionSHA256:    projected.SHA256,
@@ -400,6 +419,12 @@ func validate(options Options) error {
 		if !filepath.IsAbs(value) {
 			return fmt.Errorf("%w: %s must be an absolute path", ErrPlanner, name)
 		}
+	}
+	if strings.TrimSpace(options.RegistryLeaf) == "" {
+		return fmt.Errorf("%w: a planning launch needs the leaf its agent log publishes into (--planning-issue)", ErrPlanner)
+	}
+	if !filepath.IsAbs(options.RegistryLeaf) {
+		return fmt.Errorf("%w: registry leaf must be an absolute path", ErrPlanner)
 	}
 	if strings.TrimSpace(options.Prompt) == "" {
 		return fmt.Errorf("%w: an operator prompt is required", ErrPlanner)

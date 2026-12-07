@@ -256,6 +256,18 @@ func routeDocument(t *testing.T, machinePath, prompt string) []byte {
 	return encoded
 }
 
+func TestPlanningRequiresALeaf(t *testing.T) {
+	options := fixture(t, `{}`)
+	options.RegistryLeaf = ""
+	if _, err := Plan(context.Background(), options); err == nil {
+		t.Fatal("a planning launch without a leaf was accepted")
+	}
+	options.RegistryLeaf = "relative/leaf"
+	if _, err := Plan(context.Background(), options); err == nil {
+		t.Fatal("a planning launch with a relative leaf was accepted")
+	}
+}
+
 func fixture(t *testing.T, reply string) Options {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -279,6 +291,8 @@ func fixture(t *testing.T, reply string) Options {
 		Cwd:          t.TempDir(),
 		StateRoot:    t.TempDir(),
 		SassabyRoot:  t.TempDir(),
+		RegistryRoot: filepath.Join(t.TempDir(), "registry"),
+		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
 		Prompt:       "Resolve issue #8121 from repo",
 		Klipspringer: fakeBinary(t),
 		Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},

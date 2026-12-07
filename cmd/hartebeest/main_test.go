@@ -8,10 +8,12 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/ayode-institute/hartebeest/internal/execution"
+	"github.com/ayode-institute/hartebeest/internal/registry"
 )
 
 // `make build` and install.sh stamp the Git tag into main.version with
@@ -87,5 +89,31 @@ func TestResumeUsesThePlansRecordedPrograms(t *testing.T) {
 	}
 	if given.report != recorded.Report {
 		t.Fatalf("a flag left out lost the plan's record: %+v", given)
+	}
+}
+
+// Planning has no address of its own, so the operator must name the issue whose
+// leaf receives the planner's logs. The leaf is computed by the registry's one
+// address function and created before any launch.
+func TestResolvePlanningLeaf(t *testing.T) {
+	root := t.TempDir()
+	leaf, err := resolvePlanningLeaf(root, "owner/project#7")
+	if err != nil {
+		t.Fatalf("a planning issue was refused: %v", err)
+	}
+	want, err := registry.Leaf(root, "project", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaf != want {
+		t.Fatalf("leaf = %q, want %q", leaf, want)
+	}
+	if info, err := os.Stat(leaf); err != nil || !info.IsDir() {
+		t.Fatalf("the planning leaf was not created: %v", err)
+	}
+	for _, raw := range []string{"", "project", "#7", "project#", "project#0", "project#abc", "project#100000000"} {
+		if _, err := resolvePlanningLeaf(root, raw); err == nil {
+			t.Fatalf("planning issue %q was accepted", raw)
+		}
 	}
 }
