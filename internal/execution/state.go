@@ -185,6 +185,12 @@ func readStateRows(leaf string) ([]StateRow, error) {
 		if line == "" {
 			continue
 		}
+		var trailer struct {
+			Metadata json.RawMessage `json:"_metadata"`
+		}
+		if json.Unmarshal([]byte(line), &trailer) == nil && len(trailer.Metadata) > 0 {
+			continue
+		}
 		var row StateRow
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			continue

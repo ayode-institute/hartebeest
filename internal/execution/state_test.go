@@ -81,6 +81,37 @@ func TestStateWriterAssignsMonotonicSequenceAndDeduplicates(t *testing.T) {
 	}
 }
 
+func TestStateReaderSkipsSassabyMetadataTrailer(t *testing.T) {
+	leaf := t.TempDir()
+	now := func() time.Time { return time.Date(2026, 12, 8, 3, 18, 45, 0, time.UTC) }
+	writer := newStateWriter(leaf, "owner/project#1", "run-1", "host-a", now)
+	if err := writer.append(StateRow{Step: "selected-1", Agent: "router", From: "triaged", To: "planned", Outcome: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(filepath.Join(leaf, stateCollection), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteString("{\"_metadata\":{\"fileVersion\":\"fixture\"}}\n"); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := readStateRows(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Seq != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	latest, err := latestStateRow(leaf)
+	if err != nil || latest == nil || latest.Step != "selected-1" {
+		t.Fatalf("latest = %+v %v", latest, err)
+	}
+}
+
 // A completion row names the edge the journal recorded; a terminal completion
 // names the terminal and sets terminal; a stop writes from == to.
 func TestStateRowsFromJournalReconstructEveryTransition(t *testing.T) {
