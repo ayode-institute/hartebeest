@@ -351,6 +351,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return outcome, err
 	}
 	outcome.Steps = replayed
+	// A completed visit carries the selection that makes the run addressable. If
+	// the resolution after that completion failed, the record is missing; replay
+	// has just re-derived the walk from the same evidence, so the record is
+	// completed before @state is reconciled or another step launches.
+	completeLeafRecord(planning, runDir, journal.Entries())
 	// The journal is authoritative, so any @state row it implies but the leaf
 	// does not hold is filled in before the walk continues. A registry that
 	// cannot be written is logged, never a reason to refuse the local record.
