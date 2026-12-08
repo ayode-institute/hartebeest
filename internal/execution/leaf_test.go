@@ -156,3 +156,31 @@ func TestResolveLeafAddressesADeclinedIssue(t *testing.T) {
 		t.Fatalf("leaf = %q", leaf)
 	}
 }
+
+// A run whose post-completion resolution failed has the selection but no leaf
+// record. A resume completes the record from the step that wrote the selection,
+// so @state reconciliation and every later launch have an address.
+func TestCompleteLeafRecordUsesTheCompletedStepsSelection(t *testing.T) {
+	planning, runDir, _ := leafFixture(t)
+	planning.Project, planning.Issue = "blesbok", 1
+	planning.RegistryLeaf = filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	planning.IssueRef = "ayode-institute/blesbok#1"
+	instanceDir := filepath.Join(runDir, "steps", "triaged-1")
+	if err := os.MkdirAll(instanceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSelection(t, instanceDir, `{"selected":true,"issue":1,"repository":"ayode-institute/blesbok"}`)
+	entries := []Entry{{StepID: "triaged-1", State: "triaged", Outcome: "completed", InstanceRunDir: instanceDir}}
+	completeLeafRecord(planning, runDir, entries)
+	raw, err := os.ReadFile(filepath.Join(runDir, leafFile))
+	if err != nil {
+		t.Fatalf("the leaf record was not completed: %v", err)
+	}
+	var record leafRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Ref != "ayode-institute/blesbok#1" || record.Leaf != planning.RegistryLeaf || record.Version != leafRecordVersion {
+		t.Fatalf("record = %+v", record)
+	}
+}

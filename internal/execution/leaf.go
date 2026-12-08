@@ -120,6 +120,32 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 	return leaf, selected.Ref(), nil
 }
 
+// completeLeafRecord writes the run's leaf record from the selection a completed
+// visit left, when the resolution after that completion failed. Replay re-derives
+// the walk from the same evidence, so a resume must complete the record before it
+// reconciles @state or launches another step: without the record every later step
+// falls back to the planning issue and the journal's rows have no address.
+func completeLeafRecord(planning planningRecord, runDir string, entries []Entry) {
+	if planning.RegistryRoot == "" {
+		return
+	}
+	if _, found, err := recordedLeaf(runDir); err != nil || found {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Outcome != "completed" || entry.InstanceRunDir == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(entry.InstanceRunDir, "issue.selected.json")); err != nil {
+			continue
+		}
+		if _, _, err := resolveLeaf(planning, runDir, entry.InstanceRunDir); err != nil {
+			warnState("leaf record: %v", err)
+		}
+		return
+	}
+}
+
 // leafTarget validates a recorded leaf against the address function and the
 // canonical issue. It is the read-only half of resolveLeaf, shared with the
 // @state writer and the reconciler.
