@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/config"
@@ -603,6 +604,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// told it had reached.
 		decision := router.Decision{}
 		next := ""
+		convergenceReason := ""
 		if machineDocument.IsTerminal(current) {
 			if handoff != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
@@ -612,6 +614,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			decision, next, err = advance(machineDocument, position, current, position.history)
 			if err != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			}
+			// A declared convergence policy wins over the verdict's edge: two
+			// consecutive reviews naming the same finding are not progress, even
+			// when a commit landed between them. The dispatcher gets the decision
+			// instead of another fixing visit.
+			if target, repeated := convergenceRoute(machineDocument, current, records, journal.Entries()); target != "" && target != decision.To {
+				next = target
+				convergenceReason = fmt.Sprintf("convergence: finding(s) %s repeated in %d reviews; routed to %s",
+					strings.Join(repeated, ", "), machineDocument.States[current].Convergence.After, target)
 			}
 			if err := checkHandoffTarget(handoff, decision.To, machineDocument); err != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
@@ -692,7 +703,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			break
 		}
 		reason := decision.Reason()
-		if next != decision.To {
+		switch {
+		case convergenceReason != "":
+			reason = convergenceReason
+		case next != decision.To:
 			// The declared edge was shut by the revision bound: the walk leaves for
 			// the declared exhaustion terminal, whose own preconditions this edge
 			// does not describe.
@@ -901,6 +915,17 @@ func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config
 	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt)})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	// A convergence route is an implicit edge. It needs a step just as a declared
+	// edge does, or the router could select a state the route never staffed.
+	for name, state := range machineDocument.States {
+		if state.Convergence == nil {
+			continue
+		}
+		if _, ok := accepted.StepFor(state.Convergence.Route); !ok {
+			return nil, nil, nil, fmt.Errorf("%w: state %q converges to %q, which the route does not declare a step for",
+				ErrExecution, name, state.Convergence.Route)
+		}
 	}
 	return configuration, machineDocument, accepted, nil
 }
