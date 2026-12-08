@@ -79,6 +79,20 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 	selectionPath := filepath.Join(instanceDir, "issue.selected.json")
 	if _, err := os.Stat(selectionPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			// Before the dispatcher writes the selection, the planning issue is
+			// still the only address this run has. It is the leaf the planner's
+			// own log was published into, so the first step can be addressed
+			// instead of failing with "a run serves one issue".
+			if planning.RegistryLeaf != "" && planning.IssueRef != "" && planning.Project != "" && planning.Issue > 0 {
+				if err := registry.CheckRef(planning.IssueRef, planning.Project, planning.Issue); err != nil {
+					return "", "", fmt.Errorf("%w: the planning issue and its leaf disagree: %v", ErrExecution, err)
+				}
+				expected, err := registry.Leaf(planning.RegistryRoot, planning.Project, planning.Issue)
+				if err != nil || expected != planning.RegistryLeaf {
+					return "", "", fmt.Errorf("%w: the planning leaf %s is not %s#%d's address", ErrExecution, planning.RegistryLeaf, planning.Project, planning.Issue)
+				}
+				return planning.RegistryLeaf, planning.IssueRef, nil
+			}
 			return "", "", nil
 		}
 		return "", "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
