@@ -1,0 +1,75 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"testing"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/route"
+)
+
+// A run that stopped between a completed visit and the next step's launch left a
+// stop under the completed step, because that was the step the harness held when
+// the launch failed. The walk had already advanced, so the attempt is the next
+// state's. Reading it as an attempt on the completed state parks the walk where
+// the journal has left it, and every later resume refuses the record.
+func TestReplayReadsAPostCompletionStopAsTheNextStatesAttempt(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"triaged": {Agents: []string{"dispatcher"}, Next: []machine.Edge{{To: "planned"}}},
+			"planned": {Agents: []string{"planner"}, Next: []machine.Edge{{To: "triaged"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "triaged", Steps: map[string]route.Step{
+		"triaged": {Agent: "dispatcher", Objective: "select"},
+		"planned": {Agent: "planner", Objective: "plan"},
+	}}
+	entries := []Entry{
+		{StepID: "triaged-1", State: "triaged", Outcome: "completed"},
+		{StepID: "triaged-1", State: "triaged", Outcome: "stopped", Failure: "work", Reason: "registry address refused"},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("a post-completion stop was refused: %v", err)
+	}
+	if current != "planned" {
+		t.Fatalf("current = %q, want planned", current)
+	}
+	if position.attempts["planned"] != 1 {
+		t.Fatalf("attempts[planned] = %d, want 1", position.attempts["planned"])
+	}
+	if used := position.retryBudgetUsed("planned"); used != 1 {
+		t.Fatalf("budget used = %d, want 1", used)
+	}
+}
+
+// A stop that is not the record of a post-completion launch failure still has to
+// name the state the walk is in; the tolerance above must not silently re-home an
+// unrelated stop.
+func TestReplayStillRefusesAStopThatDoesNotBelongToTheWalk(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"triaged": {Agents: []string{"dispatcher"}, Next: []machine.Edge{{To: "planned"}}},
+			"planned": {Agents: []string{"planner"}, Next: []machine.Edge{{To: "triaged"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "triaged", Steps: map[string]route.Step{
+		"triaged": {Agent: "dispatcher", Objective: "select"},
+		"planned": {Agent: "planner", Objective: "plan"},
+	}}
+	entries := []Entry{
+		{StepID: "triaged-1", State: "triaged", Outcome: "stopped", Failure: "work"},
+		{StepID: "triaged-1", State: "triaged", Outcome: "completed"},
+		{StepID: "triaged-2", State: "triaged", Outcome: "stopped", Failure: "work"},
+	}
+	if _, _, _, err := replay(document, accepted, entries); err == nil {
+		t.Fatal("a stop under a state the walk had left was accepted")
+	}
+}

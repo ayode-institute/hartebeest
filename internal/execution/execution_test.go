@@ -428,6 +428,49 @@ func TestRunStopsOnAnArtifactOutsideTheRoots(t *testing.T) {
 	}
 }
 
+// The step that selected the issue completed, so the walk has already advanced
+// when the next phase cannot be addressed. The stop names the phase that could
+// not launch; naming the completed step would park the walk where the journal
+// has left it and the next resume would refuse the record.
+func TestRunNamesTheNextStepWhenTheSelectionCannotBeAddressed(t *testing.T) {
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")})
+	fixture.server.Close()
+	runDir := filepath.Dir(fixture.planning)
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// The dispatcher's selection cannot be addressed: the planned step must
+		// not launch.
+		selection := filepath.Join(runDir, "steps", "selected-1", "issue.selected.json")
+		if err := os.WriteFile(selection, []byte(`{"repository":"owner/project"}`), 0o600); err != nil {
+			t.Errorf("write selection: %v", err)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"id": "msg_1", "type": "assistant", "text": evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+				"finish": "stop", "time": map[string]any{"completed": 1.0},
+			}},
+			"cursor": map[string]any{"next": nil},
+		})
+	}))
+	t.Cleanup(fixture.server.Close)
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || !strings.Contains(err.Error(), "names no issue") {
+		t.Fatalf("an unaddressable selection was accepted: %v", err)
+	}
+	if outcome.Stopped != "implemented-1" {
+		t.Fatalf("stopped = %q, want implemented-1", outcome.Stopped)
+	}
+	journal, journalErr := OpenJournalRead(filepath.Join(runDir, "journal.jsonl"))
+	if journalErr != nil {
+		t.Fatal(journalErr)
+	}
+	entries := journal.Entries()
+	last := entries[len(entries)-1]
+	if last.Outcome != "stopped" || last.State != "implemented" || last.StepID != "implemented-1" {
+		t.Fatalf("stop entry = %+v", last)
+	}
+}
+
 func TestRunRefusesAChangedConfiguration(t *testing.T) {
 	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")})
 	route := fixture.planning

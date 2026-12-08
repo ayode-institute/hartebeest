@@ -236,6 +236,18 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 		default:
 			return nil, "", nil, fmt.Errorf("%w: journal entry %d has outcome %q", ErrExecution, index+1, entry.Outcome)
 		}
+		if entry.Outcome == "stopped" && entry.State != current && current != "" && index > 0 {
+			// A run stopped between a completed visit and the next step's launch:
+			// the record still names the completed step, but the walk had already
+			// advanced. The attempt belongs to the state it reached, so a resume
+			// retries that phase instead of refusing the journal.
+			before := entries[index-1]
+			if before.Outcome == "completed" && before.State == entry.State && before.StepID == entry.StepID {
+				position.attempts[current]++
+				position.recordStop(current, entry.Failure)
+				continue
+			}
+		}
 		position.attempts[entry.State]++
 		if entry.State != current {
 			return nil, "", nil, fmt.Errorf("%w: journal entry %d concerns %q, but the walk is at %q",
@@ -587,10 +599,28 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// its artifacts now exist, so the leaf can be computed once and every later
 		// spawn receives it. A refusal here fails closed, before another instance
 		// starts, because a run whose record has no address is not deliverable.
-		leaf, issueRef, err = resolveLeaf(planning, runDir, instanceDir)
-		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+		resolvedLeaf, resolvedRef, resolveErr := resolveLeaf(planning, runDir, instanceDir)
+		if resolveErr != nil {
+			if machineDocument.IsTerminal(current) {
+				// The walk is over. The address this visit launched with is the
+				// row's address; record the terminal row, then report the refusal.
+				appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
+					current, current, "", "state is terminal", records,
+					now().Sub(instanceStarted).Milliseconds(), true, now)
+				return outcome, resolveErr
+			}
+			// The completion is journaled and the walk has already advanced. The
+			// refusal is the next step's launch, so the stop names that step: a
+			// stop under the completed state would park the walk where the journal
+			// has already left it, and the next resume would refuse the record.
+			nextStep, ok := accepted.StepFor(next)
+			if !ok {
+				return outcome, resolveErr
+			}
+			return stop(outcome, journal, planning, now, next, nextStep, position,
+				visitID(next, position.attempts[next]+1), "", resolveErr)
 		}
+		leaf, issueRef = resolvedLeaf, resolvedRef
 		position.visits[current]++
 		position.attempts[current]++
 		position.upstream = records
