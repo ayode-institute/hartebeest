@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/catalog"
 	"github.com/ayode-institute/hartebeest/internal/config"
@@ -126,6 +127,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCommand(args[1:], stdout, stderr, true)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
+	case "archive":
+		return archiveCommand(args[1:], stdout, stderr)
 	case "steer":
 		return steerCommand(args[1:], stdout, stderr)
 	case "forgive":
@@ -603,6 +606,21 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		}
 		fmt.Fprintln(stderr, "the steered turn never arrived; relaunching the step once")
 	}
+	// A suspended route is archived before this process exits: the archivist
+	// collects the unresolved findings and the stop facts, and the artifact is
+	// published to the leaf's local archivist.log for Oribi to read.
+	if outcome != nil && outcome.Stopped != "" && outcome.Terminal == "" {
+		archiveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		if archiveErr := execution.ArchiveStop(archiveCtx, options, outcome); archiveErr != nil {
+			fmt.Fprintf(stderr, "archivist: %v\n", archiveErr)
+		}
+		cancel()
+	}
+	if outcome != nil {
+		if publishErr := execution.PublishArchive(outcome.RunDir); publishErr != nil {
+			fmt.Fprintf(stderr, "archivist log: %v\n", publishErr)
+		}
+	}
 	if outcome != nil {
 		fmt.Fprintf(stdout, "run %s\n", outcome.RunDir)
 		for _, step := range outcome.Steps {
@@ -621,6 +639,34 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		}
 	}
 	return err
+}
+
+// archiveCommand publishes the newest archive artifact of an existing run to the
+// leaf's local archivist log. It is the backfill path for runs that stopped
+// before the archivist-on-stop rule existed.
+func archiveCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("archive", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "path to the run directory")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*runDir) == "" {
+		return fmt.Errorf("%w: --run is required", errUsage)
+	}
+	absolute, err := filepath.Abs(*runDir)
+	if err != nil {
+		return err
+	}
+	if err := execution.PublishArchive(absolute); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "archive published %s\n", absolute)
+	return nil
 }
 
 func statusCommand(args []string, stdout, stderr io.Writer) error {
