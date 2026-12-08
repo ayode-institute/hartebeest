@@ -142,10 +142,33 @@ func TestReadSelectionTakesExactlyOneIssue(t *testing.T) {
 		t.Fatalf("dotted selection = %+v", dotted)
 	}
 
-	if _, err := ReadSelection(write("none.json",
-		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":false}]}`)); err == nil ||
-		!strings.Contains(err.Error(), "selects no issue") {
-		t.Fatalf("an empty selection was not refused by name: %v", err)
+	declined, err := ReadSelection(write("declined.json",
+		`{"v":1,"repository":"ayode-institute/blesbok","issues":[{"number":1,"selected":false}]}`))
+	if err != nil {
+		t.Fatalf("a declined single issue lost its address: %v", err)
+	}
+	if declined.Number != 1 || declined.Ref() != "ayode-institute/blesbok#1" {
+		t.Fatalf("declined selection = %+v, want ayode-institute/blesbok#1", declined)
+	}
+
+	// The dispatcher also reports a single-issue decision flat: the number beside
+	// the verdict the state machine's edge reads.
+	flat, err := ReadSelection(write("flat.json",
+		`{"selected":true,"issue":4979,"repository":"ayode-institute/codermerlin.academy-backend","verdict":"selected"}`))
+	if err != nil {
+		t.Fatalf("the flat single-issue form was refused: %v", err)
+	}
+	if flat.Project != "codermerlin-academy-backend" || flat.Ref() != "ayode-institute/codermerlin.academy-backend#4979" {
+		t.Fatalf("flat selection = %+v", flat)
+	}
+	if _, err := ReadSelection(write("empty.json",
+		`{"repository":"ayode-institute/blesbok"}`)); err == nil || !strings.Contains(err.Error(), "names no issue") {
+		t.Fatalf("a selection that names nothing was not refused by name: %v", err)
+	}
+	if _, err := ReadSelection(write("several-none.json",
+		`{"repository":"ayode-institute/blesbok","issues":[{"number":1},{"number":2}]}`)); err == nil ||
+		!strings.Contains(err.Error(), "#1, #2") {
+		t.Fatalf("an unselected set of several was not refused by name: %v", err)
 	}
 
 	_, err = ReadSelection(write("two.json",
