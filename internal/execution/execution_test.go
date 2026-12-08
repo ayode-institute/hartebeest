@@ -226,6 +226,59 @@ func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
 
 // The plan under review legitimately lives in a per-issue worktree the run was
 // never told about, so a brief may name an absolute path — but it must exist.
+// A bounded loop that reaches maxVisits leaves for the declared exhaustion
+// terminal. The exiting node's brief addresses the edge its evidence selected,
+// which the bound has closed; that is not a refusal, and the terminal's step is
+// not handed a brief it was not written for.
+func TestRunReachesTheExhaustionTerminalPastAClosedEdge(t *testing.T) {
+	var document map[string]any
+	if err := json.Unmarshal(mustRead(t, "../../examples/machine.json"), &document); err != nil {
+		t.Fatal(err)
+	}
+	document["maxVisits"] = 2
+	document["onExhausted"] = "abandoned"
+	bounded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := newFixtureWithMachine(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-retry.json"),
+		evidenceReply("selected-2", "work.selected", "artifact-selected.json"),
+		handoffReply("implemented-2", "change.checkpointed", "artifact-retry.json",
+			`{"to":"selected","for":"router","summary":"Re-plan with the reviewer's findings."}`),
+		evidenceReply("abandoned-1", "work.abandoned", "artifact-selected.json"),
+	}, "", string(bounded))
+	if err := os.WriteFile(filepath.Join(fixture.target, "artifact-retry.json"), []byte("{\"outcome\":\"retry\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outcome, runErr := Run(context.Background(), fixture.options(fixture.planning))
+	if runErr != nil {
+		t.Fatalf("the exhaustion terminal was refused: %v", runErr)
+	}
+	if outcome.Terminal != "abandoned" {
+		t.Fatalf("terminal = %q, want abandoned", outcome.Terminal)
+	}
+	prompt := string(mustRead(t, filepath.Join(outcome.RunDir, "steps", "abandoned-1", "prompt.txt")))
+	if strings.Contains(prompt, "Re-plan with the reviewer's findings.") || strings.Contains(prompt, "## Brief from the previous phase") {
+		t.Fatal("the exhaustion terminal received the closed edge's brief")
+	}
+	// The completion keeps the brief as its own record.
+	journal, journalErr := OpenJournalRead(filepath.Join(outcome.RunDir, "journal.jsonl"))
+	if journalErr != nil {
+		t.Fatal(journalErr)
+	}
+	briefed := false
+	for _, entry := range journal.Entries() {
+		if entry.StepID == "implemented-2" && entry.Outcome == "completed" && entry.Handoff != nil {
+			briefed = true
+		}
+	}
+	if !briefed {
+		t.Fatal("the completion lost the brief it recorded")
+	}
+}
+
 func TestHandoffAcceptsAnArtifactOutsideTheRunAndCheckout(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "plan.md")
 	if err := os.WriteFile(outside, []byte("plan"), 0600); err != nil {
@@ -495,14 +548,25 @@ type runFixture struct {
 }
 
 func newFixture(t *testing.T, replies []string) *runFixture {
-	return newFixtureWithStorage(t, replies, "")
+	return newFixtureWithMachine(t, replies, "", "")
 }
 
 func newFixtureWithStorage(t *testing.T, replies []string, storageRoot string) *runFixture {
+	return newFixtureWithMachine(t, replies, storageRoot, "")
+}
+
+// newFixtureWithMachine is newFixture with the example machine replaced before
+// the route is planned, so a test can exercise a bound the example does not set.
+func newFixtureWithMachine(t *testing.T, replies []string, storageRoot, machine string) *runFixture {
 	t.Helper()
 	root := t.TempDir()
 	config := copyExamples(t, root)
 	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t), storageRoot: storageRoot}
+	if machine != "" {
+		if err := os.WriteFile(fixture.machine, []byte(machine), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var calls atomic.Int64
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		index := int(calls.Add(1)) - 1
