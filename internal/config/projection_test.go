@@ -46,3 +46,41 @@ func TestProjectionRefusesAMissingRequiredNode(t *testing.T) {
 		t.Fatal("a configuration without providers projected silently")
 	}
 }
+
+// A role's description is reader-facing metadata. Blesbok's policy document
+// allows only selection and choices per agent, so the projection drops it — and
+// an edit to a purpose cannot change the bytes Blesbok validates.
+func TestProjectionDropsRoleDescriptions(t *testing.T) {
+	document := func(description string) []byte {
+		return []byte(`{"providers":{"p":{"api":"chat-completions"}},` +
+			`"agents":{"a":{"description":"` + description + `","selection":"price","choices":[]}}}`)
+	}
+	projected, err := (&Config{raw: document("judges one plan")}).Projection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(projected, []byte("description")) || bytes.Contains(projected, []byte("judges one plan")) {
+		t.Fatalf("projection carries the reader-facing description: %s", projected)
+	}
+	var decoded struct {
+		Agents map[string]map[string]json.RawMessage `json:"agents"`
+	}
+	if err := json.Unmarshal(projected, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	fields := decoded.Agents["a"]
+	if _, ok := fields["selection"]; !ok {
+		t.Fatalf("projection lost selection: %s", projected)
+	}
+	if _, ok := fields["description"]; ok {
+		t.Fatalf("projection kept description: %s", projected)
+	}
+
+	again, err := (&Config{raw: document("a different purpose")}).Projection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(projected, again) {
+		t.Fatal("a description edit changed the policy projection")
+	}
+}
