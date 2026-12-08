@@ -130,6 +130,8 @@ type planningRecord struct {
 	SassabyRoot        string `json:"sassabyRoot"`
 	Report             string `json:"report,omitempty"`
 	RegistryRoot       string `json:"registryRoot,omitempty"`
+	RegistryLeaf       string `json:"registryLeaf,omitempty"`
+	IssueRef           string `json:"issueRef,omitempty"`
 	PlannerAgent       string `json:"plannerAgent"`
 	Context            string `json:"context,omitempty"`
 	MaxDurationSeconds int64  `json:"maxDurationSeconds,omitempty"`

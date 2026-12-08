@@ -163,6 +163,7 @@ type planningRecord struct {
 	SassabyRoot         string `json:"sassabyRoot"`
 	RegistryRoot        string `json:"registryRoot,omitempty"`
 	RegistryLeaf        string `json:"registryLeaf,omitempty"`
+	IssueRef            string `json:"issueRef,omitempty"`
 	PlanningStep        string `json:"planningStep,omitempty"`
 	PlannerAgent        string `json:"plannerAgent"`
 	ConfigurationSHA256 string `json:"configurationSha256"`
@@ -423,6 +424,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		SassabyRoot:         options.SassabyRoot,
 		RegistryRoot:        options.RegistryRoot,
 		RegistryLeaf:        options.RegistryLeaf,
+		IssueRef:            options.IssueRef,
 		PlanningStep:        planningStep,
 		PlannerAgent:        plannerAgent,
 		ConfigurationSHA256: authored.SHA256,
