@@ -78,24 +78,23 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 	if planning.RegistryRoot == "" {
 		return "", "", nil
 	}
-	selectionPath := filepath.Join(instanceDir, "issue.selected.json")
+	selectionPath := ""
+	if instanceDir != "" {
+		selectionPath = filepath.Join(instanceDir, "issue.selected.json")
+	}
+	if selectionPath == "" {
+		// A stop recorded between a completed visit and the next launch has no
+		// instance directory to carry a selection; the planning issue is the only
+		// address the run has, exactly as it is before the dispatcher selects.
+		return planningTarget(planning)
+	}
 	if _, err := os.Stat(selectionPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Before the dispatcher writes the selection, the planning issue is
 			// still the only address this run has. It is the leaf the planner's
 			// own log was published into, so the first step can be addressed
 			// instead of failing with "a run serves one issue".
-			if planning.RegistryLeaf != "" && planning.IssueRef != "" && planning.Project != "" && planning.Issue > 0 {
-				if err := registry.CheckRef(planning.IssueRef, planning.Project, planning.Issue); err != nil {
-					return "", "", fmt.Errorf("%w: the planning issue and its leaf disagree: %v", ErrExecution, err)
-				}
-				expected, err := registry.Leaf(planning.RegistryRoot, planning.Project, planning.Issue)
-				if err != nil || expected != planning.RegistryLeaf {
-					return "", "", fmt.Errorf("%w: the planning leaf %s is not %s#%d's address", ErrExecution, planning.RegistryLeaf, planning.Project, planning.Issue)
-				}
-				return planning.RegistryLeaf, planning.IssueRef, nil
-			}
-			return "", "", nil
+			return planningTarget(planning)
 		}
 		return "", "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
 	}
@@ -118,6 +117,25 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 		return "", "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
 	}
 	return leaf, selected.Ref(), nil
+}
+
+// planningTarget is the address a run has before its dispatcher selects an
+// issue: the planning issue's leaf, proved against the address function. It is
+// the leaf the planner's own log was published into, so the first step — and a
+// stop that never reached a selection — can be addressed instead of failing
+// with "a run serves one issue".
+func planningTarget(planning planningRecord) (string, string, error) {
+	if planning.RegistryLeaf == "" || planning.IssueRef == "" || planning.Project == "" || planning.Issue <= 0 {
+		return "", "", nil
+	}
+	if err := registry.CheckRef(planning.IssueRef, planning.Project, planning.Issue); err != nil {
+		return "", "", fmt.Errorf("%w: the planning issue and its leaf disagree: %v", ErrExecution, err)
+	}
+	expected, err := registry.Leaf(planning.RegistryRoot, planning.Project, planning.Issue)
+	if err != nil || expected != planning.RegistryLeaf {
+		return "", "", fmt.Errorf("%w: the planning leaf %s is not %s#%d's address", ErrExecution, planning.RegistryLeaf, planning.Project, planning.Issue)
+	}
+	return planning.RegistryLeaf, planning.IssueRef, nil
 }
 
 // completeLeafRecord writes the run's leaf record from the selection a completed

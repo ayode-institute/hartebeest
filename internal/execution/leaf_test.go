@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func leafFixture(t *testing.T) (planningRecord, string, string) {
@@ -182,5 +183,42 @@ func TestCompleteLeafRecordUsesTheCompletedStepsSelection(t *testing.T) {
 	}
 	if record.Ref != "ayode-institute/blesbok#1" || record.Leaf != planning.RegistryLeaf || record.Version != leafRecordVersion {
 		t.Fatalf("record = %+v", record)
+	}
+}
+
+// A stop recorded between a completed visit and the next launch has no instance
+// directory to carry a selection. The planning issue is still the run's address,
+// so the stop must not vanish for want of one.
+func TestResolveLeafWithoutAnInstanceUsesThePlanningIssue(t *testing.T) {
+	planning, runDir, _ := leafFixture(t)
+	planning.Project, planning.Issue = "blesbok", 1
+	planning.RegistryLeaf = filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	planning.IssueRef = "ayode-institute/blesbok#1"
+	leaf, ref, err := resolveLeaf(planning, runDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaf != planning.RegistryLeaf || ref != planning.IssueRef {
+		t.Fatalf("leaf = %q ref = %q, want the planning issue %q %q", leaf, ref, planning.RegistryLeaf, planning.IssueRef)
+	}
+}
+
+// A stopped row belongs to the leaf the caller resolved, which may be the
+// planning issue rather than a recorded selection.
+func TestAppendStoppedStateWritesTheGivenLeaf(t *testing.T) {
+	planning, _, _ := leafFixture(t)
+	leaf := filepath.Join(planning.RegistryRoot, "blesbok-00000001")
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	where := Entry{StepID: "fixing-2", State: "fixing", Agent: "agent-fixer",
+		Outcome: "stopped", Reason: "handoff entry is 207 bytes; the limit is 200"}
+	appendStoppedState(planning, leaf, "ayode-institute/blesbok#1", where, "", time.Now)
+	rows, err := readStateRows(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Outcome != "stopped" || rows[0].From != "fixing" || rows[0].To != "fixing" {
+		t.Fatalf("rows = %+v", rows)
 	}
 }
