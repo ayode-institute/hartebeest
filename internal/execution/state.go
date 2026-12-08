@@ -250,15 +250,10 @@ func appendCompletedState(planning planningRecord, leaf, issueRef, step, agent, 
 }
 
 // appendStoppedState records a stopped visit: from == to, outcome stopped, with
-// the reason the harness recorded. A run that stopped before its issue was
-// selected has no leaf to address, and the row is left to the reconciler.
-func appendStoppedState(planning planningRecord, runDir string, where Entry, instanceDir string, now func() time.Time) {
-	leaf, issueRef, found, err := recordedLeafTarget(runDir, planning)
-	if err != nil {
-		warnState("read leaf record: %v", err)
-		return
-	}
-	if !found {
+// the reason the harness recorded. The caller resolves the leaf the run actually
+// used; a stop before any address exists writes nothing.
+func appendStoppedState(planning planningRecord, leaf, issueRef string, where Entry, instanceDir string, now func() time.Time) {
+	if strings.TrimSpace(leaf) == "" {
 		return
 	}
 	instance, durationMs := instanceIdentity(instanceDir, now)

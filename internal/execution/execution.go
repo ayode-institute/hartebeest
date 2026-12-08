@@ -735,25 +735,28 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
 	}
-	// @state and the evidence mirror follow the journal commit. Neither can fail
-	// the stop: the local record is the authority and the phrase the operator
-	// reads was already decided here.
-	appendStoppedState(planning, outcome.RunDir, where, instanceDir, now)
+	// The journal is committed; @state and the evidence mirror follow it and
+	// cannot fail the stop. The stopped row belongs to the leaf the run actually
+	// used. That may be the planning fallback rather than a recorded selection: a
+	// run that never re-resolved after its first step still has one address, and
+	// losing its stop row is losing the only fleet-visible trace of it.
+	leaf, issueRef, leafErr := resolveLeaf(planning, outcome.RunDir, instanceDir)
+	if leafErr != nil {
+		warnState("resolve leaf for stop: %v", leafErr)
+	}
+	appendStoppedState(planning, leaf, issueRef, where, instanceDir, now)
 	// The stop is also the fleet's suspension: the issue is parked until an
 	// operator resumes it, forgives the stop, repins the run or lets the route
 	// end. The index is enumeration; the stopped @state row is the fact.
-	if leaf, _, found, leafErr := recordedLeafTarget(outcome.RunDir, planning); leafErr == nil && found {
+	if leafErr == nil && leaf != "" {
 		markSuspended(planning, leaf)
 	}
 	if outcome.storage.enabled() {
 		verdict := Verdict{
-			Run: planning.RunID, Terminal: false,
+			Run: planning.RunID, Terminal: false, Issue: issueRef,
 			State: where.State, Step: where.StepID, Agent: where.Agent,
 			Outcome: "stopped", Reason: where.Reason,
 			Evidence: evidencePaths(where.Evidence),
-		}
-		if _, ref, found, err := recordedLeafTarget(outcome.RunDir, planning); err == nil && found {
-			verdict.Issue = ref
 		}
 		outcome.storage.recordStep(where.StepID, where.Evidence)
 		outcome.storage.writeVerdict(verdict)
