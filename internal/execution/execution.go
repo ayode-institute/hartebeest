@@ -351,11 +351,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return outcome, err
 	}
 	outcome.Steps = replayed
-	// A resume is the operator acting on a parked route: the suspension index
-	// entry has done its job and is cleared before the walk continues. A run that
-	// stops again records a new one.
+	// A resume is the operator acting on the issue: the previous run's finished
+	// mark — succeeded or suspended — is the result being acknowledged, so both
+	// are cleared before the walk continues. A stop records a new one.
 	if leaf, _, found, leafErr := recordedLeafTarget(runDir, planning); leafErr == nil && found {
-		clearSuspended(planning, leaf)
+		clearFinished(planning, leaf)
 	}
 	// A completed visit carries the selection that makes the run addressable. If
 	// the resolution after that completion failed, the record is missing; replay
@@ -633,7 +633,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
 					current, current, "", "state is terminal", records,
 					now().Sub(instanceStarted).Milliseconds(), true, now)
-				clearSuspended(planning, leaf)
+				markTerminal(planning, leaf, current)
 				return outcome, resolveErr
 			}
 			// The completion is journaled and the walk has already advanced. The
@@ -662,8 +662,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
 				current, current, "", "state is terminal", records,
 				now().Sub(instanceStarted).Milliseconds(), true, now)
-			// The route ended, so nothing is parked: a later stop is a new fact.
-			clearSuspended(planning, leaf)
+			// The route ended: its terminal decides whether the issue is a
+			// completion awaiting acknowledgement or stays in the attention index.
+			markTerminal(planning, leaf, current)
 			store.recordStep(id, records)
 			store.writeVerdict(Verdict{
 				Run: planning.RunID, Issue: issueRef, Terminal: true,

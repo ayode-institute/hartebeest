@@ -252,12 +252,16 @@ func TestRunReachesTheExhaustionTerminalPastAClosedEdge(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fixture.target, "artifact-retry.json"), []byte("{\"outcome\":\"retry\"}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	leaf := writeLeafRecord(t, filepath.Dir(fixture.planning), fixture.registryRoot, "project", 1)
 	outcome, runErr := Run(context.Background(), fixture.options(fixture.planning))
 	if runErr != nil {
 		t.Fatalf("the exhaustion terminal was refused: %v", runErr)
 	}
 	if outcome.Terminal != "abandoned" {
 		t.Fatalf("terminal = %q, want abandoned", outcome.Terminal)
+	}
+	if _, linkErr := os.Readlink(filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))); linkErr != nil {
+		t.Fatalf("an abandoned terminal left no attention link: %v", linkErr)
 	}
 	prompt := string(mustRead(t, filepath.Join(outcome.RunDir, "steps", "abandoned-1", "prompt.txt")))
 	if strings.Contains(prompt, "Re-plan with the reviewer's findings.") || strings.Contains(prompt, "## Brief from the previous phase") {
@@ -927,32 +931,67 @@ func TestRunWritesAStoppedStateRow(t *testing.T) {
 	}
 }
 
-// The suspension index is enumeration: marking creates one relative link named
-// for the leaf, and clearing is idempotent.
-func TestSuspensionIndexMarksAndClearsTheLeaf(t *testing.T) {
+// A route that reaches a completion leaves one success mark, not a suspension.
+func TestRunMarksASucceededTerminal(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+	})
+	runDir := filepath.Dir(fixture.planning)
+	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil || outcome.Terminal != "delivered" {
+		t.Fatalf("terminal = %q err = %v", outcome.Terminal, err)
+	}
+	if _, linkErr := os.Readlink(filepath.Join(fixture.registryRoot, "_succeeded", filepath.Base(leaf))); linkErr != nil {
+		t.Fatalf("a completed route left no success link: %v", linkErr)
+	}
+	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
+		t.Fatalf("a completed route is marked suspended: %v", linkErr)
+	}
+}
+
+// The finished indexes are enumeration: a leaf is in exactly one of them, a mark
+// is a relative link named for the leaf, and clearing is idempotent.
+func TestFinishedIndexesMarkOneBucketPerLeaf(t *testing.T) {
 	root := t.TempDir()
 	leaf := filepath.Join(root, "proj", "00", "00", "00", "01", "proj-00000001")
 	if err := os.MkdirAll(leaf, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	planning := planningRecord{RegistryRoot: root}
-	link := filepath.Join(root, "_suspended", "proj-00000001")
+	suspended := filepath.Join(root, "_suspended", "proj-00000001")
+	succeeded := filepath.Join(root, "_succeeded", "proj-00000001")
+
 	markSuspended(planning, leaf)
-	target, err := os.Readlink(link)
+	if _, err := os.Readlink(suspended); err != nil {
+		t.Fatalf("no suspension link: %v", err)
+	}
+	if _, err := os.Lstat(succeeded); !os.IsNotExist(err) {
+		t.Fatalf("a suspended leaf is also in the succeeded index: %v", err)
+	}
+
+	markSucceeded(planning, leaf)
+	if _, err := os.Lstat(suspended); !os.IsNotExist(err) {
+		t.Fatalf("the suspension link survived success: %v", err)
+	}
+	target, err := os.Readlink(succeeded)
 	if err != nil {
-		t.Fatalf("mark left no link: %v", err)
+		t.Fatalf("no success link: %v", err)
 	}
 	if filepath.IsAbs(target) {
 		t.Fatalf("target is absolute: %q", target)
 	}
-	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != leaf {
+	if resolved := filepath.Join(filepath.Dir(succeeded), target); filepath.Clean(resolved) != leaf {
 		t.Fatalf("target = %q, want %q", resolved, leaf)
 	}
-	clearSuspended(planning, leaf)
-	if _, err := os.Lstat(link); !os.IsNotExist(err) {
-		t.Fatalf("clear left the link: %v", err)
+
+	clearFinished(planning, leaf)
+	if _, err := os.Lstat(succeeded); !os.IsNotExist(err) {
+		t.Fatalf("clear left the success link: %v", err)
 	}
-	clearSuspended(planning, leaf)
+	clearFinished(planning, leaf)
 }
 
 // A refusal must be journaled against the step that refused. A stop recorded
