@@ -29,7 +29,7 @@ import (
 // archivist against the stop facts before the run process exits, so a suspended
 // leaf carries the same evidence a terminal archive does. The archive is written
 // as steps/<stopped>-archive/work.suspended.md; PublishArchive copies it to the
-// leaf's local archivist log.
+// leaf's local archivist report.
 func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 	if outcome == nil || strings.TrimSpace(outcome.RunDir) == "" || strings.TrimSpace(outcome.Stopped) == "" {
 		return nil
@@ -268,9 +268,10 @@ func archiveUpstream(outcome *Outcome) []EvidenceRecord {
 }
 
 // PublishArchive appends the newest archive artifact to the leaf's local
-// archivist log. The log is a plain file beside liveness.json and
-// supervision.json, so Oribi lists it as local/archivist.log. A repeated publish
-// is a no-op: the artifact's sha256 is already in the header.
+// archivist report. The report is a markdown file beside liveness.json and
+// supervision.json, so Oribi lists it as local/archivist.md and draws it
+// top-to-bottom. A repeated publish is a no-op: the artifact's sha256 is already
+// in the header.
 func PublishArchive(runDir string) error {
 	planning, err := loadPlanning(runDir)
 	if err != nil {
@@ -293,7 +294,15 @@ func PublishArchive(runDir string) error {
 	}
 	sum := sha256.Sum256(body)
 	digest := hex.EncodeToString(sum[:])
-	logPath := filepath.Join(stateDir, "archivist.log")
+	logPath := filepath.Join(stateDir, "archivist.md")
+	// A log written before the report rename is migrated in place rather than
+	// left beside the new file, so the leaf has one archivist record.
+	legacy := filepath.Join(stateDir, "archivist.log")
+	if _, err := os.Stat(logPath); os.IsNotExist(err) {
+		if _, legacyErr := os.Stat(legacy); legacyErr == nil {
+			_ = os.Rename(legacy, logPath)
+		}
+	}
 	if existing, err := os.ReadFile(logPath); err == nil && strings.Contains(string(existing), "sha256="+digest) {
 		return nil
 	}

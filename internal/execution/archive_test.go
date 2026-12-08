@@ -62,7 +62,7 @@ func TestPublishArchiveAppendsOnceAndKeepsTheNewestRecord(t *testing.T) {
 	if err := PublishArchive(runDir); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(stateDir, "archivist.log")
+	logPath := filepath.Join(stateDir, "archivist.md")
 	first, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ func TestArchiveStopLaunchesTheArchivistAndPublishesItsRecord(t *testing.T) {
 	if err := PublishArchive(runDir); err != nil {
 		t.Fatal(err)
 	}
-	logBody, err := os.ReadFile(filepath.Join(stateDir, "archivist.log"))
+	logBody, err := os.ReadFile(filepath.Join(stateDir, "archivist.md"))
 	if err != nil {
 		t.Fatal(err)
 	}

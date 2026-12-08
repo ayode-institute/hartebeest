@@ -608,7 +608,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	// A suspended route is archived before this process exits: the archivist
 	// collects the unresolved findings and the stop facts, and the artifact is
-	// published to the leaf's local archivist.log for Oribi to read.
+	// published to the leaf's local archivist.md for Oribi to read.
 	if outcome != nil && outcome.Stopped != "" && outcome.Terminal == "" {
 		archiveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		if archiveErr := execution.ArchiveStop(archiveCtx, options, outcome); archiveErr != nil {
@@ -642,7 +642,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 }
 
 // archiveCommand publishes the newest archive artifact of an existing run to the
-// leaf's local archivist log. It is the backfill path for runs that stopped
+// leaf's local archivist report. It is the backfill path for runs that stopped
 // before the archivist-on-stop rule existed.
 func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	set := flag.NewFlagSet("archive", flag.ContinueOnError)
