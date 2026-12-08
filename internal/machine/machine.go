@@ -49,6 +49,25 @@ type State struct {
 	// answers. Absent means the built-in reply validator; `"none"` disables the seam
 	// for this state and says so, rather than leaving it to an empty value.
 	OnExit string `json:"onExit,omitempty"`
+	// Convergence declares a progress signature for a reviewing state. If the
+	// same finding id appears in `after` consecutive reviews, the router takes
+	// Route instead of the edge the current verdict selected. It is a declared
+	// property of the machine, not a client-name convention: the evidence item,
+	// the findings member and the id member are named here.
+	Convergence *Convergence `json:"convergence,omitempty"`
+}
+
+// Convergence is one state's repeated-finding guard. Findings names the member
+// of the evidence artifact that holds the array, and ID names the member of each
+// finding that identifies it. After is the number of consecutive reviews the id
+// must appear in, including the current one; Route is the state entered instead
+// of the verdict's edge when it does.
+type Convergence struct {
+	Evidence string `json:"evidence"`
+	Findings string `json:"findings"`
+	ID       string `json:"id"`
+	After    int    `json:"after"`
+	Route    string `json:"route"`
 }
 
 // Guard is one machine-owned condition over the exit evidence a state produced.
@@ -231,6 +250,24 @@ func validateState(name string, state State, states map[string]State, terminal m
 	if seen := duplicates(state.Exit); len(seen) > 0 {
 		return refuse("state %q repeats evidence %s", name, strings.Join(seen, ", "))
 	}
+	if state.Convergence != nil {
+		policy := state.Convergence
+		if policy.Evidence == "" || !containsString(state.Exit, policy.Evidence) {
+			return refuse("state %q convergence names evidence %q that the state does not produce", name, policy.Evidence)
+		}
+		if policy.Findings == "" || policy.ID == "" {
+			return refuse("state %q convergence must name both the findings member and the finding id member", name)
+		}
+		if policy.After < 2 {
+			return refuse("state %q convergence after must be at least 2", name)
+		}
+		if _, ok := states[policy.Route]; !ok {
+			return refuse("state %q convergence routes to undeclared state %q", name, policy.Route)
+		}
+		if policy.Route == name {
+			return refuse("state %q convergence routes to itself", name)
+		}
+	}
 	if terminal[name] {
 		if len(state.Next) > 0 {
 			return refuse("terminal state %q declares transitions %s", name, strings.Join(targets(state.Next), ", "))
@@ -372,6 +409,15 @@ func (m *Machine) reachesTerminal() error {
 
 // Targets lists the states this state may move to.
 func (s State) Targets() []string { return targets(s.Next) }
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
 
 // IsTerminal reports whether a state ends a walk.
 func (m *Machine) IsTerminal(name string) bool {
