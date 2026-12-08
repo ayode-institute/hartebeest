@@ -32,6 +32,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/registry"
+	"github.com/ayode-institute/hartebeest/internal/registrylink"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
@@ -185,6 +186,18 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	}
 	if err := registry.Ensure(options.RegistryLeaf); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	// The planning step is a live instance too: the run writer publishes its leaf
+	// while Klipspringer runs, and clears it when this process returns.
+	if options.RegistryRoot != "" && options.RegistryLeaf != "" {
+		if err := registrylink.Live(options.RegistryRoot, options.RegistryLeaf); err != nil {
+			fmt.Fprintf(os.Stderr, "hartebeest: registry link: %v\n", err)
+		}
+		defer func() {
+			if err := registrylink.ClearLive(options.RegistryRoot, options.RegistryLeaf); err != nil {
+				fmt.Fprintf(os.Stderr, "hartebeest: registry link: %v\n", err)
+			}
+		}()
 	}
 	now := options.Now
 	if now == nil {
