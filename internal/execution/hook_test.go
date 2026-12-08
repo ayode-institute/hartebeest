@@ -10,10 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,14 +55,26 @@ func (h *hookSession) handler() http.Handler {
 		h.mu.Lock()
 		n := len(h.steered)
 		h.mu.Unlock()
-		if n >= len(h.turns) {
-			n = len(h.turns) - 1
+		turn := n
+		if turn >= len(h.turns) {
+			turn = len(h.turns) - 1
 		}
 		payload, _ := json.Marshal(map[string]any{"data": []map[string]any{
-			{"id": "msg_1", "type": "assistant", "finish": "stop", "text": h.turns[n]},
+			// Every turn carries its own identity, as the runtime's do. A re-ask
+			// must wait for the turn after the refused one, not read msg_1 again.
+			{"id": fmt.Sprintf("msg_%d", n+1), "type": "assistant", "finish": "stop", "text": h.turns[turn]},
 		}})
 		_, _ = writer.Write(payload)
 	})
+}
+
+func firstAnswer(t *testing.T, source *reply.HTTP) reply.Answer {
+	t.Helper()
+	answer, err := source.LastAssistantAnswer(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer
 }
 
 // The seam: a reply refused for its form is re-asked with the validator's own
@@ -84,9 +98,10 @@ func TestARefusedReplyIsReaskedWithTheRefusal(t *testing.T) {
 	defer journal.Close()
 	state := machine.State{Exit: []string{"plan-review.verdict"}}
 	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 5 * time.Second, Poll: 10 * time.Millisecond}
+	first := firstAnswer(t, source)
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"},
-		[]byte(bad), "plan-reviewed-9", "plan-reviewed", state, runDir, runDir, runDir, journal,
+		first.Text, first.ID, "plan-reviewed-9", "plan-reviewed", state, runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil)
 	if err != nil {
 		t.Fatalf("re-ask: %v", err)
@@ -132,8 +147,9 @@ func TestAStateMayDisableTheHook(t *testing.T) {
 	}
 	defer journal.Close()
 	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	first := firstAnswer(t, source)
 	raw, err := reaskInvalidReply(context.Background(), source,
-		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(`{"version":1}`),
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"planned-1", "planned", machine.State{OnExit: hookNone, Exit: []string{"x"}}, runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"}, nil)
 	if err != nil || string(raw) != `{"version":1}` {
@@ -174,8 +190,9 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 		}
 		return &SupervisorDecision{V: 1, Decision: supervisorPass}, nil
 	}
+	first := firstAnswer(t, source)
 	if _, err := reaskInvalidReply(context.Background(), source,
-		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(good),
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge); err != nil {
@@ -198,8 +215,9 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 	source2 := &reply.HTTP{URL: server2.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
 	asked2 := 0
 	probe := func([]byte) (*SupervisorDecision, error) { asked2++; return nil, nil }
+	first2 := firstAnswer(t, source2)
 	if _, err := reaskInvalidReply(context.Background(), source2,
-		sessionClient{URL: server2.URL, SessionID: "ses_hook"}, []byte(`{"version":1`),
+		sessionClient{URL: server2.URL, SessionID: "ses_hook"}, first2.Text, first2.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, probe); err != nil {
@@ -232,8 +250,9 @@ func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
 	judge := func([]byte) (*SupervisorDecision, error) {
 		return nil, errors.New("klipspringer refused the launch: invalid command arguments")
 	}
+	first := firstAnswer(t, source)
 	raw, err := reaskInvalidReply(context.Background(), source,
-		sessionClient{URL: server.URL, SessionID: "ses_hook"}, []byte(good),
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge)
@@ -259,5 +278,73 @@ func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
 	list := entries.Entries()
 	if len(list) != 1 || list[0].Outcome != "hook-failed" || !strings.Contains(list[0].Reason, "invalid command arguments") {
 		t.Fatalf("the failed judge is not on the record: %+v", list)
+	}
+}
+
+// The race this seam exists to remove: the refused answer is still the newest
+// turn while the steered turn is being produced. The hook must wait for the new
+// turn, not read the refusal again and stop the session.
+func TestReaskWaitsForTheTurnTheSteerProduces(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "verdict.json")
+	if err := os.WriteFile(artifact, []byte(`{"routing":"revise"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"plan-reviewed-9","evidence":[{"name":"plan-review.verdict","artifact":"` + artifact + `"}],"handoff":{"to":"planned","for":"agent-planning","summary":"s"}}`
+	bad := `{"version":1,"step":"plan-reviewed-9","evidence":`
+	var steered atomic.Bool
+	var afterSteer atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if request.Method == http.MethodPost {
+			steered.Store(true)
+			_, _ = writer.Write([]byte(`{"data":{"id":"msg_steer"}}`))
+			return
+		}
+		if !steered.Load() {
+			_, _ = writer.Write([]byte(`{"data":[{"id":"msg_refused","type":"assistant","finish":"stop","text":` + strconv.Quote(bad) + `}]}`))
+			return
+		}
+		// The steered turn takes a few polls to appear; until it does, the refused
+		// turn is still the newest one.
+		if afterSteer.Add(1) < 4 {
+			_, _ = writer.Write([]byte(`{"data":[{"id":"msg_refused","type":"assistant","finish":"stop","text":` + strconv.Quote(bad) + `}]}`))
+			return
+		}
+		_, _ = writer.Write([]byte(`{"data":[{"id":"msg_answered","type":"assistant","finish":"stop","text":` + strconv.Quote(good) + `}]}`))
+	}))
+	defer server.Close()
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	first := firstAnswer(t, source)
+	raw, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
+		"plan-reviewed-9", "plan-reviewed", machine.State{Exit: []string{"plan-review.verdict"}},
+		runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil)
+	if err != nil {
+		t.Fatalf("re-ask: %v", err)
+	}
+	if string(raw) != good {
+		t.Fatalf("the steered answer was not read: %q", raw)
+	}
+	if afterSteer.Load() < 4 {
+		t.Fatalf("the hook read the refused turn %d times and did not wait for the new one", afterSteer.Load())
+	}
+}
+
+// The stop a missing steered turn produces is infrastructure, so the relaunch
+// fallback can run it again without spending the state's work budget.
+func TestAnUnansweredSteerIsInfrastructure(t *testing.T) {
+	cause := infrastructure(fmt.Errorf("%w: %v", errSteerUnanswered, errors.New("session closed")))
+	if !errors.Is(cause, errSteerUnanswered) {
+		t.Fatal("the unanswered-steer marker was lost")
+	}
+	if classifyFailure(cause) != failureInfrastructure {
+		t.Fatalf("failure = %q, want infrastructure", classifyFailure(cause))
 	}
 }

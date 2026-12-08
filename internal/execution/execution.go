@@ -97,6 +97,10 @@ type Outcome struct {
 	Steps       []StepResult
 	Stopped     string
 	Terminal    string
+	// Retryable reports a stop the harness caused where one relaunch of the
+	// same step is safe: a refusal whose steer never reached a live session.
+	// The caller may run the route once more; the second stop stands.
+	Retryable bool
 
 	storage *runStorage
 }
@@ -506,7 +510,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
 			Declaration: livenessDeclaration(leaf, instance),
 		}
-		raw, replyErr := source.LastAssistant(ctx)
+		answer, replyErr := source.LastAssistantAnswer(ctx)
+		raw := answer.Text
 		stopNudge()
 		stopSteers()
 		if replyErr != nil && steeredSince(filepath.Join(runDir, "journal.jsonl"), id, instanceStarted) {
@@ -522,7 +527,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				if ctx.Err() != nil {
 					break
 				}
-				raw, replyErr = source.LastAssistant(ctx)
+				answer, replyErr = source.LastAssistantAnswer(ctx)
+				raw = answer.Text
 			}
 		}
 		// The hook seam: a reply that fails validation is re-asked before the instance
@@ -539,7 +545,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			}
 			raw, replyErr = reaskInvalidReply(ctx, source,
 				sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password},
-				raw, id, current, state, planning.Cwd, instanceDir, runDir, journal,
+				raw, answer.ID, id, current, state, planning.Cwd, instanceDir, runDir, journal,
 				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge)
 		}
 		stopWatch()
@@ -743,6 +749,9 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	where.Reason = reason
 	where.Failure = classifyFailure(cause)
 	where.At = now().UTC().Format(time.RFC3339Nano)
+	if errors.Is(cause, errSteerUnanswered) {
+		outcome.Retryable = true
+	}
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
 	}

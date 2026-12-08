@@ -181,13 +181,40 @@ func (m message) text() string {
 	return builder.String()
 }
 
+// Answer is one completed assistant turn: the text that answers the step and the
+// identity the session gave it. The identity is what lets a caller ask for the
+// turn after a refused one instead of reading the refusal again.
+type Answer struct {
+	Text []byte
+	ID   string
+}
+
 // LastAssistant waits for the session's final assistant turn. A tool-call turn
 // is progress, not an answer: the agent continues after its tools. Only the
 // newest turn decides the result, and it must have finished with text — a
 // truncated turn and an older, superseded turn are both refusals, never answers.
 func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
+	answer, err := r.LastAssistantAnswer(ctx)
+	return answer.Text, err
+}
+
+// LastAssistantAnswer is LastAssistant with the turn's identity, so a caller that
+// refuses the answer can wait for the next turn rather than re-reading this one.
+func (r *HTTP) LastAssistantAnswer(ctx context.Context) (Answer, error) {
+	return r.wait(ctx, "")
+}
+
+// NextAssistantAnswer waits for a completed assistant turn whose identity is not
+// since. After a steer the refused answer remains the session's newest turn until
+// the agent answers; reading the newest turn again would refuse the same sentence,
+// consume the hook's attempts and stop a session that was about to answer.
+func (r *HTTP) NextAssistantAnswer(ctx context.Context, since string) (Answer, error) {
+	return r.wait(ctx, since)
+}
+
+func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 	if strings.TrimSpace(r.URL) == "" || strings.TrimSpace(r.SessionID) == "" {
-		return nil, fmt.Errorf("%w: no session to read", ErrReply)
+		return Answer{}, fmt.Errorf("%w: no session to read", ErrReply)
 	}
 	idle := r.IdleTimeout
 	if idle <= 0 {
@@ -206,7 +233,7 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 	signature := ""
 	var lastErr error
 	for {
-		text, done, progress, err := r.read(ctx, client)
+		text, id, done, progress, err := r.read(ctx, client)
 		now := time.Now()
 		if progress != signature {
 			signature = progress
@@ -225,32 +252,32 @@ func (r *HTTP) LastAssistant(ctx context.Context) ([]byte, error) {
 					// not evidence about it, so the window measures from now.
 					lastProgress = now
 				case "stalled", "dead":
-					return nil, fmt.Errorf("%w: %s", ErrReply, declaration.describe())
+					return Answer{}, fmt.Errorf("%w: %s", ErrReply, declaration.describe())
 				}
 			}
 		}
-		if done {
-			return text, nil
+		if done && (since == "" || id != since) {
+			return Answer{Text: text, ID: id}, nil
 		}
 		var fatal fatalReplyError
 		if err != nil {
 			lastErr = err
 			if errors.As(err, &fatal) {
-				return nil, err
+				return Answer{}, err
 			}
 		}
 		if r.MaxDuration > 0 && now.Sub(started) > r.MaxDuration {
-			return nil, fmt.Errorf("%w: no completed assistant turn within the %s hard cap", ErrReply, r.MaxDuration)
+			return Answer{}, fmt.Errorf("%w: no completed assistant turn within the %s hard cap", ErrReply, r.MaxDuration)
 		}
 		if now.Sub(lastProgress) > idle {
 			if lastErr != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
+				return Answer{}, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
 			}
-			return nil, fmt.Errorf("%w: %s", ErrReply, r.stalledFor(idle))
+			return Answer{}, fmt.Errorf("%w: %s", ErrReply, r.stalledFor(idle))
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return Answer{}, ctx.Err()
 		case <-time.After(poll):
 		}
 	}
@@ -268,51 +295,51 @@ func (r *HTTP) stalledFor(idle time.Duration) string {
 // read returns the newest text-bearing, non-tool-call turn (if any), plus a
 // progress signature that changes whenever the session produces a new turn or
 // more streamed text.
-func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, string, error) {
+func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, string, bool, string, error) {
 	endpoint := strings.TrimRight(r.URL, "/") + "/api/session/" + url.PathEscape(r.SessionID) + "/message?limit=32&order=desc&type=assistant"
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: request: %v", ErrReply, err)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: request: %v", ErrReply, err)}
 	}
 	request.SetBasicAuth("opencode", r.Password)
 	request.Header.Set("Accept", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, false, "", fmt.Errorf("%w: transport: %v", ErrReply, err)
+		return nil, "", false, "", fmt.Errorf("%w: transport: %v", ErrReply, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: session authentication refused (HTTP %d)", ErrReply, response.StatusCode)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: session authentication refused (HTTP %d)", ErrReply, response.StatusCode)}
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, false, "", fmt.Errorf("%w: message read failed (HTTP %d)", ErrReply, response.StatusCode)
+		return nil, "", false, "", fmt.Errorf("%w: message read failed (HTTP %d)", ErrReply, response.StatusCode)
 	}
 	if kind, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || kind != "application/json" {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message read answered with %q", ErrReply, response.Header.Get("Content-Type"))}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: message read answered with %q", ErrReply, response.Header.Get("Content-Type"))}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxReplyBytes+1))
 	if err != nil {
-		return nil, false, "", fmt.Errorf("%w: message read: %v", ErrReply, err)
+		return nil, "", false, "", fmt.Errorf("%w: message read: %v", ErrReply, err)
 	}
 	if len(body) > maxReplyBytes {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message exceeds %d bytes", ErrReply, maxReplyBytes)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: message exceeds %d bytes", ErrReply, maxReplyBytes)}
 	}
 	var page struct {
 		Data []message `json:"data"`
 	}
 	if err := json.Unmarshal(body, &page); err != nil {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message shape: %v", ErrReply, err)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: message shape: %v", ErrReply, err)}
 	}
 	if len(page.Data) > 32 {
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: message page is %d turns; the limit is 32", ErrReply, len(page.Data))}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: message page is %d turns; the limit is 32", ErrReply, len(page.Data))}
 	}
 	signature := "empty"
 	if len(page.Data) == 0 {
-		return nil, false, signature, nil
+		return nil, "", false, signature, nil
 	}
 	for _, candidate := range page.Data {
 		if candidate.Type != "assistant" || !strings.HasPrefix(candidate.ID, "msg_") {
-			return nil, false, "", fatalReplyError{fmt.Errorf("%w: a message is not a clean assistant turn", ErrReply)}
+			return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: a message is not a clean assistant turn", ErrReply)}
 		}
 	}
 	// The answer is the newest turn, never an older one: a previous turn is
@@ -327,21 +354,21 @@ func (r *HTTP) read(ctx context.Context, client *http.Client) ([]byte, bool, str
 	switch newest.Finish {
 	case "", "tool-calls":
 		// Still in progress: the agent continues after its tools.
-		return nil, false, signature, nil
+		return nil, newest.ID, false, signature, nil
 	case "stop":
 		if strings.TrimSpace(newest.text()) == "" {
-			return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's final turn completed without text", ErrReply)}
+			return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: the agent's final turn completed without text", ErrReply)}
 		}
-		return []byte(newest.text()), true, signature, nil
+		return []byte(newest.text()), newest.ID, true, signature, nil
 	case "length":
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn was truncated at the model's output limit (finish=length); the step did not finish", ErrReply)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn was truncated at the model's output limit (finish=length); the step did not finish", ErrReply)}
 	case "error":
 		// The runtime carries the gateway's own explanation on the message. A
 		// refusal that says only finish="error" sends the next reader digging
 		// through gateway traces for a sentence that was already here.
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn ended with an error%s", ErrReply, errorDetail(newest.Error))}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: the agent's turn ended with an error%s", ErrReply, errorDetail(newest.Error))}
 	default:
-		return nil, false, "", fatalReplyError{fmt.Errorf("%w: the agent's newest turn ended with finish=%q, which is not a completed answer", ErrReply, newest.Finish)}
+		return nil, "", false, "", fatalReplyError{fmt.Errorf("%w: the agent's newest turn ended with finish=%q, which is not a completed answer", ErrReply, newest.Finish)}
 	}
 }
 

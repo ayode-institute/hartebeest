@@ -8,6 +8,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,6 +48,11 @@ const (
 	maxHookInstructions = 2
 )
 
+// errSteerUnanswered marks a refusal whose steer never produced another turn:
+// the session is gone, so waiting longer cannot help. The stop is classified as
+// infrastructure and the run may relaunch the step once.
+var errSteerUnanswered = errors.New("the steered turn never arrived")
+
 // replyInstruction is what the agent is told. It names the refusal and the envelope,
 // and it says which part was refused, so a model does not rewrite work that was fine.
 func replyInstruction(stepID string, failure error) string {
@@ -74,7 +80,7 @@ func validateReply(object []byte, id string, state machine.State, target, instan
 // read, up to maxHookInstructions times. A delivery that fails ends the attempt — the
 // instruction is recorded as undelivered rather than silently retried, because a
 // refusal nobody received is the condition the hook exists to remove.
-func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte,
+func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte, since string,
 	id, current string, state machine.State, target, instanceDir, runDir string,
 	journal *Journal, entry Entry, judge func([]byte) (*SupervisorDecision, error)) ([]byte, error) {
 	if state.OnExit == hookNone {
@@ -144,11 +150,14 @@ func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionCl
 		if serr != nil {
 			return raw, nil
 		}
-		next, nerr := source.LastAssistant(ctx)
+		// A refuse-and-re-ask must wait for the turn the steer produces. Reading
+		// the newest turn again returns the refused answer, refuses it a second
+		// time and stops a session that was still able to answer.
+		next, nerr := source.NextAssistantAnswer(ctx, since)
 		if nerr != nil {
-			return next, nerr
+			return next.Text, fmt.Errorf("%w: %v", errSteerUnanswered, nerr)
 		}
-		raw = next
+		raw, since = next.Text, next.ID
 	}
 	return raw, nil
 }
