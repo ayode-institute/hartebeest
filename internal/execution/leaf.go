@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/registry"
 )
@@ -70,28 +71,7 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 		return "", "", err
 	}
 	if found {
-		if record.Version != leafRecordVersion {
-			return "", "", fmt.Errorf("%w: the run's leaf record version %d is not %d; it predates the canonical issue and must be re-recorded",
-				ErrExecution, record.Version, leafRecordVersion)
-		}
-		expected, err := registry.Leaf(planning.RegistryRoot, record.Project, record.Issue)
-		if err != nil {
-			return "", "", err
-		}
-		if expected != record.Leaf {
-			return "", "", fmt.Errorf("%w: the run's leaf record says %s but %s#%d addresses %s; the record and the address function disagree",
-				ErrExecution, record.Leaf, record.Project, record.Issue, expected)
-		}
-		// The canonical issue is not derivable from the leaf: the owner lives in
-		// the selection. A record written before the canonical form existed cannot
-		// be attributed, and inventing an owner would be worse than refusing.
-		if record.Ref == "" {
-			return "", "", fmt.Errorf("%w: the run's leaf record names no canonical issue; the selection must be re-recorded", ErrExecution)
-		}
-		if err := registry.CheckRef(record.Ref, record.Project, record.Issue); err != nil {
-			return "", "", fmt.Errorf("%w: the run's leaf record and its issue disagree: %v", ErrExecution, err)
-		}
-		return record.Leaf, record.Ref, nil
+		return leafTarget(planning, record)
 	}
 	if planning.RegistryRoot == "" {
 		return "", "", nil
@@ -122,4 +102,49 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 		return "", "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
 	}
 	return leaf, selected.Ref(), nil
+}
+
+// leafTarget validates a recorded leaf against the address function and the
+// canonical issue. It is the read-only half of resolveLeaf, shared with the
+// @state writer and the reconciler.
+func leafTarget(planning planningRecord, record leafRecord) (string, string, error) {
+	if record.Version != leafRecordVersion {
+		return "", "", fmt.Errorf("%w: the run's leaf record version %d is not %d; it predates the canonical issue and must be re-recorded",
+			ErrExecution, record.Version, leafRecordVersion)
+	}
+	expected, err := registry.Leaf(planning.RegistryRoot, record.Project, record.Issue)
+	if err != nil {
+		return "", "", err
+	}
+	if expected != record.Leaf {
+		return "", "", fmt.Errorf("%w: the run's leaf record says %s but %s#%d addresses %s; the record and the address function disagree",
+			ErrExecution, record.Leaf, record.Project, record.Issue, expected)
+	}
+	// The canonical issue is not derivable from the leaf: the owner lives in
+	// the selection. A record written before the canonical form existed cannot
+	// be attributed, and inventing an owner would be worse than refusing.
+	if record.Ref == "" {
+		return "", "", fmt.Errorf("%w: the run's leaf record names no canonical issue; the selection must be re-recorded", ErrExecution)
+	}
+	if err := registry.CheckRef(record.Ref, record.Project, record.Issue); err != nil {
+		return "", "", fmt.Errorf("%w: the run's leaf record and its issue disagree: %v", ErrExecution, err)
+	}
+	return record.Leaf, record.Ref, nil
+}
+
+// recordedLeafTarget returns the leaf a run has already recorded. It never
+// writes the record: status and reconciliation read what earlier steps wrote.
+func recordedLeafTarget(runDir string, planning planningRecord) (string, string, bool, error) {
+	if strings.TrimSpace(runDir) == "" {
+		return "", "", false, nil
+	}
+	record, found, err := recordedLeaf(runDir)
+	if err != nil || !found {
+		return "", "", false, err
+	}
+	leaf, ref, err := leafTarget(planning, record)
+	if err != nil {
+		return "", "", false, err
+	}
+	return leaf, ref, true, nil
 }

@@ -92,6 +92,26 @@ func TestResumeUsesThePlansRecordedPrograms(t *testing.T) {
 	}
 }
 
+// The fleet's storage root is absolute by contract; a relative one would land
+// the issue tree wherever the process happened to stand.
+func TestStorageRootMustBeAbsolute(t *testing.T) {
+	var stdout, stderr strings.Builder
+	base := []string{
+		"--config", "/config.json", "--machine", "/machine.json", "--cwd", "/tmp",
+		"--state-root", "/state", "--sassaby-root", "/mount", "--planning-issue", "owner/project#1",
+		"--prompt", "Resolve the issue", "--storage-root", "relative/eland",
+	}
+	if err := run(append([]string{"plan"}, base...), &stdout, &stderr); err == nil {
+		t.Fatal("plan accepted a relative storage root")
+	}
+	if err := run([]string{"status", "--run", "/run", "--storage-root", "relative/eland"}, &stdout, &stderr); err == nil {
+		t.Fatal("status accepted a relative storage root")
+	}
+	if err := run([]string{"run", "--route", "/run/route.accepted.json", "--accept", "evidence", "--storage-root", "relative/eland"}, &stdout, &stderr); err == nil {
+		t.Fatal("run accepted a relative storage root")
+	}
+}
+
 // Planning has no address of its own, so the operator must name the issue whose
 // leaf receives the planner's logs. The leaf is computed by the registry's one
 // address function and created before any launch.

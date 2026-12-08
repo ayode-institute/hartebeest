@@ -440,20 +440,26 @@ func TestRunRefusesAChangedConfiguration(t *testing.T) {
 }
 
 type runFixture struct {
-	config   string
-	machine  string
-	target   string
-	sassaby  string
-	fake     string
-	planning string
-	server   *httptest.Server
+	config       string
+	machine      string
+	target       string
+	sassaby      string
+	fake         string
+	planning     string
+	registryRoot string
+	storageRoot  string
+	server       *httptest.Server
 }
 
 func newFixture(t *testing.T, replies []string) *runFixture {
+	return newFixtureWithStorage(t, replies, "")
+}
+
+func newFixtureWithStorage(t *testing.T, replies []string, storageRoot string) *runFixture {
 	t.Helper()
 	root := t.TempDir()
 	config := copyExamples(t, root)
-	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t)}
+	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t), storageRoot: storageRoot}
 	var calls atomic.Int64
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		index := int(calls.Add(1)) - 1
@@ -511,13 +517,15 @@ func planRoute(t *testing.T, fixture *runFixture) string {
 		})
 	}))
 	defer server.Close()
+	fixture.registryRoot = filepath.Join(t.TempDir(), "registry")
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath:   fixture.config,
 		MachinePath:  fixture.machine,
 		Cwd:          fixture.target,
 		StateRoot:    t.TempDir(),
 		SassabyRoot:  fixture.sassaby,
-		RegistryRoot: filepath.Join(t.TempDir(), "registry"),
+		StorageRoot:  fixture.storageRoot,
+		RegistryRoot: fixture.registryRoot,
 		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
 		IssueRef:     "owner/project#1",
 		Prompt:       "Resolve the fixture",
@@ -643,6 +651,126 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// Storage v2 end to end: the run lives under the issue's logs tree, each
+// transition lands in the leaf's @state after its journal commit, the evidence
+// and verdict are mirrored, and status reconciles a leaf that lost its rows.
+func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
+	fixture := newFixtureWithStorage(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+	}, t.TempDir())
+	runDir := filepath.Dir(fixture.planning)
+	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
+
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Terminal != "delivered" {
+		t.Fatalf("terminal = %q", outcome.Terminal)
+	}
+	rows, err := readStateRows(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d: %+v", len(rows), rows)
+	}
+	if rows[0].From != "selected" || rows[0].To != "implemented" || rows[0].Decision != "selected" {
+		t.Fatalf("first row = %+v", rows[0])
+	}
+	if rows[1].From != "implemented" || rows[1].To != "delivered" || rows[1].Decision != "complete" {
+		t.Fatalf("second row = %+v", rows[1])
+	}
+	if !rows[2].Terminal || rows[2].From != "delivered" || rows[2].To != "delivered" {
+		t.Fatalf("terminal row = %+v", rows[2])
+	}
+	for index, row := range rows {
+		if row.Seq != int64(index+1) || row.Run == "" || row.Host == "" || row.Instance == "" || row.AgentRun == "" {
+			t.Fatalf("row %d identity = %+v", index, row)
+		}
+	}
+	issueDir := filepath.Join(fixture.storageRoot, "project", "1")
+	runID := filepath.Base(runDir)
+	for _, path := range []string{
+		filepath.Join(issueDir, "plans", runID, "route.accepted.json"),
+		filepath.Join(issueDir, "evidence", runID, "selected-1", "work.selected"),
+		filepath.Join(issueDir, "evidence", runID, "verdict.json"),
+		filepath.Join(issueDir, "state"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s is missing: %v", path, err)
+		}
+	}
+	var verdict struct {
+		Terminal bool   `json:"terminal"`
+		State    string `json:"state"`
+		Outcome  string `json:"outcome"`
+	}
+	raw, err := os.ReadFile(filepath.Join(issueDir, "evidence", runID, "verdict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &verdict); err != nil {
+		t.Fatal(err)
+	}
+	if !verdict.Terminal || verdict.State != "delivered" || verdict.Outcome != "completed" {
+		t.Fatalf("verdict = %+v", verdict)
+	}
+
+	// The journal is authoritative: a leaf that lost its rows is repaired on
+	// status, and a second status does not append them again.
+	if err := os.Remove(filepath.Join(leaf, "@state")); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Status(runDir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if report.State == nil || !report.State.Terminal || report.State.Step != "delivered-1" {
+		t.Fatalf("status state = %+v", report.State)
+	}
+	reconciled, err := readStateRows(leaf)
+	if err != nil || len(reconciled) != 3 {
+		t.Fatalf("reconciled rows = %d %v", len(reconciled), err)
+	}
+	if report.IssueDir != issueDir {
+		t.Fatalf("status issue dir = %q, want %q", report.IssueDir, issueDir)
+	}
+}
+
+// A stopped visit is a row of its own: from == to, outcome stopped, with the
+// reason the harness recorded. The journal and @state therefore agree that the
+// walk is parked on that state.
+func TestRunWritesAStoppedStateRow(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		`{"version":1,"step":"implemented-1","evidence":[]}`,
+	})
+	runDir := filepath.Dir(fixture.planning)
+	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || outcome.Stopped != "implemented-1" {
+		t.Fatalf("outcome = %+v err = %v", outcome, err)
+	}
+	rows, err := readStateRows(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d: %+v", len(rows), rows)
+	}
+	stopped := rows[1]
+	if stopped.Outcome != "stopped" || stopped.From != "implemented" || stopped.To != "implemented" ||
+		stopped.Reason == "" || stopped.Terminal {
+		t.Fatalf("stopped row = %+v", stopped)
+	}
+	if rows[0].Outcome != "completed" || rows[0].To != "implemented" {
+		t.Fatalf("the completion row = %+v", rows[0])
+	}
 }
 
 // A refusal must be journaled against the step that refused. A stop recorded

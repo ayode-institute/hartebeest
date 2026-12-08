@@ -146,7 +146,22 @@ func digestOf(entry Entry) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// Append records one entry and fsyncs it before returning.
+// journalWriterActive reports whether a process currently holds the journal's
+// writer lock. It is a snapshot used by status to avoid racing a live run's own
+// @state appends; the flock is released immediately.
+func journalWriterActive(path string) bool {
+	lock, err := os.OpenFile(path+".lock", os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	return false
+}
+
 // acquire takes the journal's exclusive writer lock. The lock is held for the
 // process's lifetime; the kernel releases it if the process dies.
 func (j *Journal) acquire() error {
@@ -177,6 +192,7 @@ func (j *Journal) Close() error {
 	return lock.Close()
 }
 
+// Append records one entry and fsyncs it before returning.
 func (j *Journal) Append(entry Entry) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()

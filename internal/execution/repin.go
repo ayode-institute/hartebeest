@@ -80,7 +80,7 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 	detail := []string{}
 	for index := range manifest.Inputs {
 		input := &manifest.Inputs[index]
-		body, err := frozenInput(options.RunDir, input.Name, planning, configuration)
+		body, err := frozenInput(options.RunDir, *input, planning, configuration)
 		if err != nil {
 			return nil, err
 		}
@@ -124,9 +124,19 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 					detail = append(detail, fmt.Sprintf("route.accepted.json machine.sha256 %s -> %s", document.Machine.SHA256, fresh))
 					routeSum := sha256.Sum256([]byte(updated))
 					for index := range manifest.Inputs {
-						if manifest.Inputs[index].Name == "route.accepted.json" {
-							manifest.Inputs[index].SHA256 = hex.EncodeToString(routeSum[:])
-							manifest.Inputs[index].Bytes = int64(len(updated))
+						if manifest.Inputs[index].Name != "route.accepted.json" {
+							continue
+						}
+						manifest.Inputs[index].SHA256 = hex.EncodeToString(routeSum[:])
+						manifest.Inputs[index].Bytes = int64(len(updated))
+						// The frozen copy under inputs/ is the snapshot the
+						// manifest records; the root copy is what execution reads.
+						// A repin updates both or the evidence and its digest
+						// disagree.
+						if path := manifest.Inputs[index].Path; path != "" && path != "route.accepted.json" {
+							if err := os.WriteFile(filepath.Join(options.RunDir, path), []byte(updated), 0o600); err != nil {
+								return nil, fmt.Errorf("%w: the frozen route cannot be written: %v", ErrRepin, err)
+							}
 						}
 					}
 				}
@@ -177,7 +187,8 @@ func manifestNamesConfiguration(record manifest) bool {
 // copy of it, and three inputs live outside the run directory: the configuration,
 // the projection derived from it, and the machine. Everything else is the run's
 // own copy.
-func frozenInput(runDir, name string, planning planningRecord, configuration *config.Config) ([]byte, error) {
+func frozenInput(runDir string, input inputRecord, planning planningRecord, configuration *config.Config) ([]byte, error) {
+	name := input.Name
 	switch name {
 	case "agents.authored.json", "agents.projection.json":
 		if configuration == nil {
@@ -200,7 +211,7 @@ func frozenInput(runDir, name string, planning planningRecord, configuration *co
 			return body, nil
 		}
 	}
-	body, err := os.ReadFile(filepath.Join(runDir, name))
+	body, err := os.ReadFile(filepath.Join(runDir, inputPath(input)))
 	if err != nil {
 		return nil, fmt.Errorf("%w: input %s cannot be read: %v", ErrRepin, name, err)
 	}

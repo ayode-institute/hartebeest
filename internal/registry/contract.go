@@ -59,6 +59,18 @@ var SinceStartFields = []string{
 var SupervisionFields = append(append([]string{}, HeaderFields...),
 	"pid", "alive", "rssBytes", "cpuTicks", "lastJournalSeq", "lastJournalAgeMs", "openFiles")
 
+// StateFields is the set @state carries. Hartebeest is its only writer and Oribi
+// its reader; the row is a route-state transition, so it names `from` and `to`
+// rather than Oribi's liveness vocabulary (`state`, `verdict`).
+var StateFields = []string{
+	"v", "seq", "ts", "issue", "run", "host", "step", "agent", "instance",
+	"agentRun", "from", "to", "outcome", "decision", "reason", "durationMs",
+	"evidence", "terminal",
+}
+
+// StateOutcomes are the values an @state row's `outcome` may take.
+var StateOutcomes = []string{"completed", "stopped", "abandoned", "failed"}
+
 // Collection names one record and the rule for reading it.
 type Collection struct {
 	// Path is the collection's name inside a leaf.

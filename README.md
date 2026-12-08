@@ -46,6 +46,7 @@ records either the accepted route or a refusal with its rule and step.
 - [Build and validate](#build-and-validate)
 - [Planning](#planning)
 - [Execution](#execution)
+- [Storage](#storage)
 - [The state machine](#the-state-machine)
 - [Install](#install)
 - [Configuration](#configuration)
@@ -65,11 +66,12 @@ bin/hartebeest route validate --machine examples/machine.json --route <route.jso
   [--config examples/agents.json] [--prompt "<operator prompt>"]
 bin/hartebeest plan --config examples/agents.json --machine examples/machine.json \
   --cwd /path/to/checkout --state-root ~/.local/state/hartebeest \
+  --storage-root ~/eland \
   --sassaby-root /path/to/mount --planning-issue owner/project#42 \
   --prompt "Resolve issue #42 from repo"
-bin/hartebeest run --route <run>/route.accepted.json --accept evidence
-bin/hartebeest status --run <run>
-bin/hartebeest resume --run <run> --accept evidence
+bin/hartebeest run --route <run>/route.accepted.json --accept evidence --storage-root ~/eland
+bin/hartebeest status --run <run> --storage-root ~/eland
+bin/hartebeest resume --run <run> --accept evidence --storage-root ~/eland
 ```
 
 ## Planning
@@ -89,6 +91,16 @@ bin/hartebeest resume --run <run> --accept evidence
 
 A refusal is a first-class result: it exits non-zero, never starts a step, and
 never rewrites the answer.
+
+With `--storage-root` (absolute; the fleet uses `~/eland`), the run's raw
+directory is
+`<storage-root>/<leaf-project>/<issue>/logs/<run-id>/`, and the frozen inputs
+are filed beneath its `inputs/` directory. The accepted route (or refusal) is
+mirrored into
+`<storage-root>/<leaf-project>/<issue>/plans/<run-id>/`, and the run never
+creates a global configuration directory: `agents.json`, `agents/hartebeest.json`
+and `state-machine.json` stay in the repository or worktree they came from, and
+only the exact bytes a run used are frozen as evidence.
 
 The planning issue is **required** and **canonical** (`owner/repository#number`):
 the owner is the one part of the issue the leaf cannot encode, and every
@@ -117,6 +129,71 @@ the run directory, and is recorded by SHA-256.
   `--max-duration` total cap defaults to none.
 - The configuration, machine and projection are re-verified against the digests
   frozen at planning time; a changed input refuses the run.
+- Every completed or stopped route step appends one `@state` row to the issue
+  leaf after the local journal commit. `journal.jsonl` stays authoritative; the
+  row's `from`/`to` name the transition, a terminal row sets `terminal: true`,
+  and a stopped visit writes `from == to` with `outcome: "stopped"`. A Sassaby
+  append that fails is logged and skipped, and `status`/`resume` reconcile the
+  missing rows from the journal.
+- Per-step evidence and the final verdict are mirrored into
+  `evidence/<run-id>/`; the raw instance directories stay under
+  `logs/<run-id>/steps/`.
+
+## Storage
+
+Storage v2 puts one issue's whole record under its leaf project and number:
+
+```
+~/eland/
+├── registry/                       # Sassaby mount
+├── sassaby/store/                  # Sassaby backing store
+├── logs/                           # supervisor-level logs
+└── <leaf-project>/<issue>/
+    ├── logs/<run-id>/              # raw journal, payloads, telemetry, console
+    │   ├── inputs/                 # the exact configuration and route snapshots
+    │   └── steps/<step-id>/        # one raw instance directory per visit
+    ├── plans/<run-id>/             # accepted route, planning record, reply
+    ├── evidence/<run-id>/          # verdict and per-step evidence copies
+    └── state/                      # ready/launch/config, liveness.json,
+                                    # supervision.json, opencode.db
+```
+
+`<leaf-project>` is the registry address's project (dots become hyphens, for
+example `codermerlin-academy-backend`), and `<issue>` is the decimal issue
+number. Hartebeest derives the layout from the canonical issue; it does not
+accept a global configuration directory.
+
+Klipspringer receives the issue `state` directory and the run's `telemetry`
+directory explicitly, and its existing `--state-root` is set to the per-step raw
+directory under `logs/<run-id>/steps/`. When `--storage-root` is absent the
+legacy `<state-root>/runs/<run-id>` layout is kept, so old runs still resume.
+
+### `@state`
+
+The issue leaf carries one append-only collection Hartebeest owns:
+
+| Field | Meaning |
+|---|---|
+| `v`, `seq`, `ts` | row version, monotonic sequence in the leaf, and instant |
+| `issue`, `run`, `host` | canonical issue, Hartebeest run, and host |
+| `step`, `agent`, `instance`, `agentRun` | the visit and the Klipspringer instance that served it |
+| `from`, `to` | the route states the transition left and reached |
+| `outcome` | `completed`, `stopped`, `abandoned`, or `failed` |
+| `decision`, `reason`, `durationMs` | the evidence value that selected the edge, why, and how long the visit took |
+| `evidence` | artifact paths the step produced |
+| `terminal` | true on the row that ends the route |
+
+A completed visit names the edge it selected; a terminal completion names the
+terminal as both `from` and `to` and sets `terminal: true`. A stopped visit
+writes `from == to`, `outcome: "stopped"`, with the reason the harness recorded.
+The last row is the current route state/result; there is no separate `@result`.
+
+Rows are appended to `<leaf>/@state[_count]` on a Sassaby mount (and to
+`<leaf>/@state` otherwise) only after the local journal commit. `seq` is the
+next integer in the leaf and a row is deduplicated by run, step and outcome, so
+a replay cannot duplicate a transition. If the registry append fails, Hartebeest
+logs it and continues; `status` and `resume` read the authoritative
+`journal.jsonl` and append any missing rows.
 
 ## The state machine
 

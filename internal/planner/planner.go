@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/run"
+	"github.com/ayode-institute/hartebeest/internal/storage"
 )
 
 // ErrPlanner classifies a planning run that could not produce a verdict.
@@ -81,6 +83,12 @@ type Options struct {
 	StateRoot    string
 	SassabyRoot  string
 	RegistryRoot string
+	// StorageRoot is the storage-v2 root (absolute; the fleet uses ~/eland).
+	// When it is set the run's raw directory is
+	// <root>/<project>/<issue>/logs/<run-id> and the plan/evidence/state
+	// directories are created beside it. When it is absent the run keeps the
+	// legacy <state-root>/runs/<run-id> layout.
+	StorageRoot string
 	// RegistryLeaf is the issue leaf the planner's agent log publishes into.
 	// Planning has no address of its own, so the caller must name one: the
 	// single issue the plan serves, or an umbrella covering the plan's issues.
@@ -143,6 +151,14 @@ type planningRecord struct {
 	MachinePath         string `json:"machinePath"`
 	Cwd                 string `json:"cwd"`
 	StateRoot           string `json:"stateRoot"`
+	StorageRoot         string `json:"storageRoot,omitempty"`
+	IssueDir            string `json:"issueDir,omitempty"`
+	LogDir              string `json:"logDir,omitempty"`
+	PlanDir             string `json:"planDir,omitempty"`
+	EvidenceDir         string `json:"evidenceDir,omitempty"`
+	StateDir            string `json:"stateDir,omitempty"`
+	Project             string `json:"project,omitempty"`
+	Issue               int    `json:"issue,omitempty"`
 	Report              string `json:"report,omitempty"`
 	SassabyRoot         string `json:"sassabyRoot"`
 	RegistryRoot        string `json:"registryRoot,omitempty"`
@@ -212,12 +228,26 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if len(composed) > maxPromptBytes {
 		return nil, fmt.Errorf("%w: the composed prompt is %d bytes; the limit is %d", ErrPlanner, len(composed), maxPromptBytes)
 	}
-	directory, err := run.Create(options.StateRoot, options.Cwd)
+	directory, layout, err := createRunDir(options)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
+	var paths *storage.Paths
+	if layout != nil {
+		concrete := layout.Paths(directory.ID())
+		paths = &concrete
+		if err := paths.Ensure(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+		}
+	}
 	record := func(name string, data []byte) (run.Input, error) {
-		input, err := directory.Write(name, data)
+		var input run.Input
+		var err error
+		if paths != nil {
+			input, err = directory.WriteIn("inputs", name, data)
+		} else {
+			input, err = directory.Write(name, data)
+		}
 		if err != nil {
 			return run.Input{}, fmt.Errorf("%w: %v", ErrPlanner, err)
 		}
@@ -246,11 +276,32 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if _, err = record("planner.packet.json", packetBytes); err != nil {
 		return nil, err
 	}
-	if _, err = record("planning.prompt", composed); err != nil {
+	planningPrompt, err := record("planning.prompt", composed)
+	if err != nil {
 		return nil, err
+	}
+	// The Blesbok report is an input the plan validates against, so the run
+	// freezes the exact bytes it used beside the other inputs. A missing report
+	// is left to the launch to refuse: the flag's contract is Blesbok's.
+	if strings.TrimSpace(options.Report) != "" {
+		if info, statErr := os.Stat(options.Report); statErr == nil && info.Mode().IsRegular() {
+			body, readErr := readBounded(options.Report)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if _, err = record("report", body); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	state := filepath.Join(options.StateRoot, "klipspringer")
+	if paths != nil {
+		// The per-step raw directory is the Klipspringer state root; the issue
+		// state directory is passed separately, so liveness.json and
+		// supervision.json do not live inside one step.
+		state = filepath.Join(paths.LogDir, "steps", planningStep, "klipspringer")
+	}
 	if err := os.MkdirAll(state, 0700); err != nil {
 		return nil, fmt.Errorf("%w: klipspringer state root: %v", ErrPlanner, err)
 	}
@@ -263,13 +314,13 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	}
 	launch := klipspringer.Options{
 		Binary:           defaultName(options.Klipspringer, "klipspringer"),
-		ConfigPath:       filepath.Join(directory.Path(), "agents.projection.json"),
+		ConfigPath:       filepath.Join(directory.Path(), projected.Path),
 		InstructionsPath: plannerPacket.ManifestPath(),
 		StateRoot:        state,
 		SassabyRoot:      options.SassabyRoot,
 		Cwd:              options.Cwd,
 		ReadyFile:        filepath.Join(directory.Path(), "ready.json"),
-		PromptFile:       filepath.Join(directory.Path(), "planning.prompt"),
+		PromptFile:       filepath.Join(directory.Path(), planningPrompt.Path),
 		Report:           options.Report,
 		OpenCode:         options.OpenCode,
 		Blesbok:          options.Blesbok,
@@ -281,16 +332,21 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
 	}
+	if paths != nil {
+		launch.StorageRoot = paths.Root
+		launch.StateDir = paths.StateDir
+		launch.LogDir = filepath.Join(paths.LogDir, "telemetry")
+	}
 	envelope, err := klipspringer.Encode(launch)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
-	if _, err = record("launch.json", envelope); err != nil {
-		return nil, err
+	if _, err = directory.Write("launch.json", envelope); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
 	session, err := klipspringer.Launch(ctx, launch, filepath.Join(directory.Path(), "launch.json"))
 	if err != nil {
-		return nil, failure(directory, "launch", err)
+		return nil, failure(directory, paths, "launch", err)
 	}
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -304,7 +360,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	}
 	reply, err := source.LastAssistant(ctx)
 	if err != nil {
-		return nil, failure(directory, "planner-reply", err)
+		return nil, failure(directory, paths, "planner-reply", err)
 	}
 	replyInput, err := record("reply.raw", reply)
 	if err != nil {
@@ -312,22 +368,37 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	}
 	object, err := ExtractObject(reply)
 	if err != nil {
-		return refusal(directory, "malformed-reply", "", "", err.Error(), replyInput, now)
+		return refusal(directory, paths, "malformed-reply", "", "", err.Error(), replyInput, now)
 	}
-	if _, err = record("reply.json", object); err != nil {
+	replyJSON, err := record("reply.json", object)
+	if err != nil {
 		return nil, err
 	}
 	if reason, refused := plannerRefusal(object); refused {
-		return refusal(directory, "planner-refused", "", "", reason, replyInput, now)
+		return refusal(directory, paths, "planner-refused", "", "", reason, replyInput, now)
 	}
 	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt})
 	if err != nil {
 		rule, step := refusalLocation(err.Error())
-		return refusal(directory, "route-refused", rule, step, err.Error(), replyInput, now)
+		return refusal(directory, paths, "route-refused", rule, step, err.Error(), replyInput, now)
 	}
 	accepted, err := record("route.accepted.json", object)
 	if err != nil {
 		return nil, err
+	}
+	// Execution enters a run by its route path, so the accepted route is kept at
+	// the run root as well as in the frozen inputs snapshot.
+	routePath := filepath.Join(directory.Path(), "route.accepted.json")
+	if accepted.Path != "route.accepted.json" {
+		if err := os.WriteFile(routePath, object, 0600); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+		}
+	}
+	storageRootValue, issueDirValue, logDirValue, planDirValue, evidenceDirValue, stateDirValue, projectValue := "", "", "", "", "", "", ""
+	issueValue := 0
+	if layout != nil {
+		storageRootValue, issueDirValue, projectValue, issueValue = layout.Root, layout.IssueDir, layout.Project, layout.Issue
+		logDirValue, planDirValue, evidenceDirValue, stateDirValue = paths.LogDir, paths.PlanDir, paths.EvidenceDir, paths.StateDir
 	}
 	if _, err = directory.WriteJSON("planning.json", planningRecord{
 		Version:             1,
@@ -340,6 +411,14 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		MachinePath:         machineDocument.Path,
 		Cwd:                 options.Cwd,
 		StateRoot:           options.StateRoot,
+		StorageRoot:         storageRootValue,
+		IssueDir:            issueDirValue,
+		LogDir:              logDirValue,
+		PlanDir:             planDirValue,
+		EvidenceDir:         evidenceDirValue,
+		StateDir:            stateDirValue,
+		Project:             projectValue,
+		Issue:               issueValue,
 		Report:              options.Report,
 		SassabyRoot:         options.SassabyRoot,
 		RegistryRoot:        options.RegistryRoot,
@@ -361,17 +440,24 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err = directory.WriteManifest(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
-	return &Outcome{RunDir: directory.Path(), RoutePath: filepath.Join(directory.Path(), "route.accepted.json"), Route: parsed}, nil
+	if paths != nil {
+		for _, document := range []string{"route.accepted.json", "planning.json"} {
+			mirror(paths, filepath.Join(directory.Path(), document), paths.PlanDir, document)
+		}
+		mirror(paths, filepath.Join(directory.Path(), replyJSON.Path), paths.PlanDir, "reply.json")
+		mirror(paths, filepath.Join(directory.Path(), planningPrompt.Path), paths.PlanDir, "planning.prompt")
+	}
+	return &Outcome{RunDir: directory.Path(), RoutePath: routePath, Route: parsed}, nil
 }
 
-func refusal(directory *run.Dir, kind, rule, step, message string, reply run.Input, now func() time.Time) (*Outcome, error) {
+func refusal(directory *run.Dir, paths *storage.Paths, kind, rule, step, message string, reply run.Input, now func() time.Time) (*Outcome, error) {
 	recorded := Refusal{
 		Version:     1,
 		Kind:        kind,
 		Rule:        rule,
 		Step:        step,
 		Message:     message,
-		ReplyPath:   reply.Name,
+		ReplyPath:   reply.Path,
 		ReplySHA256: reply.SHA256,
 		ReplyBytes:  reply.Bytes,
 		At:          now().UTC().Format(time.RFC3339Nano),
@@ -382,14 +468,92 @@ func refusal(directory *run.Dir, kind, rule, step, message string, reply run.Inp
 	if err := directory.WriteManifest(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
+	if paths != nil {
+		refusalPath := filepath.Join(directory.Path(), "refusal.json")
+		mirror(paths, refusalPath, paths.PlanDir, "refusal.json")
+		mirror(paths, refusalPath, paths.EvidenceDir, "refusal.json")
+		mirror(paths, filepath.Join(directory.Path(), reply.Path), paths.PlanDir, "reply.raw")
+	}
 	return &Outcome{RunDir: directory.Path(), RefusalPath: filepath.Join(directory.Path(), "refusal.json"), Refusal: &recorded}, nil
 }
 
-func failure(directory *run.Dir, kind string, cause error) error {
+func failure(directory *run.Dir, paths *storage.Paths, kind string, cause error) error {
 	recorded := map[string]any{"version": 1, "kind": kind, "message": cause.Error(), "at": time.Now().UTC().Format(time.RFC3339Nano)}
 	_, _ = directory.WriteJSON("failure.json", recorded)
 	_ = directory.WriteManifest()
+	if paths != nil {
+		failurePath := filepath.Join(directory.Path(), "failure.json")
+		mirror(paths, failurePath, paths.PlanDir, "failure.json")
+		mirror(paths, failurePath, paths.EvidenceDir, "failure.json")
+	}
 	return fmt.Errorf("%w: %v", ErrPlanner, cause)
+}
+
+// createRunDir allocates the run directory in the layout the invocation asked
+// for: <issue>/logs/<run-id> under storage v2, or <state-root>/runs/<run-id>
+// otherwise.
+func createRunDir(options Options) (*run.Dir, *storage.Layout, error) {
+	layout, err := planningLayout(options)
+	if err != nil {
+		return nil, nil, err
+	}
+	if layout != nil {
+		if err := layout.Ensure(); err != nil {
+			return nil, nil, err
+		}
+		directory, err := run.CreateIn(layout.LogsDir, options.Cwd)
+		return directory, layout, err
+	}
+	directory, err := run.Create(options.StateRoot, options.Cwd)
+	return directory, nil, err
+}
+
+// planningLayout derives the issue's storage geometry from --storage-root and
+// the canonical planning issue. An absent root keeps the legacy run layout.
+func planningLayout(options Options) (*storage.Layout, error) {
+	if strings.TrimSpace(options.StorageRoot) == "" {
+		return nil, nil
+	}
+	repository, number, err := registry.ParseRef(options.IssueRef)
+	if err != nil {
+		return nil, fmt.Errorf("%w: --storage-root needs the canonical planning issue: %v", ErrPlanner, err)
+	}
+	layout, err := storage.Derive(options.StorageRoot, repository, number)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
+	}
+	return &layout, nil
+}
+
+// mirror copies one run document into a plan or evidence directory. The run
+// tree remains the authority; a mirror that cannot be written is reported but
+// never rewrites the journal or the plan.
+func mirror(paths *storage.Paths, source, destination, name string) {
+	if paths == nil || destination == "" {
+		return
+	}
+	body, err := readBounded(source)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(destination, 0o700); err != nil {
+		return
+	}
+	temporary := filepath.Join(destination, ".tmp-"+strconv.FormatInt(time.Now().UnixNano(), 16))
+	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_, writeErr := file.Write(body)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(temporary)
+		return
+	}
+	if err := os.Rename(temporary, filepath.Join(destination, name)); err != nil {
+		_ = os.Remove(temporary)
+	}
 }
 
 func refusalLocation(message string) (string, string) {
@@ -424,6 +588,9 @@ func validate(options Options) error {
 		if !filepath.IsAbs(value) {
 			return fmt.Errorf("%w: %s must be an absolute path", ErrPlanner, name)
 		}
+	}
+	if strings.TrimSpace(options.StorageRoot) != "" && !filepath.IsAbs(options.StorageRoot) {
+		return fmt.Errorf("%w: --storage-root must be an absolute path", ErrPlanner)
 	}
 	if strings.TrimSpace(options.RegistryLeaf) == "" {
 		return fmt.Errorf("%w: a planning launch needs the leaf its agent log publishes into (--planning-issue)", ErrPlanner)

@@ -55,6 +55,9 @@ type Decision struct {
 	To    string
 	Edge  machine.Edge
 	Guard machine.Guard
+	// Value is the scalar the first guard read from the evidence, rendered the
+	// way an @state row names a decision ("request_changes", "true", "3").
+	Value string
 }
 
 // Select chooses exactly one edge out of the given state.
@@ -72,10 +75,10 @@ func Select(input Input) (Decision, error) {
 	var fired []Decision
 	considered := make([]string, 0, len(state.Next))
 	for _, edge := range state.Next {
-		reason, matched := evaluate(edge, input.History)
+		reason, value, matched := evaluate(edge, input.History)
 		considered = append(considered, fmt.Sprintf("-> %s: %s", edge.To, reason))
 		if matched {
-			fired = append(fired, Decision{From: input.From, To: edge.To, Edge: edge, Guard: firstGuard(edge)})
+			fired = append(fired, Decision{From: input.From, To: edge.To, Edge: edge, Guard: firstGuard(edge), Value: value})
 		}
 	}
 	switch len(fired) {
@@ -121,21 +124,26 @@ func firstGuard(edge machine.Edge) machine.Guard {
 	return edge.When[0]
 }
 
-// evaluate reports whether every guard on the edge holds, and why.
-func evaluate(edge machine.Edge, history []Evidence) (string, bool) {
+// evaluate reports whether every guard on the edge holds, why, and the value
+// the first guard read. The value is the decision an @state row records.
+func evaluate(edge machine.Edge, history []Evidence) (string, string, bool) {
 	if len(edge.When) == 0 {
-		return "unconditional", true
+		return "unconditional", "", true
 	}
-	for _, guard := range edge.When {
+	first := ""
+	for index, guard := range edge.When {
 		value, err := guardValue(guard, history)
 		if err != nil {
-			return err.Error(), false
+			return err.Error(), "", false
 		}
 		if !matches(guard, value) {
-			return fmt.Sprintf("%s.%s is %s, which the guard does not accept", guard.Evidence, guard.Field, render(value)), false
+			return fmt.Sprintf("%s.%s is %s, which the guard does not accept", guard.Evidence, guard.Field, render(value)), "", false
+		}
+		if index == 0 {
+			first = render(value)
 		}
 	}
-	return "satisfied", true
+	return "satisfied", first, true
 }
 
 // guardValue reads the guard's field out of the named evidence artifact.

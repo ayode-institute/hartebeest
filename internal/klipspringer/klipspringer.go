@@ -56,6 +56,15 @@ type Options struct {
 	Blesbok          string
 	ProviderID       string
 	RegistryLeaf     string
+	// StorageRoot is the storage-v2 root. When it is set, the envelope also
+	// carries state-dir and log-dir: Klipspringer writes supervision.json to
+	// state-dir and its tool telemetry to log-dir. When it is empty the envelope
+	// keeps the legacy shape, so an old Klipspringer can still consume it.
+	StorageRoot string
+	// StateDir is the issue's durable state directory.
+	StateDir string
+	// LogDir is the run's telemetry directory.
+	LogDir string
 	// IssueRef is the canonical issue every per-agent row names, in
 	// `owner/repository#number` form. The owner exists only in the selection, so
 	// the leaf alone cannot supply it.
@@ -95,6 +104,18 @@ func Encode(options Options) ([]byte, error) {
 			return nil, fmt.Errorf("%w: %s must be an absolute path: %q", ErrLaunch, name, path)
 		}
 	}
+	for name, path := range map[string]string{
+		"storage-root": options.StorageRoot,
+		"state-dir":    options.StateDir,
+		"log-dir":      options.LogDir,
+	} {
+		if path != "" && !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("%w: %s must be an absolute path: %q", ErrLaunch, name, path)
+		}
+	}
+	if options.StorageRoot != "" && options.StateDir == "" {
+		return nil, fmt.Errorf("%w: a storage root needs the issue state directory", ErrLaunch)
+	}
 	if strings.TrimSpace(options.Binary) == "" {
 		return nil, fmt.Errorf("%w: a Klipspringer binary is required", ErrLaunch)
 	}
@@ -115,6 +136,13 @@ func Encode(options Options) ([]byte, error) {
 		"opencode":     defaultName(options.OpenCode, "opencode"),
 		"blesbok":      defaultName(options.Blesbok, "blesbok"),
 		"provider-id":  provider,
+	}
+	if options.StorageRoot != "" {
+		values["storage-root"] = options.StorageRoot
+		values["state-dir"] = options.StateDir
+		if options.LogDir != "" {
+			values["log-dir"] = options.LogDir
+		}
 	}
 	if options.PromptFile != "" {
 		if !filepath.IsAbs(options.PromptFile) {
