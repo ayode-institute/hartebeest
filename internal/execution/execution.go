@@ -351,6 +351,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return outcome, err
 	}
 	outcome.Steps = replayed
+	// A resume is the operator acting on a parked route: the suspension index
+	// entry has done its job and is cleared before the walk continues. A run that
+	// stops again records a new one.
+	if leaf, _, found, leafErr := recordedLeafTarget(runDir, planning); leafErr == nil && found {
+		clearSuspended(planning, leaf)
+	}
 	// A completed visit carries the selection that makes the run addressable. If
 	// the resolution after that completion failed, the record is missing; replay
 	// has just re-derived the walk from the same evidence, so the record is
@@ -627,6 +633,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
 					current, current, "", "state is terminal", records,
 					now().Sub(instanceStarted).Milliseconds(), true, now)
+				clearSuspended(planning, leaf)
 				return outcome, resolveErr
 			}
 			// The completion is journaled and the walk has already advanced. The
@@ -655,6 +662,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
 				current, current, "", "state is terminal", records,
 				now().Sub(instanceStarted).Milliseconds(), true, now)
+			// The route ended, so nothing is parked: a later stop is a new fact.
+			clearSuspended(planning, leaf)
 			store.recordStep(id, records)
 			store.writeVerdict(Verdict{
 				Run: planning.RunID, Issue: issueRef, Terminal: true,
@@ -730,6 +739,12 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	// the stop: the local record is the authority and the phrase the operator
 	// reads was already decided here.
 	appendStoppedState(planning, outcome.RunDir, where, instanceDir, now)
+	// The stop is also the fleet's suspension: the issue is parked until an
+	// operator resumes it, forgives the stop, repins the run or lets the route
+	// end. The index is enumeration; the stopped @state row is the fact.
+	if leaf, _, found, leafErr := recordedLeafTarget(outcome.RunDir, planning); leafErr == nil && found {
+		markSuspended(planning, leaf)
+	}
 	if outcome.storage.enabled() {
 		verdict := Verdict{
 			Run: planning.RunID, Terminal: false,
