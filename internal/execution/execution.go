@@ -571,6 +571,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// the brief must address the phase that decision reaches. Both are
 		// checked before the step is recorded complete, so a step whose stated
 		// outcome and routing evidence disagree never counts as a visit.
+		//
+		// The brief is validated against the edge the evidence selected, not the
+		// exhaustion-adjusted target: the revision bound is the machine's to
+		// apply, and a node cannot be expected to address a terminal it was never
+		// told it had reached.
 		decision := router.Decision{}
 		next := ""
 		if machineDocument.IsTerminal(current) {
@@ -583,7 +588,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if err != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 			}
-			if err := checkHandoffTarget(handoff, next, machineDocument); err != nil {
+			if err := checkHandoffTarget(handoff, decision.To, machineDocument); err != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 			}
 			if next == decision.To {
@@ -599,6 +604,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		if next != decision.To {
+			// The revision bound closed the edge the brief addresses. The
+			// completion keeps the brief as its record, but the exhaustion
+			// terminal is the machine's destination, not this node's, so the
+			// brief is not delivered to a phase it was not written for.
+			handoff = nil
 		}
 		// The step that selects the issue is the step that makes the run addressable:
 		// its artifacts now exist, so the leaf can be computed once and every later
