@@ -913,6 +913,46 @@ func TestRunWritesAStoppedStateRow(t *testing.T) {
 	if rows[0].Outcome != "completed" || rows[0].To != "implemented" {
 		t.Fatalf("the completion row = %+v", rows[0])
 	}
+	// The stop also parks the leaf in the suspension index, with a relative target.
+	link := filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))
+	target, linkErr := os.Readlink(link)
+	if linkErr != nil {
+		t.Fatalf("the stop left no suspension link: %v", linkErr)
+	}
+	if filepath.IsAbs(target) {
+		t.Fatalf("suspension target is absolute: %q", target)
+	}
+	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != filepath.Clean(leaf) {
+		t.Fatalf("suspension target = %q, want the leaf %q", resolved, leaf)
+	}
+}
+
+// The suspension index is enumeration: marking creates one relative link named
+// for the leaf, and clearing is idempotent.
+func TestSuspensionIndexMarksAndClearsTheLeaf(t *testing.T) {
+	root := t.TempDir()
+	leaf := filepath.Join(root, "proj", "00", "00", "00", "01", "proj-00000001")
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	planning := planningRecord{RegistryRoot: root}
+	link := filepath.Join(root, "_suspended", "proj-00000001")
+	markSuspended(planning, leaf)
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatalf("mark left no link: %v", err)
+	}
+	if filepath.IsAbs(target) {
+		t.Fatalf("target is absolute: %q", target)
+	}
+	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != leaf {
+		t.Fatalf("target = %q, want %q", resolved, leaf)
+	}
+	clearSuspended(planning, leaf)
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("clear left the link: %v", err)
+	}
+	clearSuspended(planning, leaf)
 }
 
 // A refusal must be journaled against the step that refused. A stop recorded
