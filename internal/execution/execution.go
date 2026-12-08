@@ -374,11 +374,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		// R7 at run time: a bounded loop, checked before the state is entered
 		// again, so an exhausted bound stops rather than starting a dead visit.
+		// The bound is the machine's, not the work's: the refusal must not spend
+		// the budget it reports, or one refusal makes every later resume dig the
+		// same hole.
 		if position.retryBudgetUsed(current) >= machineDocument.MaxVisits {
 			return stop(outcome, journal, planning, now, current, step, position, visitID(current, position.attempts[current]+1), "",
-				fmt.Errorf("state %q has used %d of its %d visits (%d completed, %d stopped for work reasons)",
+				infrastructure(fmt.Errorf("state %q has used %d of its %d visits (%d completed, %d stopped for work reasons)",
 					current, position.retryBudgetUsed(current), machineDocument.MaxVisits,
-					position.visits[current], position.workAttempts[current]))
+					position.visits[current], position.workAttempts[current])))
 		}
 		id := visitID(current, position.attempts[current]+1)
 		instanceDir := filepath.Join(runDir, "steps", id)
