@@ -585,12 +585,24 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
 	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
-	outcome, err := execution.Run(context.Background(), execution.Options{
+	options := execution.Options{
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		StorageRoot: *storageRoot,
-	})
+	}
+	// One relaunch is the fallback for a refusal whose steer never reached a live
+	// session. The wait in reply.NextAssistantAnswer keeps the normal race out of
+	// this path; a session that is already gone gets one fresh instance, and the
+	// second stop stands.
+	var outcome *execution.Outcome
+	for attempt := 0; ; attempt++ {
+		outcome, err = execution.Run(context.Background(), options)
+		if err == nil || attempt > 0 || outcome == nil || !outcome.Retryable {
+			break
+		}
+		fmt.Fprintln(stderr, "the steered turn never arrived; relaunching the step once")
+	}
 	if outcome != nil {
 		fmt.Fprintf(stdout, "run %s\n", outcome.RunDir)
 		for _, step := range outcome.Steps {

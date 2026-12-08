@@ -355,3 +355,29 @@ func TestLastAssistantRefusesAStalledDeclarationWithItsEvidence(t *testing.T) {
 		}
 	}
 }
+
+// A refused answer remains the session's newest turn until the agent answers the
+// steer. Reading the newest turn again would return the refusal, so the re-ask
+// waits for a different turn identity.
+func TestNextAssistantWaitsForTheTurnAfterTheRefusal(t *testing.T) {
+	var calls atomic.Int64
+	handler := server(t, func(int) string {
+		if calls.Add(1) < 4 {
+			return `{"data":[{"id":"msg_refused","type":"assistant","finish":"stop","text":"prose without an object"}]}`
+		}
+		return `{"data":[{"id":"msg_answered","type":"assistant","finish":"stop","text":"{\"version\":1}"},` +
+			`{"id":"msg_refused","type":"assistant","finish":"stop","text":"prose without an object"}]}`
+	})
+	reader := &HTTP{URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	first, err := reader.LastAssistantAnswer(context.Background())
+	if err != nil || first.ID != "msg_refused" {
+		t.Fatalf("first answer: %+v %v", first, err)
+	}
+	second, err := reader.NextAssistantAnswer(context.Background(), first.ID)
+	if err != nil {
+		t.Fatalf("next answer: %v", err)
+	}
+	if second.ID != "msg_answered" || string(second.Text) != `{"version":1}` {
+		t.Fatalf("next answer = %+v", second)
+	}
+}

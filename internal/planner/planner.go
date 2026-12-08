@@ -184,6 +184,12 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err := validate(options); err != nil {
 		return nil, err
 	}
+	// The receipt is consumed later by the supervisor, whose working directory is
+	// not the operator's. Store the inputs it names as absolute paths so a
+	// relative --config/--machine/--report survives that hand-off.
+	options.ConfigPath = absoluteInput(options.ConfigPath)
+	options.MachinePath = absoluteInput(options.MachinePath)
+	options.Report = absoluteInput(options.Report)
 	if err := registry.Ensure(options.RegistryLeaf); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
@@ -623,6 +629,20 @@ func validate(options Options) error {
 		return fmt.Errorf("%w: timeouts cannot be negative", ErrPlanner)
 	}
 	return nil
+}
+
+// absoluteInput resolves one path the planning receipt records. An empty value
+// stays empty; an unresolvable relative value is left as given so the load that
+// follows reports the real error.
+func absoluteInput(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return value
+	}
+	absolute, err := filepath.Abs(value)
+	if err != nil {
+		return value
+	}
+	return absolute
 }
 
 func readBounded(path string) ([]byte, error) {
