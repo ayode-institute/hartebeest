@@ -649,6 +649,15 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	runDir := set.String("run", "", "path to the run directory")
+	stop := set.Bool("stop", false, "archive a stopped run before it is parked; requires the launch flags or the recorded launch")
+	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
+	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
+	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
+	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
+	report := set.String("report", "", "Blesbok's model-validation report (absolute; defaults to the plan's)")
+	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for the archive launch's ready file")
+	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed archivist turn")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -660,6 +669,32 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	absolute, err := filepath.Abs(*runDir)
 	if err != nil {
+		return err
+	}
+	if !*stop {
+		if err := execution.PublishArchive(absolute); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "archive published %s\n", absolute)
+		return nil
+	}
+	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
+		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
+	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	recorded, err := execution.RecordedLaunch(absolute)
+	if err != nil {
+		return err
+	}
+	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
+	options := execution.Options{
+		RoutePath: filepath.Join(absolute, "route.accepted.json"), AcceptEvidence: true,
+		Klipspringer: *klipspringerBinary, OpenCode: selection.openCode, Blesbok: selection.blesbok,
+		ProviderID: selection.provider, Report: selection.report,
+		ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, StorageRoot: *storageRoot,
+	}
+	if err := execution.ArchiveStoppedRun(context.Background(), options, absolute); err != nil {
 		return err
 	}
 	if err := execution.PublishArchive(absolute); err != nil {

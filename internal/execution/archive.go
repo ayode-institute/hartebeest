@@ -186,6 +186,46 @@ func suspendedArtifact(raw []byte, instanceDir string) string {
 	return ""
 }
 
+// ArchiveStoppedRun reconstructs the stop facts from a run journal and launches
+// the archivist. It is the backfill and repair path for a run that was stopped
+// before the archive-on-stop rule existed, or whose archivist launch did not
+// complete.
+func ArchiveStoppedRun(ctx context.Context, options Options, runDir string) error {
+	journal, err := OpenJournalRead(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		return err
+	}
+	entries := journal.Entries()
+	if len(entries) == 0 {
+		return fmt.Errorf("%w: the run has no journal", ErrExecution)
+	}
+	var stopped *Entry
+	steps := make([]StepResult, 0, len(entries))
+	for index := range entries {
+		entry := &entries[index]
+		switch entry.Outcome {
+		case "completed", "stopped":
+			steps = append(steps, StepResult{
+				StepID: entry.StepID, State: entry.State, Agent: entry.Agent,
+				From: entry.FromState, To: entry.ToState, Status: entry.Outcome,
+				Evidence: entry.Evidence, InstanceRunDir: entry.InstanceRunDir,
+			})
+			if entry.Outcome == "stopped" {
+				stopped = entry
+			}
+		}
+	}
+	if stopped == nil || entries[len(entries)-1].Outcome != "stopped" {
+		return fmt.Errorf("%w: the run is not stopped at its newest entry", ErrExecution)
+	}
+	outcome := &Outcome{
+		RunDir: runDir, RoutePath: filepath.Join(runDir, "route.accepted.json"),
+		JournalPath: filepath.Join(runDir, "journal.jsonl"),
+		Stopped:     stopped.StepID, Steps: steps,
+	}
+	return ArchiveStop(ctx, options, outcome)
+}
+
 // archiveStepID names the side archive without colliding with a route step.
 func archiveStepID(runDir, stopped string) string {
 	base := stopped + "-archive"
