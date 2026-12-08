@@ -160,3 +160,38 @@ func TestConvergencePolicyIsValidated(t *testing.T) {
 		})
 	}
 }
+
+// A state in a cycle that also has a path to a terminal still ends; a cycle is
+// not a dead end merely because the walk can revisit it.
+func TestAReachableCycleWithATerminalExitIsValid(t *testing.T) {
+	body := `{
+      "version": 1, "id": "cycle", "start": "reviewed",
+      "states": {
+        "reviewed": {"agents": ["router"], "next": ["fixing", "done"], "exit": ["reviewed.verdict"]},
+        "fixing":   {"agents": ["implementer"], "next": ["reviewed"], "exit": ["fixing.done"]},
+        "done":     {"agents": ["router"], "next": [], "exit": ["done.record"]}
+      },
+      "terminal": ["done"], "maxVisits": 6
+    }`
+	if _, err := Parse([]byte(body)); err != nil {
+		t.Fatalf("a cycle with a terminal exit was refused: %v", err)
+	}
+}
+
+// A cycle with no exit anywhere is still a dead end.
+func TestAnUnescapableCycleIsRefused(t *testing.T) {
+	body := `{
+      "version": 1, "id": "dead-cycle", "start": "start",
+      "states": {
+        "start":  {"agents": ["router"], "next": ["a", "done"], "exit": ["start.record"]},
+        "a":      {"agents": ["router"], "next": ["b"], "exit": ["a.record"]},
+        "b":      {"agents": ["router"], "next": ["a"], "exit": ["b.record"]},
+        "done":   {"agents": ["router"], "next": [], "exit": ["done.record"]}
+      },
+      "terminal": ["done"], "maxVisits": 6
+    }`
+	_, err := Parse([]byte(body))
+	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "cannot reach a terminal") {
+		t.Fatalf("an unescapable cycle = %v", err)
+	}
+}

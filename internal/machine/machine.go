@@ -370,33 +370,32 @@ func (m *Machine) reachableFromStart() error {
 }
 
 // reachesTerminal refuses a state that cannot end: a route that enters it could
-// never complete, and no amount of evidence would make it complete.
+// never complete, and no amount of evidence would make it complete. This is a
+// least fixed point, not a depth-first walk: a state in a cycle that also has a
+// path out to a terminal still reaches it, and a cycle is not itself a dead end.
 func (m *Machine) reachesTerminal() error {
-	terminals := map[string]bool{}
-	for _, name := range m.Terminal {
-		terminals[name] = true
-	}
 	reaches := map[string]bool{}
-	var walk func(string) bool
-	walk = func(name string) bool {
-		if terminals[name] {
-			return true
-		}
-		if value, done := reaches[name]; done {
-			return value
-		}
-		reaches[name] = false // cycle guard: a state in a cycle that cannot end does not end
-		for _, edge := range m.States[name].Next {
-			if walk(edge.To) {
-				reaches[name] = true
-				return true
+	for _, name := range m.Terminal {
+		reaches[name] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for name, state := range m.States {
+			if reaches[name] {
+				continue
+			}
+			for _, edge := range state.Next {
+				if reaches[edge.To] {
+					reaches[name] = true
+					changed = true
+					break
+				}
 			}
 		}
-		return false
 	}
 	var dead []string
 	for name := range m.States {
-		if !walk(name) {
+		if !reaches[name] {
 			dead = append(dead, name)
 		}
 	}
