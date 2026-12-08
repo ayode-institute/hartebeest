@@ -311,3 +311,33 @@ func fakeBinary(t *testing.T) string {
 	}
 	return path
 }
+
+// The planning receipt is consumed by the supervisor from a different working
+// directory. The relative inputs the CLI accepted must be recorded absolute.
+func TestPlanRecordsInputPathsAbsolute(t *testing.T) {
+	options := fixture(t, string(routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")))
+	if filepath.IsAbs(options.ConfigPath) || filepath.IsAbs(options.MachinePath) {
+		t.Skip("the fixture is already absolute")
+	}
+	outcome, err := Plan(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		ConfigPath  string `json:"configPath"`
+		MachinePath string `json:"machinePath"`
+	}
+	raw, err := os.ReadFile(filepath.Join(outcome.RunDir, "planning.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(record.ConfigPath) || !strings.HasSuffix(record.ConfigPath, filepath.Join("examples", "agents.json")) {
+		t.Fatalf("configPath = %q, want an absolute examples/agents.json", record.ConfigPath)
+	}
+	if !filepath.IsAbs(record.MachinePath) || !strings.HasSuffix(record.MachinePath, filepath.Join("examples", "machine.json")) {
+		t.Fatalf("machinePath = %q, want an absolute examples/machine.json", record.MachinePath)
+	}
+}
