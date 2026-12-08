@@ -929,6 +929,9 @@ func TestRunWritesAStoppedStateRow(t *testing.T) {
 	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != filepath.Clean(leaf) {
 		t.Fatalf("suspension target = %q, want the leaf %q", resolved, leaf)
 	}
+	if _, liveErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(liveErr) {
+		t.Fatalf("a stopped route kept its live link: %v", liveErr)
+	}
 }
 
 // A route that reaches a completion leaves one success mark, not a suspension.
@@ -949,6 +952,9 @@ func TestRunMarksASucceededTerminal(t *testing.T) {
 	}
 	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
 		t.Fatalf("a completed route is marked suspended: %v", linkErr)
+	}
+	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
+		t.Fatalf("a completed route kept its live link: %v", linkErr)
 	}
 }
 
@@ -1026,5 +1032,51 @@ func TestStopNamesTheStepThatStopped(t *testing.T) {
 	if entry.StepID != "pull-request-reviewed-1" || entry.State != "pull-request-reviewed" ||
 		entry.Agent != "agent-pr-reviewer" || entry.InstanceRunDir != "/tmp/instance" {
 		t.Fatalf("stop entry names the wrong phase: %+v", entry)
+	}
+}
+
+// The leaf is live for the duration of its step: the link exists while the agent
+// answers and is gone when the step ends.
+func TestRunMarksTheLeafLiveWhileItsStepRuns(t *testing.T) {
+	replies := []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		`{"version":1,"step":"implemented-1","evidence":[]}`,
+	}
+	fixture := newFixture(t, replies)
+	runDir := filepath.Dir(fixture.planning)
+	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
+	fixture.server.Close()
+	var calls atomic.Int64
+	var sawLive atomic.Bool
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		index := int(calls.Add(1)) - 1
+		if index >= len(replies) {
+			index = len(replies) - 1
+		}
+		if index == 0 {
+			link := filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))
+			if target, err := os.Readlink(link); err == nil && filepath.Clean(filepath.Join(filepath.Dir(link), target)) == filepath.Clean(leaf) {
+				sawLive.Store(true)
+			}
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"id": "msg_1", "type": "assistant", "text": replies[index], "finish": "stop",
+				"time": map[string]any{"completed": 1.0},
+			}},
+			"cursor": map[string]any{"next": nil},
+		})
+	}))
+	t.Cleanup(fixture.server.Close)
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err == nil || outcome.Stopped != "implemented-1" {
+		t.Fatalf("outcome = %+v err = %v", outcome, err)
+	}
+	if !sawLive.Load() {
+		t.Fatal("the leaf was not live while its step ran")
+	}
+	if _, liveErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(liveErr) {
+		t.Fatalf("the live link survived the stop: %v", liveErr)
 	}
 }

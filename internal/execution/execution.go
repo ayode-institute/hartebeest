@@ -468,6 +468,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			InstanceRunDir: instanceDir,
 		})
+		// The run writer owns the board's live link: the leaf is live from the
+		// moment its step is launched until the step ends. The agent log's own
+		// claim is an internal lock and cannot overwrite this.
+		markLive(planning, leaf)
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
 			stopWatch()
@@ -537,6 +541,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge)
 		}
 		stopWatch()
+		// The agent has produced its answer; the instance is no longer live even
+		// while the harness drains it, so the live link cannot outlive the stop
+		// row the agent log writes on its way out.
+		clearLive(planning, leaf)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)
 		cancel()
