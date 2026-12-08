@@ -279,6 +279,41 @@ func TestRunReachesTheExhaustionTerminalPastAClosedEdge(t *testing.T) {
 	}
 }
 
+// A stop the bound causes is the machine's, not the work's: it must not spend
+// the budget it reports, or every resume after the first digs the same hole
+// deeper and the run can never be recovered.
+func TestBudgetStopDoesNotSpendTheBudget(t *testing.T) {
+	var document map[string]any
+	if err := json.Unmarshal(mustRead(t, "../../examples/machine.json"), &document); err != nil {
+		t.Fatal(err)
+	}
+	document["maxVisits"] = 1
+	document["onExhausted"] = "abandoned"
+	bounded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := newFixtureWithMachine(t, []string{`{"version":1,"step":"selected-1","evidence":[]}`}, "", string(bounded))
+	if outcome, runErr := Run(context.Background(), fixture.options(fixture.planning)); runErr == nil || outcome.Stopped != "selected-1" {
+		t.Fatalf("the work stop was not recorded: %v", runErr)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		outcome, runErr := Run(context.Background(), fixture.options(fixture.planning))
+		if runErr == nil || !strings.Contains(runErr.Error(), "has used 1 of its 1 visits") {
+			t.Fatalf("resume %d: the exhausted budget did not stop: %v", attempt+1, runErr)
+		}
+		journal, journalErr := OpenJournalRead(filepath.Join(outcome.RunDir, "journal.jsonl"))
+		if journalErr != nil {
+			t.Fatal(journalErr)
+		}
+		entries := journal.Entries()
+		last := entries[len(entries)-1]
+		if last.Outcome != "stopped" || last.Failure != "infrastructure" {
+			t.Fatalf("resume %d: a bound stop was charged to the work: %+v", attempt+1, last)
+		}
+	}
+}
+
 func TestHandoffAcceptsAnArtifactOutsideTheRunAndCheckout(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "plan.md")
 	if err := os.WriteFile(outside, []byte("plan"), 0600); err != nil {
