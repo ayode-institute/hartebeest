@@ -351,10 +351,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return outcome, err
 	}
 	outcome.Steps = replayed
-	// A resume is the operator acting on the issue: the previous run's finished
-	// mark — succeeded or suspended — is the result being acknowledged, so both
-	// are cleared before the walk continues. A stop records a new one.
-	if leaf, _, found, leafErr := recordedLeafTarget(runDir, planning); leafErr == nil && found {
+	// A resume or a new run is the operator acting on the issue: the previous
+	// run's finished mark — succeeded or suspended — is the result being
+	// acknowledged, so both are cleared before the walk continues. Resolve the
+	// address the same way the launch does: a fresh route has no leaf record yet,
+	// and its planning issue is still the address that carries the old mark.
+	if leaf, _, leafErr := resolveLeaf(planning, runDir, ""); leafErr == nil && leaf != "" {
 		clearFinished(planning, leaf)
 	}
 	// A completed visit carries the selection that makes the run addressable. If
