@@ -53,6 +53,52 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 	}
 }
 
+// A storage-v2 launch names the issue state and log directories; a legacy
+// launch keeps exactly the old envelope, so an older Klipspringer still accepts
+// it.
+func TestEncodeCarriesStorageDirectoriesOnlyWhenStorageIsUsed(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{
+		Binary:           "klipspringer",
+		ConfigPath:       filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "steps", "planning-1", "klipspringer"),
+		SassabyRoot:      filepath.Join(directory, "mount"),
+		Cwd:              directory,
+		ReadyFile:        filepath.Join(directory, "ready.json"),
+		StorageRoot:      directory,
+		StateDir:         filepath.Join(directory, "state"),
+		LogDir:           filepath.Join(directory, "telemetry"),
+	}
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Options["storage-root"] != directory ||
+		envelope.Options["state-dir"] != filepath.Join(directory, "state") ||
+		envelope.Options["log-dir"] != filepath.Join(directory, "telemetry") {
+		t.Fatalf("storage options = %v", envelope.Options)
+	}
+	options.StorageRoot, options.StateDir, options.LogDir = "", "", ""
+	encoded, err = Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope = Envelope{}
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"storage-root", "state-dir", "log-dir"} {
+		if _, ok := envelope.Options[key]; ok {
+			t.Fatalf("a legacy envelope carries %q: %v", key, envelope.Options)
+		}
+	}
+}
+
 func TestEncodeRequiresAnAddressWithARegistryLeaf(t *testing.T) {
 	directory := t.TempDir()
 	options := Options{

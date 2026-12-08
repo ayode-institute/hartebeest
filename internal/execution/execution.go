@@ -59,6 +59,11 @@ type Options struct {
 	Password string
 	Report   string
 
+	// StorageRoot is the storage-v2 root. A plan that froze its storage
+	// geometry carries it; the flag lets an older run be resumed against a
+	// root and is refused when it disagrees with the plan's.
+	StorageRoot string
+
 	// AcceptEvidence is the operator's acceptance at invocation: every step's
 	// evidence is checked mechanically, and the operator has authorized the
 	// route to advance on it. There is no implicit mode.
@@ -92,13 +97,19 @@ type Outcome struct {
 	Steps       []StepResult
 	Stopped     string
 	Terminal    string
+
+	storage *runStorage
 }
 
 // Report is the read-only view `status` prints.
 type Report struct {
-	RunID   string
-	Route   *route.Route
-	Entries []Entry
+	RunID    string
+	Route    *route.Route
+	Entries  []Entry
+	IssueDir string
+	// State is the last @state row: the current route state/result. It is nil
+	// when the run has not selected an issue or has no row yet.
+	State *StateRow
 }
 
 type planningRecord struct {
@@ -108,6 +119,14 @@ type planningRecord struct {
 	MachinePath        string `json:"machinePath"`
 	Cwd                string `json:"cwd"`
 	StateRoot          string `json:"stateRoot"`
+	StorageRoot        string `json:"storageRoot,omitempty"`
+	IssueDir           string `json:"issueDir,omitempty"`
+	LogDir             string `json:"logDir,omitempty"`
+	PlanDir            string `json:"planDir,omitempty"`
+	EvidenceDir        string `json:"evidenceDir,omitempty"`
+	StateDir           string `json:"stateDir,omitempty"`
+	Project            string `json:"project,omitempty"`
+	Issue              int    `json:"issue,omitempty"`
 	SassabyRoot        string `json:"sassabyRoot"`
 	Report             string `json:"report,omitempty"`
 	RegistryRoot       string `json:"registryRoot,omitempty"`
@@ -302,11 +321,26 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		now = time.Now
 	}
 	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path()}
+	store, err := resolveRunStorage(planning, runDir, options.StorageRoot)
+	if err != nil {
+		return outcome, err
+	}
+	if store.enabled() {
+		if err := store.ensure(); err != nil {
+			return outcome, err
+		}
+		store.mirrorPlan(runDir)
+	}
+	outcome.storage = store
 	position, current, replayed, err := replay(machineDocument, accepted, journal.Entries())
 	if err != nil {
 		return outcome, err
 	}
 	outcome.Steps = replayed
+	// The journal is authoritative, so any @state row it implies but the leaf
+	// does not hold is filled in before the walk continues. A registry that
+	// cannot be written is logged, never a reason to refuse the local record.
+	reconcileState(planning, runDir, journal.Entries(), machineDocument, now)
 	for current != "" {
 		if ctx.Err() != nil {
 			return outcome, ctx.Err()
@@ -368,7 +402,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
-			ConfigPath:       filepath.Join(runDir, "agents.projection.json"),
+			ConfigPath:       frozenPath(runDir, "agents.projection.json"),
 			InstructionsPath: packet.ManifestPath(),
 			StateRoot:        filepath.Join(instanceDir, "klipspringer"),
 			SassabyRoot:      planning.SassabyRoot,
@@ -385,6 +419,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
 			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 			ReadyTimeout:     options.ReadyTimeout,
+		}
+		if store.enabled() {
+			launch.StorageRoot = store.paths.Root
+			launch.StateDir = store.paths.StateDir
+			launch.LogDir = store.telemetryDir()
 		}
 		envelope, err := klipspringer.Encode(launch)
 		if err != nil {
@@ -546,7 +585,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// its artifacts now exist, so the leaf can be computed once and every later
 		// spawn receives it. A refusal here fails closed, before another instance
 		// starts, because a run whose record has no address is not deliverable.
-		if _, _, err := resolveLeaf(planning, runDir, instanceDir); err != nil {
+		leaf, issueRef, err = resolveLeaf(planning, runDir, instanceDir)
+		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		position.visits[current]++
@@ -558,6 +598,17 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			Status: "completed", Evidence: records, InstanceRunDir: instanceDir,
 		})
 		if machineDocument.IsTerminal(current) {
+			// The journal holds the completion; @state now records the terminal
+			// row, whose `to` names the terminal the walk ended in.
+			appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
+				current, current, "", "state is terminal", records,
+				now().Sub(instanceStarted).Milliseconds(), true, now)
+			store.recordStep(id, records)
+			store.writeVerdict(Verdict{
+				Run: planning.RunID, Issue: issueRef, Terminal: true,
+				State: current, Step: id, Agent: step.Agent,
+				Outcome: "completed", Evidence: evidencePaths(records),
+			})
 			outcome.Terminal = current
 			current = ""
 			break
@@ -576,6 +627,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
 		}
+		detail := stateReason(decision, reason)
+		if next != decision.To {
+			detail = reason
+		}
+		appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
+			current, next, decision.Value, detail, records,
+			now().Sub(instanceStarted).Milliseconds(), false, now)
+		store.recordStep(id, records)
 		current = next
 	}
 	return outcome, nil
@@ -615,6 +674,23 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
 	}
+	// @state and the evidence mirror follow the journal commit. Neither can fail
+	// the stop: the local record is the authority and the phrase the operator
+	// reads was already decided here.
+	appendStoppedState(planning, outcome.RunDir, where, instanceDir, now)
+	if outcome.storage.enabled() {
+		verdict := Verdict{
+			Run: planning.RunID, Terminal: false,
+			State: where.State, Step: where.StepID, Agent: where.Agent,
+			Outcome: "stopped", Reason: where.Reason,
+			Evidence: evidencePaths(where.Evidence),
+		}
+		if _, ref, found, err := recordedLeafTarget(outcome.RunDir, planning); err == nil && found {
+			verdict.Issue = ref
+		}
+		outcome.storage.recordStep(where.StepID, where.Evidence)
+		outcome.storage.writeVerdict(verdict)
+	}
 	outcome.Stopped = where.StepID
 	if outcome.Stopped == "" {
 		outcome.Stopped = where.State
@@ -622,8 +698,10 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	return outcome, fmt.Errorf("%w: state %s stopped: %v", ErrExecution, where.State, cause)
 }
 
-// Status reads the route and journal of one run without changing either.
-func Status(runDir string) (*Report, error) {
+// Status reads the route and journal of one run. The journal is never changed;
+// the one write it may make is the @state reconciliation the contract requires:
+// rows the journal implies but the leaf is missing are appended.
+func Status(runDir string, storageRoot ...string) (*Report, error) {
 	directory, err := filepath.Abs(runDir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
@@ -632,15 +710,49 @@ func Status(runDir string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _, accepted, err := loadPlan(directory, filepath.Join(directory, "route.accepted.json"), planning)
+	override := ""
+	if len(storageRoot) > 0 {
+		override = storageRoot[0]
+	}
+	store, err := resolveRunStorage(planning, directory, override)
 	if err != nil {
 		return nil, err
 	}
-	journal, err := OpenJournalRead(filepath.Join(directory, "journal.jsonl"))
+	if store.enabled() {
+		if err := store.ensure(); err != nil {
+			warnState("status directories: %v", err)
+		} else {
+			store.mirrorPlan(directory)
+		}
+	}
+	_, machineDocument, accepted, err := loadPlan(directory, filepath.Join(directory, "route.accepted.json"), planning)
+	if err != nil {
+		return nil, err
+	}
+	journalPath := filepath.Join(directory, "journal.jsonl")
+	// Reconcile only when no live run holds the journal. A status against a
+	// live run must not race the run's own @state appends; it reads the record
+	// and leaves repair to the next status or resume after the writer stops.
+	held := journalWriterActive(journalPath)
+	journal, err := OpenJournalRead(journalPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
-	return &Report{RunID: planning.RunID, Route: accepted, Entries: journal.Entries()}, nil
+	if !held {
+		reconcileState(planning, directory, journal.Entries(), machineDocument, time.Now)
+	}
+	report := &Report{RunID: planning.RunID, Route: accepted, Entries: journal.Entries()}
+	if store.enabled() {
+		report.IssueDir = store.paths.IssueDir
+	}
+	if leaf, _, found, leafErr := recordedLeafTarget(directory, planning); leafErr == nil && found {
+		if row, rowErr := latestStateRow(leaf); rowErr != nil {
+			warnState("read latest row: %v", rowErr)
+		} else {
+			report.State = row
+		}
+	}
+	return report, nil
 }
 
 func loadPlanning(runDir string) (planningRecord, error) {
@@ -692,7 +804,7 @@ func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config
 	if err := verifyFrozen(data, "machine.json", machineBytes); err != nil {
 		return nil, nil, nil, err
 	}
-	prompt, err := os.ReadFile(filepath.Join(runDir, "prompt.txt"))
+	prompt, err := os.ReadFile(frozenPath(runDir, "prompt.txt"))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
@@ -718,9 +830,40 @@ func verifyFrozen(data manifest, name string, current []byte) error {
 	return fmt.Errorf("%w: the plan records no %s", ErrExecution, name)
 }
 
+// inputPath is where a frozen input's bytes live. A manifest written before the
+// path field existed records only the name at the run root.
+func inputPath(input inputRecord) string {
+	if input.Path != "" {
+		return input.Path
+	}
+	return input.Name
+}
+
 func defaultName(value, fallback string) string {
 	if value == "" {
 		return fallback
 	}
 	return value
+}
+
+// frozenPath resolves one frozen input's location. A storage-v2 plan files its
+// inputs under inputs/, and the manifest records that relative path; a legacy
+// plan filed them at the run root.
+func frozenPath(runDir, name string) string {
+	raw, err := os.ReadFile(filepath.Join(runDir, "inputs.json"))
+	if err == nil {
+		var data manifest
+		if json.Unmarshal(raw, &data) == nil {
+			for _, input := range data.Inputs {
+				if input.Name != name {
+					continue
+				}
+				if input.Path != "" {
+					return filepath.Join(runDir, input.Path)
+				}
+				break
+			}
+		}
+	}
+	return filepath.Join(runDir, name)
 }

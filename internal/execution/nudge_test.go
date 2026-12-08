@@ -62,10 +62,10 @@ func (s *nudgeSession) handler() http.Handler {
 	})
 }
 
-func startNudge(t *testing.T, session *nudgeSession, interval time.Duration, turns, limit int) (string, func(), *Journal) {
+func startNudge(t *testing.T, session *nudgeSession, interval time.Duration, turns, limit int, spacing time.Duration) (string, func(), *Journal) {
 	t.Helper()
 	previousInterval, previousTurns, previousLimit, previousSpacing := nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing
-	nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = interval, turns, limit, 0
+	nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = interval, turns, limit, spacing
 	t.Cleanup(func() {
 		nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = previousInterval, previousTurns, previousLimit, previousSpacing
 	})
@@ -107,7 +107,7 @@ func waitForNudge(t *testing.T, journal *Journal, want int) []Entry {
 // once, at a turn boundary.
 func TestNudgeAsksForACheckpointAfterTheBudget(t *testing.T) {
 	session := &nudgeSession{counts: []int{3, 6, 6, 6}}
-	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 3)
+	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 3, 0)
 	defer stop()
 
 	steers := waitForNudge(t, journal, 1)
@@ -130,7 +130,7 @@ func TestNudgeAsksForACheckpointAfterTheBudget(t *testing.T) {
 // budget was honoured, so the nudge must read it rather than the turn count.
 func TestNudgeStaysSilentWhenACheckpointAppears(t *testing.T) {
 	session := &nudgeSession{counts: []int{3}}
-	_, stop, journal := startNudge(t, session, 60*time.Millisecond, 3, 3)
+	_, stop, journal := startNudge(t, session, 60*time.Millisecond, 3, 3, 0)
 	defer stop()
 
 	// The instance settles first, then it checkpoints, then its turns grow. The
@@ -158,7 +158,7 @@ func TestNudgeStaysSilentWhenACheckpointAppears(t *testing.T) {
 // because a harness that nags is a harness whose messages are ignored.
 func TestNudgeStopsAtTheLimit(t *testing.T) {
 	session := &nudgeSession{counts: []int{0, 3, 6, 9, 12, 15, 18}}
-	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 2)
+	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 2, 0)
 	defer stop()
 
 	time.Sleep(400 * time.Millisecond)
@@ -178,9 +178,8 @@ func TestNudgeStopsAtTheLimit(t *testing.T) {
 // minutes and left the rest of the visit with no intervention to make.
 func TestNudgeRespectsTheSpacingBetweenNudges(t *testing.T) {
 	session := &nudgeSession{counts: []int{0, 3, 6, 9, 12, 15, 18, 21, 24}}
-	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 3)
+	_, stop, journal := startNudge(t, session, 20*time.Millisecond, 3, 3, 5*time.Second)
 	defer stop()
-	nudgeSpacing = 5 * time.Second
 
 	time.Sleep(900 * time.Millisecond)
 	steers := 0

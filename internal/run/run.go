@@ -77,6 +77,21 @@ func Create(stateRoot, target string) (*Dir, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: state root: %v", ErrRun, err)
 	}
+	directory, err := CreateIn(filepath.Join(state, "runs"), target)
+	if directory != nil {
+		directory.state = state
+	}
+	return directory, err
+}
+
+// CreateIn allocates a new run directory directly under parent. It is the
+// storage-v2 allocator: the parent is <issue>/logs, so the run's raw directory
+// is <issue>/logs/<run-id>.
+func CreateIn(parent, target string) (*Dir, error) {
+	base, err := filepath.Abs(parent)
+	if err != nil {
+		return nil, fmt.Errorf("%w: run parent: %v", ErrRun, err)
+	}
 	checkout, err := filepath.Abs(target)
 	if err != nil {
 		return nil, fmt.Errorf("%w: cwd: %v", ErrRun, err)
@@ -85,19 +100,19 @@ func Create(stateRoot, target string) (*Dir, error) {
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("%w: cwd is not an existing directory", ErrRun)
 	}
-	if rel, err := filepath.Rel(checkout, state); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("%w: state root %s is inside the target checkout %s", ErrRun, state, checkout)
+	if rel, err := filepath.Rel(checkout, base); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("%w: run parent %s is inside the target checkout %s", ErrRun, base, checkout)
 	}
-	if err := os.MkdirAll(filepath.Join(state, "runs"), 0700); err != nil {
+	if err := os.MkdirAll(base, 0700); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRun, err)
 	}
 	now := time.Now().UTC()
 	id := now.Format("20060102T150405Z") + "-" + randomToken(8)
-	path := filepath.Join(state, "runs", id)
+	path := filepath.Join(base, id)
 	if err := os.Mkdir(path, 0700); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRun, err)
 	}
-	return &Dir{path: path, id: id, state: state, target: checkout, created: now}, nil
+	return &Dir{path: path, id: id, state: base, target: checkout, created: now}, nil
 }
 
 func randomToken(bytes int) string {
@@ -117,6 +132,20 @@ func (d *Dir) ID() string { return d.id }
 // Write records one artifact under name and returns its digest. The write is
 // atomic and private; a failed write leaves no partial file behind.
 func (d *Dir) Write(name string, data []byte) (Input, error) {
+	return d.write("", name, data)
+}
+
+// WriteIn records one artifact under a subdirectory of the run, such as the
+// storage-v2 inputs snapshot. The manifest records the relative path so a later
+// reader can find the bytes without knowing where the plan filed them.
+func (d *Dir) WriteIn(subdirectory, name string, data []byte) (Input, error) {
+	if !artifactName.MatchString(subdirectory) || subdirectory == ".." || strings.ContainsRune(subdirectory, filepath.Separator) {
+		return Input{}, fmt.Errorf("%w: invalid artifact directory %q", ErrRun, subdirectory)
+	}
+	return d.write(subdirectory, name, data)
+}
+
+func (d *Dir) write(subdirectory, name string, data []byte) (Input, error) {
 	if !artifactName.MatchString(name) || name == ".." {
 		return Input{}, fmt.Errorf("%w: invalid artifact name %q", ErrRun, name)
 	}
@@ -125,7 +154,16 @@ func (d *Dir) Write(name string, data []byte) (Input, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	temporary := filepath.Join(d.path, ".tmp-"+randomToken(8))
+	directory := d.path
+	relative := name
+	if subdirectory != "" {
+		directory = filepath.Join(d.path, subdirectory)
+		relative = filepath.Join(subdirectory, name)
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			return Input{}, fmt.Errorf("%w: %v", ErrRun, err)
+		}
+	}
+	temporary := filepath.Join(directory, ".tmp-"+randomToken(8))
 	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return Input{}, fmt.Errorf("%w: %v", ErrRun, err)
@@ -137,13 +175,13 @@ func (d *Dir) Write(name string, data []byte) (Input, error) {
 		os.Remove(temporary)
 		return Input{}, fmt.Errorf("%w: %v", ErrRun, err)
 	}
-	if err := os.Rename(temporary, filepath.Join(d.path, name)); err != nil {
+	if err := os.Rename(temporary, filepath.Join(directory, name)); err != nil {
 		os.Remove(temporary)
 		return Input{}, fmt.Errorf("%w: %v", ErrRun, err)
 	}
-	syncDir(d.path)
+	syncDir(directory)
 	sum := sha256.Sum256(data)
-	record := Input{Name: name, Path: name, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data))}
+	record := Input{Name: name, Path: relative, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data))}
 	d.inputs = append(d.inputs, record)
 	return record, nil
 }
@@ -172,7 +210,11 @@ func (d *Dir) Read(name string) ([]byte, error) {
 	if recorded == nil {
 		return nil, fmt.Errorf("%w: %s is not a recorded artifact", ErrRun, name)
 	}
-	data, err := os.ReadFile(filepath.Join(d.path, name))
+	path := recorded.Path
+	if path == "" {
+		path = recorded.Name
+	}
+	data, err := os.ReadFile(filepath.Join(d.path, path))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRun, err)
 	}

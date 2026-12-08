@@ -109,6 +109,18 @@ func project(raw string) (string, error) {
 	return name, nil
 }
 
+// ProjectName returns the sanitized project name the address uses for a
+// repository. The owner is dropped: a leaf is addressed by the repository's
+// final component only. The storage layout names the same project, so both
+// derive it from this one function.
+func ProjectName(repository string) (string, error) {
+	name := strings.TrimSpace(repository)
+	if index := strings.LastIndexByte(name, '/'); index >= 0 {
+		name = name[index+1:]
+	}
+	return project(name)
+}
+
 // Address returns the leaf relative to a registry root:
 //
 //	<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>

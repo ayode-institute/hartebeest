@@ -58,19 +58,21 @@ usage:
             --route P [--config P] [--special-agent NAME] [--prompt TEXT]
   hartebeest plan --config PATH            plan one route and record the evidence
             --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR [--registry-root DIR]
+            [--storage-root DIR] (absolute; the fleet uses ~/eland)
             --planning-issue PROJECT#N (the issue whose leaf receives the planner's logs)
             --prompt TEXT [--context PATH] [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
             [--report PATH]
   hartebeest run --route PATH              execute an accepted route, one instance per step,
             --accept evidence                launching the programs the plan recorded
-            [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
+            [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
   hartebeest resume --run DIR              continue a run at its first incomplete step,
             --accept evidence                launching the programs the plan recorded
-            [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
+            [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
   hartebeest status --run DIR              print a run's route and journal
+            [--storage-root DIR]             (reconcile the issue leaf's @state rows)
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
                    [--interrupt]           interrupt the current turn and deliver immediately
                    [--klipspringer PATH]
@@ -429,6 +431,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	cwd := set.String("cwd", "", "the checkout the planner works against")
 	stateRoot := set.String("state-root", "", "the durable state root; it must lie outside the checkout")
 	sassabyRoot := set.String("sassaby-root", "", "a mounted Sassaby filesystem for the launch's evidence")
+	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
 	registryRoot := set.String("registry-root", "", "the per-issue record registry this run writes into (default $XDG_STATE_HOME/registry)")
 	planningIssue := set.String("planning-issue", "", "the issue whose leaf receives the planner's agent log: owner/repository#number (required)")
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
@@ -454,6 +457,9 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("%w: %s is required", errUsage, name)
 		}
+	}
+	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
+		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
 	}
 	contextText := ""
 	if strings.TrimSpace(*contextPath) != "" {
@@ -483,7 +489,8 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
-		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
+		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, StorageRoot: *storageRoot,
+		RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
 		Prompt: *prompt, Context: contextText,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
@@ -535,6 +542,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	routePath := set.String("route", "", "path to the accepted route (run)")
 	runDir := set.String("run", "", "path to the run directory (resume)")
 	accept := set.String("accept", "", "the operator's acceptance: evidence")
+	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
 	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
 	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
@@ -551,6 +559,9 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	if *accept != "evidence" {
 		return fmt.Errorf("%w: --accept evidence is required", errUsage)
+	}
+	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
+		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
@@ -578,6 +589,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+		StorageRoot: *storageRoot,
 	})
 	if outcome != nil {
 		fmt.Fprintf(stdout, "run %s\n", outcome.RunDir)
@@ -604,6 +616,7 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	runDir := set.String("run", "", "path to the run directory")
+	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -613,11 +626,17 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*runDir) == "" {
 		return fmt.Errorf("%w: --run is required", errUsage)
 	}
-	report, err := execution.Status(*runDir)
+	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
+		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
+	}
+	report, err := execution.Status(*runDir, *storageRoot)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "run %s states %d entry %s\n", report.RunID, len(report.Route.Steps), report.Route.Entry)
+	if report.IssueDir != "" {
+		fmt.Fprintf(stdout, "storage %s\n", report.IssueDir)
+	}
 	seen := map[string]int{}
 	for _, entry := range report.Entries {
 		if entry.Outcome != "routed" {
@@ -636,6 +655,10 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 		if seen[name] == 0 {
 			fmt.Fprintf(stdout, "  [%s] %s pending\n", name, report.Route.Steps[name].Agent)
 		}
+	}
+	if report.State != nil {
+		fmt.Fprintf(stdout, "state %d %s -> %s %s terminal=%t\n",
+			report.State.Seq, report.State.From, report.State.To, report.State.Outcome, report.State.Terminal)
 	}
 	return nil
 }

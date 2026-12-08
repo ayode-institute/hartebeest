@@ -378,6 +378,7 @@ hartebeest plan \
   --machine /path/to/issue-delivery.json \
   --cwd /path/to/checkout \
   --state-root ~/.local/state/hartebeest \
+  --storage-root ~/eland \
   --sassaby-root ~/.local/state/hartebeest/sassaby \
   --planning-issue owner/project#42 \
   --prompt "Resolve issue #42 from repo"
@@ -407,6 +408,13 @@ serves, or one umbrella issue when the plan covers several.
    `planner-refused`, never interpreted as a route.
 8. Print the accepted route as a compact step list; write `route.accepted.json` and
    the planning evidence into the run directory.
+
+With `--storage-root`, the run directory is
+`<root>/<leaf-project>/<issue>/logs/<run-id>`, the frozen inputs are written
+beneath its `inputs/` directory, and the accepted plan is mirrored into
+`<root>/<leaf-project>/<issue>/plans/<run-id>`. Canonical configuration stays in
+the repository/worktree; the snapshot is evidence, not a second configuration
+root. Without the flag the legacy `<state-root>/runs/<run-id>` layout is kept.
 
 ## 9. D4 — how the planner's answer is obtained (open)
 
@@ -446,6 +454,13 @@ journal is append-only and hash-chained.
   own condition; the router never re-routes around it.
 - Every visit and every routing decision is journaled, with the guard that fired,
   so the walk can be read back: `triaged -> planned (issue.selected.selected equals true)`.
+- After each completed or stopped visit the local journal commit is followed by
+  one append-only `@state` row on the issue leaf. The row names the transition
+  (`from`/`to`), the decision and its evidence, and sets `terminal: true` on the
+  row that ends the route; a stopped visit writes `from == to` with
+  `outcome: "stopped"`. A Sassaby append that fails is logged and skipped, and
+  `status`/`resume` reconcile missing rows from the journal, which stays
+  authoritative.
 - `resume` **replays** the journal: each completed entry re-selects its edge from
   its own recorded evidence, which puts the walk back where it stopped. A stopped
   visit is retried with a fresh instance.

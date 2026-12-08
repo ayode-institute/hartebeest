@@ -117,7 +117,7 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 	}
 	launch := klipspringer.Options{
 		Binary:           defaultName(options.Klipspringer, "klipspringer"),
-		ConfigPath:       filepath.Join(runDir, "agents.projection.json"),
+		ConfigPath:       frozenPath(runDir, "agents.projection.json"),
 		InstructionsPath: packet.ManifestPath(),
 		StateRoot:        filepath.Join(directory, "klipspringer"),
 		SassabyRoot:      planning.SassabyRoot,
@@ -135,6 +135,15 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		LogPath:          filepath.Join(directory, "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
+	}
+	if strings.TrimSpace(planning.StorageRoot) != "" {
+		stateDir := planning.StateDir
+		if stateDir == "" && planning.IssueDir != "" {
+			stateDir = filepath.Join(planning.IssueDir, "state")
+		}
+		launch.StorageRoot = planning.StorageRoot
+		launch.StateDir = stateDir
+		launch.LogDir = filepath.Join(runDir, "telemetry")
 	}
 	// The envelope is the launch: Klipspringer consumes a document, not arguments, so
 	// the file has to exist before it is named. Writing the prompt and handing over a
