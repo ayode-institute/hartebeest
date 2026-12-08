@@ -63,8 +63,10 @@ func recordedLeaf(runDir string) (leafRecord, bool, error) {
 // to every writer afterwards. A writer that computed its own address would be a
 // second implementation of the same pure function, and two implementations disagree
 // silently. Absence is not yet an error: before the plan has selected an issue there
-// is nothing to address. A selection that names zero issues, or more than one, is a
-// refusal — the plan's precondition, not a warning.
+// is nothing to address. A selection that names no issue, or a set of several that
+// selects none, is a refusal — the plan's precondition, not a warning. A single
+// named issue is addressed whether or not the dispatcher selected it: its abandon
+// row belongs in that issue's leaf.
 func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, string, error) {
 	record, found, err := recordedLeaf(runDir)
 	if err != nil {

@@ -197,15 +197,26 @@ func Ensure(path string) error {
 	return nil
 }
 
+// SelectionIssue is one issue the plan declared, and whether the step selected it.
+type SelectionIssue struct {
+	Number   int  `json:"number"`
+	Selected bool `json:"selected"`
+}
+
 // Selection is the part of an issue-selection artifact this package reads. The
 // plan declares its issue set, and the launcher — not a writer — turns it into one
 // leaf.
+//
+// Two shapes are in circulation. The canonical one names the set in `issues`; a
+// single-issue decision is also reported flat, as `issue` beside the `selected`
+// verdict the state machine's edge reads. Nothing declares the set's encoding to
+// the agent, so both name the same fact and both are read. When `issues` is
+// present it decides; the flat fields are only the single-issue form.
 type Selection struct {
-	Repository string `json:"repository"`
-	Issues     []struct {
-		Number   int  `json:"number"`
-		Selected bool `json:"selected"`
-	} `json:"issues"`
+	Repository string           `json:"repository"`
+	Issues     []SelectionIssue `json:"issues"`
+	Issue      int              `json:"issue"`
+	Selected   bool             `json:"selected"`
 }
 
 // SelectedIssue is the one issue a selection names: the canonical repository
@@ -217,10 +228,13 @@ type SelectedIssue struct {
 	Number     int
 }
 
-// ReadSelection parses an issue-selection artifact and returns the one issue it
-// selects. Zero issues and more than one are both refusals: work that spans
-// issues is a single instance serving a single umbrella issue, and the remedy is
-// named so the caller can say it.
+// ReadSelection parses an issue-selection artifact and returns the one issue the
+// run serves. The artifact names the plan's issue set; the dispatcher's `selected`
+// verdict is the machine's to route on, not this reader's to interpret. Exactly one
+// named issue is the address. More than one selected, or a set of several that
+// selects none, is a refusal: one instance serves one issue, and the remedy is a
+// single umbrella issue. A set of one that selects none still has an address — the
+// run is that issue's, and its abandoned row belongs in that issue's leaf.
 func ReadSelection(path string) (SelectedIssue, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -238,31 +252,52 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	if index := strings.LastIndex(repository, "/"); index >= 0 {
 		name = repository[index+1:]
 	}
-	selected := []int{}
-	for _, issue := range selection.Issues {
+	issues := selection.Issues
+	if len(issues) == 0 && selection.Issue > 0 {
+		// A single-issue decision may be reported flat: the dispatcher names
+		// `issue` beside the `selected` verdict the state machine's edge reads.
+		// One issue named is the same set of one. When the set form is present
+		// it decides, so an artifact that carries both is read by `issues`.
+		issues = []SelectionIssue{{Number: selection.Issue, Selected: selection.Selected}}
+	}
+	chosen := make([]int, 0, len(issues))
+	selected := make([]int, 0, len(issues))
+	for _, issue := range issues {
+		chosen = append(chosen, issue.Number)
 		if issue.Selected {
 			selected = append(selected, issue.Number)
 		}
 	}
-	switch len(selected) {
-	case 1:
-		normalized, err := project(name)
-		if err != nil {
-			return SelectedIssue{}, err
-		}
-		if _, err := Address(normalized, selected[0]); err != nil {
-			return SelectedIssue{}, err
-		}
-		return SelectedIssue{Repository: repository, Project: normalized, Number: selected[0]}, nil
-	case 0:
-		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects no issue; nothing launches without an issue", ErrAddress, path)
+	var number int
+	switch {
+	case len(selected) > 1:
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects %s; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, issueList(selected))
+	case len(selected) == 1:
+		number = selected[0]
+	case len(chosen) == 1:
+		number = chosen[0]
+	case len(chosen) == 0:
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s names no issue; nothing launches without an issue", ErrAddress, path)
 	default:
-		numbers := make([]string, 0, len(selected))
-		for _, number := range selected {
-			numbers = append(numbers, fmt.Sprintf("#%d", number))
-		}
-		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s selects %s; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, strings.Join(numbers, ", "))
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s names %s and selects none; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, issueList(chosen))
 	}
+	normalized, err := project(name)
+	if err != nil {
+		return SelectedIssue{}, err
+	}
+	if _, err := Address(normalized, number); err != nil {
+		return SelectedIssue{}, err
+	}
+	return SelectedIssue{Repository: repository, Project: normalized, Number: number}, nil
+}
+
+// issueList renders numbers as the `#1, #2` form a refusal names them in.
+func issueList(numbers []int) string {
+	parts := make([]string, 0, len(numbers))
+	for _, number := range numbers {
+		parts = append(parts, fmt.Sprintf("#%d", number))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Ref is the canonical `owner/repository#number` form every row names.

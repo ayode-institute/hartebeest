@@ -114,3 +114,45 @@ func TestResolveLeafRefusesTwoIssues(t *testing.T) {
 		t.Fatalf("the refusal does not name the remedy: %v", err)
 	}
 }
+
+// The dispatcher reports a single-issue decision flat, naming `issue` beside the
+// `selected` verdict. That is the same set of one, and the run must be addressed
+// from it: the step that wrote it has completed, so a refusal here stops the run
+// after the decision.
+func TestResolveLeafReadsTheFlatSingleIssueForm(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	writeSelection(t, instanceDir,
+		`{"selected":true,"issue":1,"repository":"ayode-institute/blesbok","verdict":"selected","reason":"ready"}`)
+	leaf, ref, err := resolveLeaf(planning, runDir, instanceDir)
+	if err != nil {
+		t.Fatalf("the flat single-issue selection was refused: %v", err)
+	}
+	if ref != "ayode-institute/blesbok#1" {
+		t.Fatalf("ref = %q, want ayode-institute/blesbok#1", ref)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, leafFile)); err != nil {
+		t.Fatalf("the leaf record was not written: %v", err)
+	}
+	if leaf != filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "01", "blesbok-00000001") {
+		t.Fatalf("leaf = %q", leaf)
+	}
+}
+
+// A dispatcher that declines the one issue it was given still leaves the run
+// addressed to it: the abandoned row is that issue's outcome, so the leaf it is
+// written into must exist.
+func TestResolveLeafAddressesADeclinedIssue(t *testing.T) {
+	planning, runDir, instanceDir := leafFixture(t)
+	writeSelection(t, instanceDir,
+		`{"selected":false,"issue":1,"repository":"ayode-institute/blesbok","verdict":"declined"}`)
+	leaf, ref, err := resolveLeaf(planning, runDir, instanceDir)
+	if err != nil {
+		t.Fatalf("a declined single issue lost its address: %v", err)
+	}
+	if ref != "ayode-institute/blesbok#1" {
+		t.Fatalf("ref = %q, want ayode-institute/blesbok#1", ref)
+	}
+	if leaf != filepath.Join(planning.RegistryRoot, "blesbok", "00", "00", "00", "01", "blesbok-00000001") {
+		t.Fatalf("leaf = %q", leaf)
+	}
+}
