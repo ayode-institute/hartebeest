@@ -181,19 +181,19 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 
 	asked := 0
 	refused := 0
-	judge := func([]byte) (*SupervisorDecision, error) {
+	judge := func([]byte) (*TransitionValidatorDecision, error) {
 		asked++
 		if asked == 1 {
 			refused++
-			return &SupervisorDecision{V: 1, Decision: supervisorInstruct,
+			return &TransitionValidatorDecision{V: 1, Decision: transitionValidatorInstruct,
 				Reason: "the verdict does not show the finding count", Instruction: "state the finding count in the verdict"}, nil
 		}
-		return &SupervisorDecision{V: 1, Decision: supervisorPass}, nil
+		return &TransitionValidatorDecision{V: 1, Decision: transitionValidatorPass}, nil
 	}
 	first := firstAnswer(t, source)
 	if _, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
-		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge); err != nil {
 		t.Fatalf("judge path: %v", err)
@@ -214,11 +214,11 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 	defer server2.Close()
 	source2 := &reply.HTTP{URL: server2.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
 	asked2 := 0
-	probe := func([]byte) (*SupervisorDecision, error) { asked2++; return nil, nil }
+	probe := func([]byte) (*TransitionValidatorDecision, error) { asked2++; return nil, nil }
 	first2 := firstAnswer(t, source2)
 	if _, err := reaskInvalidReply(context.Background(), source2,
 		sessionClient{URL: server2.URL, SessionID: "ses_hook"}, first2.Text, first2.ID,
-		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, probe); err != nil {
 		t.Fatalf("invalid answer: %v", err)
@@ -230,7 +230,7 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 
 // A judge that cannot answer lets the transition through — and says so. A seam that
 // fails silently is indistinguishable from a state that named no seam, which is how
-// the supervisor spent its whole life failing to launch while every transition read
+// the transition validator spent its whole life failing to launch while every transition read
 // as judged.
 func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
 	runDir := t.TempDir()
@@ -247,13 +247,13 @@ func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
-	judge := func([]byte) (*SupervisorDecision, error) {
+	judge := func([]byte) (*TransitionValidatorDecision, error) {
 		return nil, errors.New("klipspringer refused the launch: invalid command arguments")
 	}
 	first := firstAnswer(t, source)
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
-		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookSupervisor, Exit: []string{"plan-review.verdict"}},
+		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
 		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge)
 	if err != nil {

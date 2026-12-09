@@ -312,7 +312,7 @@ func fakeBinary(t *testing.T) string {
 	return path
 }
 
-// The planning receipt is consumed by the supervisor from a different working
+// The planning receipt is consumed by the transition validator from a different working
 // directory. The relative inputs the CLI accepted must be recorded absolute.
 func TestPlanRecordsInputPathsAbsolute(t *testing.T) {
 	options := fixture(t, string(routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")))

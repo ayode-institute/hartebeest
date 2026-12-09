@@ -438,3 +438,25 @@ func writeConfigFile(t *testing.T, path, document string) {
 		t.Fatal(err)
 	}
 }
+
+// The transition validator is the canonical special role after the rename. The
+// old supervisor key remains readable for runs frozen before it.
+func TestTransitionValidatorSpecialRole(t *testing.T) {
+	document := documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator"}, "transition-validator": {"agent": "orchestrator"}}, ` + defaultInstructions + ", " + defaultCapabilities)
+	cfg, err := Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("transition-validator configuration: %v", err)
+	}
+	if got := cfg.TransitionValidatorAgent(); got != "orchestrator" {
+		t.Fatalf("TransitionValidatorAgent = %q", got)
+	}
+
+	legacy := documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator"}, "supervisor": {"agent": "orchestrator"}}, ` + defaultInstructions + ", " + defaultCapabilities)
+	cfg, err = Parse([]byte(legacy))
+	if err != nil {
+		t.Fatalf("legacy supervisor configuration: %v", err)
+	}
+	if got := cfg.TransitionValidatorAgent(); got != "orchestrator" {
+		t.Fatalf("legacy TransitionValidatorAgent = %q", got)
+	}
+}

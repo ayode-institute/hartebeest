@@ -23,11 +23,11 @@ import (
 
 // The seam had tests for its decision and its prompt and none for its launch, so it
 // shipped writing a prompt and naming an envelope nobody had written. Klipspringer
-// refused the launch — "invalid command arguments", in the step's own supervisor
+// refused the launch — "invalid command arguments", in the step's own transition validator
 // launch log — and because a judge that cannot answer must not block a step, every
 // transition of the first state that named the hook passed unjudged.
-func TestTheSupervisorLaunchesWithTheEnvelopeItNames(t *testing.T) {
-	configuration := supervisorConfiguration(t)
+func TestTheTransitionValidatorLaunchesWithTheEnvelopeItNames(t *testing.T) {
+	configuration := transitionValidatorConfiguration(t)
 	answer := `{"v":1,"decision":"pass","reason":"the verdict is complete and names its evidence"}`
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
@@ -42,7 +42,7 @@ func TestTheSupervisorLaunchesWithTheEnvelopeItNames(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	instanceDir := t.TempDir()
-	decision, err := runSupervisor(context.Background(), configuration,
+	decision, err := runTransitionValidator(context.Background(), configuration,
 		Options{
 			Klipspringer: fakeBinary(t),
 			Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
@@ -53,33 +53,33 @@ func TestTheSupervisorLaunchesWithTheEnvelopeItNames(t *testing.T) {
 		machine.State{Exit: []string{"plan-review.verdict"}},
 		[]byte(`{"version":1,"step":"plan-reviewed-1"}`), nil, nil)
 	if err != nil {
-		t.Fatalf("the supervisor could not be launched: %v", err)
+		t.Fatalf("the transition validator could not be launched: %v", err)
 	}
-	if decision == nil || decision.Decision != supervisorPass {
+	if decision == nil || decision.Decision != transitionValidatorPass {
 		t.Fatalf("decision = %+v", decision)
 	}
-	if _, err := os.Stat(filepath.Join(instanceDir, "supervisor", "launch.json")); err != nil {
-		t.Fatalf("the launch record the supervisor names does not exist: %v", err)
+	if _, err := os.Stat(filepath.Join(instanceDir, "transition-validator", "launch.json")); err != nil {
+		t.Fatalf("the launch record the transition validator names does not exist: %v", err)
 	}
 }
 
-// supervisorConfiguration is the example tree declaring a supervisor agent: the
+// transitionValidatorConfiguration is the example tree declaring a transition validator agent: the
 // router's files under their own packet, a catalog rebuilt over both, and the three
 // declarations an agent needs to be launchable.
-func supervisorConfiguration(t *testing.T) *config.Config {
+func transitionValidatorConfiguration(t *testing.T) *config.Config {
 	t.Helper()
 	root := t.TempDir()
 	configPath := copyExamples(t, root)
 	roles := filepath.Join(root, "roles")
-	if err := copyTree(t, filepath.Join(roles, "router"), filepath.Join(roles, "supervisor")); err != nil {
+	if err := copyTree(t, filepath.Join(roles, "router"), filepath.Join(roles, "transition-validator")); err != nil {
 		t.Fatal(err)
 	}
-	manifestPath := filepath.Join(roles, "supervisor", "manifest.json")
+	manifestPath := filepath.Join(roles, "transition-validator", "manifest.json")
 	var manifest map[string]any
 	if err := json.Unmarshal(mustRead(t, manifestPath), &manifest); err != nil {
 		t.Fatal(err)
 	}
-	manifest["role"] = "supervisor"
+	manifest["role"] = "transition-validator"
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -102,12 +102,12 @@ func supervisorConfiguration(t *testing.T) *config.Config {
 	if err := json.Unmarshal(mustRead(t, configPath), &authored); err != nil {
 		t.Fatal(err)
 	}
-	authored["agents"].(map[string]any)["supervisor"] = map[string]any{
+	authored["agents"].(map[string]any)["transition-validator"] = map[string]any{
 		"selection": "preferred",
 		"choices":   []any{map[string]any{"provider": "example", "model": "default"}},
 	}
-	authored["special-agents"].(map[string]any)["supervisor"] = map[string]any{"agent": "supervisor"}
-	authored["instructions"].(map[string]any)["supervisor"] = map[string]any{"packet": "roles/supervisor"}
+	authored["special-agents"].(map[string]any)["transition-validator"] = map[string]any{"agent": "transition-validator"}
+	authored["instructions"].(map[string]any)["transition-validator"] = map[string]any{"packet": "roles/transition-validator"}
 	encoded, err = json.MarshalIndent(authored, "", " ")
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func supervisorConfiguration(t *testing.T) *config.Config {
 	}
 	configuration, err := config.Load(configPath)
 	if err != nil {
-		t.Fatalf("supervisor configuration: %v", err)
+		t.Fatalf("transition validator configuration: %v", err)
 	}
 	return configuration
 }

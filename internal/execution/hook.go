@@ -37,9 +37,9 @@ const (
 	// value, because a state that disables the seam should say so.
 	hookNone = "none"
 
-	// hookSupervisor names the model-backed occupant of the seat, when the
-	// configuration declares one.
-	hookSupervisor = "supervisor"
+	// hookTransitionValidator names the model-backed occupant of the seat, when
+	// the configuration declares one.
+	hookTransitionValidator = "transition-validator"
 
 	// maxHookInstructions bounds how often one visit may be re-asked. A hook that can
 	// always instruct can hold a step open indefinitely, so the second option is
@@ -82,7 +82,7 @@ func validateReply(object []byte, id string, state machine.State, target, instan
 // refusal nobody received is the condition the hook exists to remove.
 func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte, since string,
 	id, current string, state machine.State, target, instanceDir, runDir string,
-	journal *Journal, entry Entry, judge func([]byte) (*SupervisorDecision, error)) ([]byte, error) {
+	journal *Journal, entry Entry, judge func([]byte) (*TransitionValidatorDecision, error)) ([]byte, error) {
 	if state.OnExit == hookNone {
 		return raw, nil
 	}
@@ -116,7 +116,7 @@ func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionCl
 				_ = journal.Append(failed)
 				return raw, nil
 			}
-			if decision == nil || decision.Decision != supervisorInstruct {
+			if decision == nil || decision.Decision != transitionValidatorInstruct {
 				return raw, nil
 			}
 			text = decision.Instruction

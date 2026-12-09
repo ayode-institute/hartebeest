@@ -12,7 +12,8 @@
 //
 //	special-agents  the ordinary agent that fills a special role (route-planner,
 //	                which plans across the whole fleet and therefore reads the
-//	                entire capability catalog)
+//	                entire capability catalog; transition-validator, which
+//	                judges a state transition)
 //	instructions    one packet per ordinary agent: the single role definition
 //	                that agent is allowed to launch with
 //	capabilities    the catalog path the special agents read
@@ -49,12 +50,18 @@ var ErrConfig = errors.New("configuration refused")
 // RoutePlanner is the special role that plans a route through the state machine.
 const RoutePlanner = "route-planner"
 
-// Supervisor is the special role a state-transition hook may launch to judge an
-// answer. It is OPTIONAL: a configuration that names no supervisor runs the
-// deterministic reply validator, which is what every route did before this role
-// existed. A hook that names one the configuration does not declare is refused, so a
-// routing mistake cannot silently fall back to a different judge.
-const Supervisor = "supervisor"
+// TransitionValidator is the special role a state-transition hook may launch to
+// judge an answer. It is OPTIONAL: a configuration that names no transition
+// validator runs the deterministic reply validator, which is what every route did
+// before this role existed. A hook that names one the configuration does not
+// declare is refused, so a routing mistake cannot silently fall back to a
+// different judge.
+const TransitionValidator = "transition-validator"
+
+// LegacySupervisor is the role's pre-rename key. It is accepted only so a run
+// frozen before the rename can still be resumed; a new configuration should use
+// TransitionValidator.
+const LegacySupervisor = "supervisor"
 
 // MaxDocumentBytes bounds the configuration document Hartebeest will read.
 const MaxDocumentBytes = 8 << 20
@@ -62,7 +69,7 @@ const MaxDocumentBytes = 8 << 20
 // knownSpecialAgents is closed on purpose. A misspelled or not-yet-supported
 // special role is refused rather than ignored, because a configuration that
 // silently loses its planner would look identical to one that has none.
-var knownSpecialAgents = map[string]bool{RoutePlanner: true, Supervisor: true}
+var knownSpecialAgents = map[string]bool{RoutePlanner: true, TransitionValidator: true, LegacySupervisor: true}
 
 // SpecialAgent names the ordinary agent that fills a special role.
 type SpecialAgent struct {
@@ -385,9 +392,14 @@ func (c *Config) SpecialAgent(name string) (SpecialAgent, bool) {
 // Load and Parse guarantee it exists.
 func (c *Config) RoutePlannerAgent() string { return c.special[RoutePlanner].Agent }
 
-// SupervisorAgent names the agent that judges a state transition, or "" when the
-// configuration declares none and the deterministic hook governs.
-func (c *Config) SupervisorAgent() string { return c.special[Supervisor].Agent }
+// TransitionValidatorAgent names the agent that judges a state transition, or ""
+// when the configuration declares none and the deterministic hook governs.
+func (c *Config) TransitionValidatorAgent() string {
+	if special, ok := c.special[TransitionValidator]; ok {
+		return special.Agent
+	}
+	return c.special[LegacySupervisor].Agent
+}
 
 // Packet is one agent's single role definition, available after Load.
 func (c *Config) Packet(agent string) (*packet.Packet, bool) {

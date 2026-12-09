@@ -15,19 +15,19 @@ import (
 
 // The judgement contract: version 1, one of two words, and an instruction only when
 // instructing. A judge whose answer cannot be read is a refusal, never a pass.
-func TestTheSupervisorAnswerIsOneOfTwoWords(t *testing.T) {
-	pass, err := parseSupervisorDecision([]byte(`{"v":1,"decision":"pass","reason":"meets the requirement"}`))
-	if err != nil || pass.Decision != supervisorPass {
+func TestTheTransitionValidatorAnswerIsOneOfTwoWords(t *testing.T) {
+	pass, err := parseTransitionValidatorDecision([]byte(`{"v":1,"decision":"pass","reason":"meets the requirement"}`))
+	if err != nil || pass.Decision != transitionValidatorPass {
 		t.Fatalf("pass: %+v %v", pass, err)
 	}
-	instruct, err := parseSupervisorDecision([]byte(`{"v":1,"decision":"instruct","reason":"no finding count","instruction":"state the count"}`))
+	instruct, err := parseTransitionValidatorDecision([]byte(`{"v":1,"decision":"instruct","reason":"no finding count","instruction":"state the count"}`))
 	if err != nil || instruct.Instruction != "state the count" {
 		t.Fatalf("instruct: %+v %v", instruct, err)
 	}
 	// A fenced or introduced answer is tolerated the same way the reply envelope
 	// tolerates one, because the judge is a model and models introduce answers.
-	prose, err := parseSupervisorDecision([]byte("Here is my decision.\n{\"v\":1,\"decision\":\"pass\",\"reason\":\"ok\"}\n"))
-	if err != nil || prose.Decision != supervisorPass {
+	prose, err := parseTransitionValidatorDecision([]byte("Here is my decision.\n{\"v\":1,\"decision\":\"pass\",\"reason\":\"ok\"}\n"))
+	if err != nil || prose.Decision != transitionValidatorPass {
 		t.Fatalf("introduced answer: %+v %v", prose, err)
 	}
 	for name, raw := range map[string]string{
@@ -37,7 +37,7 @@ func TestTheSupervisorAnswerIsOneOfTwoWords(t *testing.T) {
 		"wrong version":  `{"v":2,"decision":"pass","reason":"x"}`,
 		"empty":          ``,
 	} {
-		if _, err := parseSupervisorDecision([]byte(raw)); err == nil {
+		if _, err := parseTransitionValidatorDecision([]byte(raw)); err == nil {
 			t.Fatalf("%s: accepted", name)
 		}
 	}
@@ -45,8 +45,8 @@ func TestTheSupervisorAnswerIsOneOfTwoWords(t *testing.T) {
 
 // The prompt carries the state's requirement, the answer, and — on a re-ask — the
 // instruction the node is answering, and states the two options it may choose between.
-func TestTheSupervisorPromptStatesTheTwoOptionsAndTheRequirement(t *testing.T) {
-	prompt := supervisorPrompt("plan-reviewed-9", "plan-reviewed", "agent-plan-reviewer",
+func TestTheTransitionValidatorPromptStatesTheTwoOptionsAndTheRequirement(t *testing.T) {
+	prompt := transitionValidatorPrompt("plan-reviewed-9", "plan-reviewed", "agent-plan-reviewer",
 		machine.State{Exit: []string{"plan-review.verdict"}},
 		[]byte(`{"version":1}`), nil, nil)
 	for _, want := range []string{"pass      —", "instruct  —", "plan-review.verdict", `{"version":1}`, "Prefer pass"} {
@@ -54,7 +54,7 @@ func TestTheSupervisorPromptStatesTheTwoOptionsAndTheRequirement(t *testing.T) {
 			t.Fatalf("the prompt does not carry %q", want)
 		}
 	}
-	reask := supervisorPrompt("s", "st", "a", machine.State{}, []byte(`{}`), errRefusal{}, nil)
+	reask := transitionValidatorPrompt("s", "st", "a", machine.State{}, []byte(`{}`), errRefusal{}, nil)
 	if !strings.Contains(reask, "The instruction this answer was answering") {
 		t.Fatal("a re-ask prompt does not name the instruction being answered")
 	}

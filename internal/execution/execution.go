@@ -548,10 +548,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// just exited, and nothing else — it cannot alter evidence, re-route, or
 		// complete the step.
 		if replyErr == nil {
-			var judge func([]byte) (*SupervisorDecision, error)
-			if state.OnExit == hookSupervisor && configuration.SupervisorAgent() != "" {
-				judge = func(answer []byte) (*SupervisorDecision, error) {
-					return runSupervisor(ctx, configuration, options, planning,
+			var judge func([]byte) (*TransitionValidatorDecision, error)
+			if state.OnExit == hookTransitionValidator && configuration.TransitionValidatorAgent() != "" {
+				judge = func(answer []byte) (*TransitionValidatorDecision, error) {
+					return runTransitionValidator(ctx, configuration, options, planning,
 						runDir, instanceDir, leaf, issueRef, id, current, step.Agent, state, answer, nil, nil)
 				}
 			}

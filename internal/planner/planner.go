@@ -187,7 +187,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err := validate(options); err != nil {
 		return nil, err
 	}
-	// The receipt is consumed later by the supervisor, whose working directory is
+	// The receipt is consumed later by the transition validator, whose working directory is
 	// not the operator's. Store the inputs it names as absolute paths so a
 	// relative --config/--machine/--report survives that hand-off.
 	options.ConfigPath = absoluteInput(options.ConfigPath)

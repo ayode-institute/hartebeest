@@ -21,9 +21,9 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/reply"
 )
 
-// SupervisorDecision is what the supervisor agent answers, and the only two shapes it
+// TransitionValidatorDecision is what the transition validator agent answers, and the only two shapes it
 // may take: pass, or instruct the node that just exited to answer again.
-type SupervisorDecision struct {
+type TransitionValidatorDecision struct {
 	V           int    `json:"v"`
 	Decision    string `json:"decision"`
 	Reason      string `json:"reason"`
@@ -31,15 +31,15 @@ type SupervisorDecision struct {
 }
 
 const (
-	supervisorPass     = "pass"
-	supervisorInstruct = "instruct"
+	transitionValidatorPass     = "pass"
+	transitionValidatorInstruct = "instruct"
 )
 
-// supervisorPrompt is the whole input the judge receives. It is deliberately a
+// transitionValidatorPrompt is the whole input the judge receives. It is deliberately a
 // document rather than a conversation: the answer, the requirement the state names,
 // the artifacts the answer points at, and — when this is a re-ask — the instruction
 // the node is answering. Nothing about the route, because the judge does not route.
-func supervisorPrompt(id, current, agent string, state machine.State, answer []byte, refusal error, evidence []EvidenceRecord) string {
+func transitionValidatorPrompt(id, current, agent string, state machine.State, answer []byte, refusal error, evidence []EvidenceRecord) string {
 	var builder strings.Builder
 	builder.WriteString("You judge one state transition. Decide exactly one of two things:\n\n")
 	builder.WriteString("  pass      — the answer meets what this state requires; the graph is followed as written\n")
@@ -81,35 +81,35 @@ func supervisorPrompt(id, current, agent string, state machine.State, answer []b
 	return builder.String()
 }
 
-// runSupervisor launches the supervisor agent for one transition and returns its
-// decision. A configuration that declares no supervisor agent returns nil, and the
+// runTransitionValidator launches the transition validator agent for one transition and returns its
+// decision. A configuration that declares no transition validator agent returns nil, and the
 // caller keeps the deterministic validator: no judge is better than a judge nobody
 // configured.
-func runSupervisor(ctx context.Context, configuration *config.Config, options Options, planning planningRecord,
+func runTransitionValidator(ctx context.Context, configuration *config.Config, options Options, planning planningRecord,
 	runDir, instanceDir, leaf, issueRef, id, current, agent string, state machine.State,
-	answer []byte, refusal error, evidence []EvidenceRecord) (*SupervisorDecision, error) {
-	role := configuration.SupervisorAgent()
+	answer []byte, refusal error, evidence []EvidenceRecord) (*TransitionValidatorDecision, error) {
+	role := configuration.TransitionValidatorAgent()
 	if strings.TrimSpace(role) == "" {
 		return nil, nil
 	}
 	packet, ok := configuration.Packet(role)
 	if !ok {
-		return nil, fmt.Errorf("%w: supervisor agent %q has no packet", ErrExecution, role)
+		return nil, fmt.Errorf("%w: transition validator agent %q has no packet", ErrExecution, role)
 	}
-	directory := filepath.Join(instanceDir, "supervisor")
+	directory := filepath.Join(instanceDir, "transition-validator")
 	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return nil, fmt.Errorf("%w: supervisor directory: %v", ErrExecution, err)
+		return nil, fmt.Errorf("%w: transition validator directory: %v", ErrExecution, err)
 	}
 	promptPath := filepath.Join(directory, "prompt.txt")
-	if err := os.WriteFile(promptPath, []byte(supervisorPrompt(id, current, agent, state, answer, refusal, evidence)), 0o600); err != nil {
-		return nil, fmt.Errorf("%w: supervisor prompt: %v", ErrExecution, err)
+	if err := os.WriteFile(promptPath, []byte(transitionValidatorPrompt(id, current, agent, state, answer, refusal, evidence)), 0o600); err != nil {
+		return nil, fmt.Errorf("%w: transition validator prompt: %v", ErrExecution, err)
 	}
 	password := options.Password
 	if password == "" {
 		password = klipspringer.RandomSecret()
 	}
 	if password == "" {
-		return nil, fmt.Errorf("%w: could not generate a session secret for the supervisor", ErrExecution)
+		return nil, fmt.Errorf("%w: could not generate a session secret for the transition validator", ErrExecution)
 	}
 	report := options.Report
 	if report == "" {
@@ -154,11 +154,11 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 	// that cannot answer must not block the step, every transition passed unjudged.
 	envelope, err := klipspringer.Encode(launch)
 	if err != nil {
-		return nil, fmt.Errorf("%w: supervisor launch: %v", ErrExecution, err)
+		return nil, fmt.Errorf("%w: transition validator launch: %v", ErrExecution, err)
 	}
 	envelopePath := filepath.Join(directory, "launch.json")
 	if err := os.WriteFile(envelopePath, envelope, 0o600); err != nil {
-		return nil, fmt.Errorf("%w: supervisor launch record: %v", ErrExecution, err)
+		return nil, fmt.Errorf("%w: transition validator launch record: %v", ErrExecution, err)
 	}
 	session, err := klipspringer.Launch(ctx, launch, envelopePath)
 	if err != nil {
@@ -177,37 +177,37 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		_ = session.ForceStop(5 * time.Second)
 		return nil, err
 	}
-	return parseSupervisorDecision(raw)
+	return parseTransitionValidatorDecision(raw)
 }
 
-// parseSupervisorDecision is the whole judgement contract in one place: version 1,
+// parseTransitionValidatorDecision is the whole judgement contract in one place: version 1,
 // one of two words, and an instruction only when instructing. Anything else is a
 // refusal rather than a default, because a judge whose answer cannot be read must not
 // be mistaken for a judge that passed.
-func parseSupervisorDecision(raw []byte) (*SupervisorDecision, error) {
-	var decision SupervisorDecision
+func parseTransitionValidatorDecision(raw []byte) (*TransitionValidatorDecision, error) {
+	var decision TransitionValidatorDecision
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &decision); err != nil {
 		object, extractErr := reply.ExtractObject(raw)
 		if extractErr != nil {
-			return nil, fmt.Errorf("%w: the supervisor answered with %q", ErrExecution, truncateForError(raw))
+			return nil, fmt.Errorf("%w: the transition validator answered with %q", ErrExecution, truncateForError(raw))
 		}
 		if err := json.Unmarshal(object, &decision); err != nil {
-			return nil, fmt.Errorf("%w: the supervisor's answer is not a decision: %v", ErrExecution, err)
+			return nil, fmt.Errorf("%w: the transition validator's answer is not a decision: %v", ErrExecution, err)
 		}
 	}
 	if decision.V != 1 {
-		return nil, fmt.Errorf("%w: the supervisor answered version %d", ErrExecution, decision.V)
+		return nil, fmt.Errorf("%w: the transition validator answered version %d", ErrExecution, decision.V)
 	}
 	switch decision.Decision {
-	case supervisorPass:
+	case transitionValidatorPass:
 		return &decision, nil
-	case supervisorInstruct:
+	case transitionValidatorInstruct:
 		if strings.TrimSpace(decision.Instruction) == "" {
-			return nil, fmt.Errorf("%w: the supervisor instructed without saying what to fix", ErrExecution)
+			return nil, fmt.Errorf("%w: the transition validator instructed without saying what to fix", ErrExecution)
 		}
 		return &decision, nil
 	default:
-		return nil, fmt.Errorf("%w: the supervisor answered %q; the only answers are pass and instruct", ErrExecution, decision.Decision)
+		return nil, fmt.Errorf("%w: the transition validator answered %q; the only answers are pass and instruct", ErrExecution, decision.Decision)
 	}
 }
 
