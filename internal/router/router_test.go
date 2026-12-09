@@ -164,6 +164,27 @@ func TestEntryRefusesAnUnknownCheck(t *testing.T) {
 	}
 }
 
+// The plan loop is bounded by the machine, not only by the reviewer's prose:
+// the initial plan and two revisions are allowed, and a fourth planning run is
+// refused however the edge was declared.
+func TestPlanRevisionBudgetRefusesAFourthPlanningRun(t *testing.T) {
+	plans := func(count int) []Evidence {
+		history := make([]Evidence, count)
+		for index := range history {
+			history[index] = Evidence{Name: "plan.accepted"}
+		}
+		return history
+	}
+	for _, count := range []int{0, 1, 2} {
+		if err := probePlanRevisionBudget(context.Background(), Env{History: plans(count)}); err != nil {
+			t.Fatalf("%d accepted plans failed the probe: %v", count, err)
+		}
+	}
+	if err := probePlanRevisionBudget(context.Background(), Env{History: plans(3)}); err == nil {
+		t.Fatal("a fourth planning run passed the revise budget")
+	}
+}
+
 // The governance probe: implementation may not begin on a plan the reviewer sent
 // back, however the edge was declared.
 func TestPlanApprovedProbeRefusesARejectedPlan(t *testing.T) {

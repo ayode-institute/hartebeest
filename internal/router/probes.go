@@ -84,3 +84,29 @@ func probePlanApproved(_ context.Context, env Env) error {
 	}
 	return nil
 }
+
+// planRevisionsAllowed is how many times a route may return to planning after
+// its initial plan. The plan reviewer's contract allows a plan at most two
+// revise cycles, but maxVisits bounds the visits to one state, not the
+// plan -> review -> disposition cycle: a run can return to planning on every
+// disposition without ever exhausting one state's budget. This bound makes
+// "at most two revise cycles" true of the machine and not only of prose.
+const planRevisionsAllowed = 2
+
+// probePlanRevisionBudget requires a return to planning to be inside that
+// budget. The run's own evidence names every plan it accepted, so the count is
+// the run's record: the first plan.accepted is the initial plan and each later
+// one is a return to planning.
+func probePlanRevisionBudget(_ context.Context, env Env) error {
+	plans := 0
+	for _, item := range env.History {
+		if item.Name == "plan.accepted" {
+			plans++
+		}
+	}
+	if revisions := plans - 1; plans > 0 && revisions >= planRevisionsAllowed {
+		return fmt.Errorf("the plan has used %d of its %d revise cycles; accept it or abandon the route",
+			revisions, planRevisionsAllowed)
+	}
+	return nil
+}
