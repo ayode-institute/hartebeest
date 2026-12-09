@@ -326,3 +326,17 @@ governs participation.
 
 MIT. See [LICENSE](LICENSE). Source-file headers carry the ĀYŌDÈ notice and
 `SPDX-License-Identifier: MIT`.
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `agents.json` | the client's provider, model and agent declaration this project shares with Blesbok |
+| `agents/hartebeest.json` | the authored configuration: `providers`, `agents` and the three Hartebeest nodes |
+| `agents/state-machine.json` | states, edges and the guard/visit policy |
+| `agents/catalog.json` | the derived capability catalog (`hartebeest catalog build`) |
+| `agents/<role>/manifest.json` | one instruction packet per declared agent |
+| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `childEnvironment`); optional and never committed |
+| `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
+
+The local runtime policy is read by `plan`, `run` and `resume`; `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every Klipspringer launch as `tmpdir-root` and `child-environment`.
