@@ -26,7 +26,7 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 		InstructionsPath: filepath.Join(directory, "manifest.json"),
 		StateRoot:        filepath.Join(directory, "state"),
 		SassabyRoot:      filepath.Join(directory, "mount"),
-		Cwd:              directory,
+		ProjectDirectory: directory,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		PromptFile:       filepath.Join(directory, "prompt.txt"),
 		Report:           filepath.Join(directory, "report.json"),
@@ -43,12 +43,12 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 	if envelope.Version != EnvelopeVersion {
 		t.Fatalf("version %d", envelope.Version)
 	}
-	for _, key := range []string{"config", "instructions", "state-root", "sassaby-root", "cwd", "ready-file", "prompt-file", "report", "opencode", "blesbok", "provider-id"} {
+	for _, key := range []string{"config", "instructions", "state-root", "sassaby-root", "projectDirectory", "ready-file", "prompt-file", "report", "opencode", "blesbok", "provider-id"} {
 		if _, ok := envelope.Options[key]; !ok {
 			t.Fatalf("envelope is missing %q: %v", key, envelope.Options)
 		}
 	}
-	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: "relative.json", InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, Cwd: options.Cwd, ReadyFile: options.ReadyFile}); err == nil {
+	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: "relative.json", InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, ProjectDirectory: options.ProjectDirectory, ReadyFile: options.ReadyFile}); err == nil {
 		t.Fatal("a relative path was accepted")
 	}
 }
@@ -66,7 +66,7 @@ func TestEncodeCarriesTheRuntimePolicy(t *testing.T) {
 		InstructionsPath: filepath.Join(directory, "manifest.json"),
 		StateRoot:        filepath.Join(directory, "state"),
 		SassabyRoot:      filepath.Join(directory, "mount"),
-		Cwd:              directory,
+		ProjectDirectory: directory,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		TmpRoot:          "/var/tmp/eland",
 		ChildEnvironment: []string{"GOTMPDIR=replace:/home/u/.cache/gotmp"},
@@ -86,7 +86,7 @@ func TestEncodeCarriesTheRuntimePolicy(t *testing.T) {
 	if !ok || len(entries) != 1 || entries[0] != "GOTMPDIR=replace:/home/u/.cache/gotmp" {
 		t.Fatalf("child-environment = %#v", envelope.Options["child-environment"])
 	}
-	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: options.ConfigPath, InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, Cwd: directory, ReadyFile: options.ReadyFile, TmpRoot: "relative"}); err == nil {
+	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: options.ConfigPath, InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, ProjectDirectory: directory, ReadyFile: options.ReadyFile, TmpRoot: "relative"}); err == nil {
 		t.Fatal("a relative tmpdir-root was accepted")
 	}
 }
@@ -99,7 +99,7 @@ func TestEncodeCarriesStorageDirectoriesOnlyWhenStorageIsUsed(t *testing.T) {
 		InstructionsPath: filepath.Join(directory, "manifest.json"),
 		StateRoot:        filepath.Join(directory, "steps", "planning-1", "klipspringer"),
 		SassabyRoot:      filepath.Join(directory, "mount"),
-		Cwd:              directory,
+		ProjectDirectory: directory,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		StorageRoot:      directory,
 		StateDir:         filepath.Join(directory, "state"),
@@ -142,7 +142,7 @@ func TestEncodeRequiresAnAddressWithARegistryLeaf(t *testing.T) {
 		InstructionsPath: filepath.Join(directory, "manifest.json"),
 		StateRoot:        filepath.Join(directory, "state"),
 		SassabyRoot:      filepath.Join(directory, "mount"),
-		Cwd:              directory,
+		ProjectDirectory: directory,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		RegistryLeaf:     filepath.Join(directory, "leaf"),
 	}
@@ -267,7 +267,7 @@ func fixtureOptions(directory, binary string) Options {
 		InstructionsPath: filepath.Join(directory, "manifest.json"),
 		StateRoot:        filepath.Join(directory, "state"),
 		SassabyRoot:      filepath.Join(directory, "mount"),
-		Cwd:              directory,
+		ProjectDirectory: directory,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		LogPath:          filepath.Join(directory, "launch.log"),
 		ReadyTimeout:     5 * time.Second,
