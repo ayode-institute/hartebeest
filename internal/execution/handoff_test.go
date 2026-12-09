@@ -7,8 +7,10 @@
 package execution
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +51,22 @@ func TestAnUnreadableHandoffReferenceIsDroppedNotFatal(t *testing.T) {
 	// The structural rules still hold.
 	if _, err := parseHandoff([]byte(`{"to":"planned","for":"agent-planning","summary":"s","read":[{"artifact":"","why":"x"}]}`), resolve); err == nil {
 		t.Fatal("an empty artifact reference was accepted")
+	}
+}
+
+// The prompt promises characters, so the limit must be characters: a brief full
+// of multi-byte punctuation inside the stated budget was refused for its byte
+// length and cost a planning step.
+func TestHandoffSummaryIsMeasuredInCharacters(t *testing.T) {
+	resolve := func(string) (string, error) { return "", nil }
+	wide := strings.Repeat("\u2014", maxHandoffSummary) // em dash: 3 bytes, 1 character
+	raw := json.RawMessage(`{"to":"implemented","for":"implementer","summary":"` + wide + `"}`)
+	if _, err := parseHandoff(raw, resolve); err != nil {
+		t.Fatalf("a summary of %d characters was refused: %v", maxHandoffSummary, err)
+	}
+	over := strings.Repeat("\u2014", maxHandoffSummary+1)
+	raw = json.RawMessage(`{"to":"implemented","for":"implementer","summary":"` + over + `"}`)
+	if _, err := parseHandoff(raw, resolve); err == nil {
+		t.Fatal("a summary over the character limit was accepted")
 	}
 }

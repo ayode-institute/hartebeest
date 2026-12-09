@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
 )
@@ -40,7 +41,10 @@ const (
 	// maxHandoffBytes. The number is a budget for prose, not a correctness
 	// invariant: a brief twice this size is verbose, not wrong, and refusing the
 	// step over it discards the work the brief describes.
-	maxHandoffSummary    = 4000
+	// Measured in characters, not bytes: the prompt promises characters, and a
+	// summary full of multi-byte punctuation would otherwise be refused while
+	// inside the stated budget. Raised with the other payload limits.
+	maxHandoffSummary    = 8000
 	maxHandoffEntries    = 8
 	maxHandoffEntryBytes = 200
 	maxHandoffReads      = 6
@@ -93,8 +97,8 @@ func parseHandoff(raw json.RawMessage, resolve func(string) (string, error)) (*H
 	if handoff.To == "" || handoff.For == "" {
 		return nil, fmt.Errorf("%w: handoff must name the state it addresses (to) and the agent it is for (for)", ErrExecution)
 	}
-	if len(handoff.Summary) == 0 || len(handoff.Summary) > maxHandoffSummary {
-		return nil, fmt.Errorf("%w: handoff summary must be 1..%d bytes", ErrExecution, maxHandoffSummary)
+	if summary := utf8.RuneCountInString(handoff.Summary); summary == 0 || summary > maxHandoffSummary {
+		return nil, fmt.Errorf("%w: handoff summary must be 1..%d characters", ErrExecution, maxHandoffSummary)
 	}
 	for name, values := range map[string][]string{
 		"nowTrue": handoff.NowTrue, "must": handoff.Must, "mustNot": handoff.MustNot,
@@ -105,8 +109,8 @@ func parseHandoff(raw json.RawMessage, resolve func(string) (string, error)) (*H
 				ErrExecution, name, len(values), maxHandoffEntries)
 		}
 		for _, value := range values {
-			if len(value) > maxHandoffEntryBytes {
-				return nil, fmt.Errorf("%w: handoff %s entry is %d bytes; the limit is %d",
+			if utf8.RuneCountInString(value) > maxHandoffEntryBytes {
+				return nil, fmt.Errorf("%w: handoff %s entry is %d characters; the limit is %d",
 					ErrExecution, name, len(value), maxHandoffEntryBytes)
 			}
 		}
@@ -128,7 +132,7 @@ func parseHandoff(raw json.RawMessage, resolve func(string) (string, error)) (*H
 			if ref.Artifact == "" {
 				return nil, fmt.Errorf("%w: handoff artifact reference is empty", ErrExecution)
 			}
-			if len(ref.Why) > maxHandoffEntryBytes {
+			if utf8.RuneCountInString(ref.Why) > maxHandoffEntryBytes {
 				return nil, fmt.Errorf("%w: handoff artifact %q has a %d-byte reason; the limit is %d",
 					ErrExecution, ref.Artifact, len(ref.Why), maxHandoffEntryBytes)
 			}
