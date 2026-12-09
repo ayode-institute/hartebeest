@@ -294,9 +294,10 @@ type Env struct {
 
 // probes is the reviewed set of mechanical checks a machine edge may name.
 var probes = map[string]Probe{
-	"checkout-present": probeCheckoutPresent,
-	"checkout-clean":   probeCheckoutClean,
-	"plan-approved":    probePlanApproved,
+	"checkout-present":     probeCheckoutPresent,
+	"checkout-clean":       probeCheckoutClean,
+	"plan-approved":        probePlanApproved,
+	"plan-revision-budget": probePlanRevisionBudget,
 }
 
 // KnownCheck reports whether a requirement's check is one this router can decide.

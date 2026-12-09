@@ -164,6 +164,14 @@ func TestEntryRefusesAnUnknownCheck(t *testing.T) {
 	}
 }
 
+// A probe a machine may name must be registered, not merely defined: an
+// unregistered one refuses every transition that names it.
+func TestPlanRevisionBudgetIsRegistered(t *testing.T) {
+	if !KnownCheck("plan-revision-budget") {
+		t.Fatal("plan-revision-budget is not a registered check")
+	}
+}
+
 // The plan loop is bounded by the machine, not only by the reviewer's prose:
 // the initial plan and two revisions are allowed, and a fourth planning run is
 // refused however the edge was declared.
