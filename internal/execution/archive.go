@@ -99,6 +99,8 @@ func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 		LogPath:          filepath.Join(instanceDir, "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
+		TmpRoot:          options.TmpRoot,
+		ChildEnvironment: options.ChildEnvironment,
 	}
 	if strings.TrimSpace(planning.StorageRoot) != "" {
 		stateDir := planning.StateDir

@@ -80,6 +80,12 @@ type Options struct {
 	LogPath       string
 	Env           []string
 	ReadyTimeout  time.Duration
+	// TmpRoot is the filesystem the child's per-run scratch directory is
+	// created on. Empty keeps Klipspringer's /dev/shm default.
+	TmpRoot string
+	// ChildEnvironment is the ordered NAME=mode:value set the child receives
+	// after Klipspringer's own environment is built.
+	ChildEnvironment []string
 }
 
 // Envelope is the closed versioned document `klipspringer run --run-config`
@@ -178,6 +184,15 @@ func Encode(options Options) ([]byte, error) {
 			return nil, fmt.Errorf("%w: report must be an absolute path", ErrLaunch)
 		}
 		values["report"] = options.Report
+	}
+	if options.TmpRoot != "" {
+		if !filepath.IsAbs(options.TmpRoot) {
+			return nil, fmt.Errorf("%w: tmpdir-root must be an absolute path", ErrLaunch)
+		}
+		values["tmpdir-root"] = options.TmpRoot
+	}
+	if len(options.ChildEnvironment) > 0 {
+		values["child-environment"] = append([]string(nil), options.ChildEnvironment...)
 	}
 	encoded, err := json.Marshal(Envelope{Version: EnvelopeVersion, Options: values, Parameters: map[string]any{}})
 	if err != nil {

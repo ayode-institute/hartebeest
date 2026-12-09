@@ -59,6 +59,11 @@ type Options struct {
 	Env      []string
 	Password string
 	Report   string
+	// TmpRoot and ChildEnvironment are the local runtime policy compiled into
+	// every step launch. They come from the operator overlay, never from a
+	// repository.
+	TmpRoot          string
+	ChildEnvironment []string
 
 	// StorageRoot is the storage-v2 root. A plan that froze its storage
 	// geometry carries it; the flag lets an older run be resumed against a
@@ -454,6 +459,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
 			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 			ReadyTimeout:     options.ReadyTimeout,
+			TmpRoot:          options.TmpRoot,
+			ChildEnvironment: options.ChildEnvironment,
 		}
 		if store.enabled() {
 			launch.StorageRoot = store.paths.Root

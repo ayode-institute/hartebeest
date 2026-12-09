@@ -135,6 +135,8 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		LogPath:          filepath.Join(directory, "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
+		TmpRoot:          options.TmpRoot,
+		ChildEnvironment: options.ChildEnvironment,
 	}
 	if strings.TrimSpace(planning.StorageRoot) != "" {
 		stateDir := planning.StateDir
