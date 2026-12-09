@@ -19,7 +19,7 @@ import (
 
 // activityTailBytes bounds the tail read. A journal line is a few kilobytes; the
 // newest few are enough to find the last record's time.
-const activityTailBytes = 16 << 10
+const activityTailBytes = 32 << 10
 
 // gatewayActivity reports the newest moment the gateway recorded a provider
 // frame, read from the tail of the newest journal segment.

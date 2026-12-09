@@ -30,7 +30,10 @@ import (
 // earlier 8 KiB total beside per-field limits that summed to ~20 KiB invited a
 // brief the total then refused (a live run stopped at 8,668 bytes).
 const (
-	maxHandoffBytes = 16 << 10
+	// Raised from 16 KiB with the rest of the payload limits: a brief is prose,
+	// and refusing a step over its length discards the work the brief describes.
+	// The per-field limits below still sum far under it.
+	maxHandoffBytes = 32 << 10
 	// maxHandoffSummary bounds the brief the next phase reads. It was 1000, and a
 	// planner revising an eleven-finding review wrote 1,034 bytes and lost a
 	// seventeen-minute step to a limit that the whole handoff already bounds at
