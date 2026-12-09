@@ -7,18 +7,20 @@
 package execution
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/route"
+	"github.com/ayode-institute/hartebeest/internal/router"
 )
 
 // stepPrompt is the exact input one step's agent receives: the objective, the
 // state that must be left, the evidence that ends it, the brief its predecessor
 // wrote for this phase, and the edges its result will choose between.
-func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, resume string) []byte {
+func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, env router.Env, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, resume string) []byte {
 	terminal := len(state.Next) == 0
 	var builder strings.Builder
 
@@ -77,8 +79,9 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 				fmt.Fprintf(&builder, "  (agent: %s)", strings.Join(target.Agents, " | "))
 			}
 			builder.WriteString("\n")
+			renderGates(&builder, edge, env)
 		}
-		builder.WriteString("\nIf your evidence satisfies no edge, the route stops. If it satisfies more than one, the route stops as ambiguous. Write evidence that says plainly which of these applies.\n\n")
+		builder.WriteString("\nA gate marked SHUT or UNVERIFIABLE closes its edge: the router enforces it at entry, and a shut door stops the route instead of re-routing. Check the gates before you write evidence that leads to one.\n\nIf your evidence satisfies no edge, the route stops. If it satisfies more than one, the route stops as ambiguous. Write evidence that says plainly which of these applies.\n\n")
 	}
 
 	builder.WriteString("This step is complete only when every required evidence item is produced and named:\n")
@@ -107,6 +110,22 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	builder.WriteString("- No prose, no code fence, no second object.\n")
 	builder.WriteString("- That JSON object must be your FINAL assistant message. Do not end the step on a tool call: after the last tool result, send the JSON as your next and final message.")
 	return []byte(builder.String())
+}
+
+// renderGates states each entry precondition of one edge and whether it holds
+// now. The agent chooses the evidence, so it is the agent that needs to know a
+// gate is shut: the router enforces the requirement only after the step is done.
+func renderGates(builder *strings.Builder, edge machine.Edge, env router.Env) {
+	for _, status := range router.Explain(context.Background(), edge, env) {
+		switch {
+		case status.Satisfied:
+			fmt.Fprintf(builder, "    gate OPEN: %s (%s)\n", status.Condition, status.Check)
+		case status.Unverifiable:
+			fmt.Fprintf(builder, "    gate UNVERIFIABLE: %s (%s): %s\n", status.Condition, status.Check, status.Detail)
+		default:
+			fmt.Fprintf(builder, "    gate SHUT: %s (%s): %s\n", status.Condition, status.Check, status.Detail)
+		}
+	}
 }
 
 // renderBrief states the predecessor's brief for this phase.

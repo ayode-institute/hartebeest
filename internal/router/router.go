@@ -340,6 +340,49 @@ func Entry(ctx context.Context, edge machine.Edge, env Env) error {
 	return nil
 }
 
+// RequirementStatus is one entry precondition and whether it currently holds.
+//
+// It exists so the agent that chooses the evidence can see a shut door before it
+// walks into it: a requirement is enforced at entry, where a refusal is a stop,
+// so an agent that cannot see the gate can only discover it after the step's
+// work is spent.
+type RequirementStatus struct {
+	Condition    string
+	Check        string
+	Satisfied    bool
+	Unverifiable bool
+	Detail       string
+}
+
+// Explain reports each entry precondition of edge against env without deciding
+// the edge. A requirement whose check this router cannot decide is reported as
+// unverifiable rather than satisfied: unknown is not a pass.
+func Explain(ctx context.Context, edge machine.Edge, env Env) []RequirementStatus {
+	statuses := make([]RequirementStatus, 0, len(edge.Requires))
+	for _, requirement := range edge.Requires {
+		status := RequirementStatus{Condition: requirement.Condition, Check: requirement.Check}
+		switch probe, ok := probes[requirement.Check]; {
+		case ok:
+			if err := probe(ctx, env); err != nil {
+				status.Detail = err.Error()
+			} else {
+				status.Satisfied = true
+			}
+		case requirement.Check == "judgement" && env.Judge != nil:
+			if err := env.Judge(ctx, requirement.Condition); err != nil {
+				status.Detail = err.Error()
+			} else {
+				status.Satisfied = true
+			}
+		default:
+			status.Unverifiable = true
+			status.Detail = fmt.Sprintf("this router cannot decide check %q", requirement.Check)
+		}
+		statuses = append(statuses, status)
+	}
+	return statuses
+}
+
 func sortStrings(values []string) {
 	for outer := 1; outer < len(values); outer++ {
 		for inner := outer; inner > 0 && values[inner] < values[inner-1]; inner-- {

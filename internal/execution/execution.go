@@ -419,7 +419,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		resume := resumeSection(current, previousArtifacts(runDir, current, position.attempts[current]+1))
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
-			stepPrompt(id, current, step, state, machineDocument, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
+			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("write step prompt: %w", err))
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/route"
+	"github.com/ayode-institute/hartebeest/internal/router"
 )
 
 // A reviewer produced a correct verdict — `request_changes`, routing "revise",
@@ -35,7 +36,7 @@ func TestStepPromptStatesWhatTheRouterReads(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("plan-reviewed-1", "plan-reviewed",
 		route.Step{Agent: "agent-plan-reviewer", Objective: "review the plan"}, state, document,
-		"/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
 
 	for _, want := range []string{
 		"What the router reads from your artifacts",
@@ -60,8 +61,37 @@ func TestStepPromptOmitsTheContractWithoutGuards(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("implemented-1", "implemented",
 		route.Step{Agent: "agent-implementation", Objective: "implement"}, state, document,
-		"/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
 	if strings.Contains(prompt, "What the router reads from your artifacts") {
 		t.Fatalf("an unguarded state rendered a contract:\n%s", prompt)
+	}
+}
+
+// The dispatcher chooses the disposition. A spent revise budget must be visible
+// in its prompt before it chooses, because the router enforces it only at entry
+// and a shut door stops the route instead of re-routing it.
+func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
+	state := machine.State{
+		Agents: []string{"dispatcher"}, Exit: []string{"findings.disposed"},
+		Next: []machine.Edge{{To: "planned", Requires: []machine.Requirement{
+			{Condition: "agent-plan-reviewer:two-revise-cycles", Check: "plan-revision-budget"},
+		}}},
+	}
+	document := &machine.Machine{States: map[string]machine.State{
+		"disposition": state,
+		"planned":     {Agents: []string{"agent-planning"}},
+	}}
+	spent := []router.Evidence{{Name: "plan.accepted"}, {Name: "plan.accepted"}, {Name: "plan.accepted"}}
+	prompt := string(stepPrompt("disposition-1", "disposition",
+		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
+		router.Env{History: spent}, "/tmp/instance", "", "", nil, nil, ""))
+	if !strings.Contains(prompt, "gate SHUT") || !strings.Contains(prompt, "revise cycles") {
+		t.Fatalf("the prompt hides a shut gate:\n%s", prompt)
+	}
+	fresh := string(stepPrompt("disposition-1", "disposition",
+		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
+		router.Env{History: []router.Evidence{{Name: "plan.accepted"}}}, "/tmp/instance", "", "", nil, nil, ""))
+	if !strings.Contains(fresh, "gate OPEN") {
+		t.Fatalf("the prompt hides an open gate:\n%s", fresh)
 	}
 }

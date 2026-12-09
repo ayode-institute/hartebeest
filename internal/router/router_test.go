@@ -205,3 +205,34 @@ func TestPlanApprovedProbeRefusesARejectedPlan(t *testing.T) {
 		t.Fatalf("an approved plan failed the probe: %v", err)
 	}
 }
+
+// Explain reports a shut gate rather than deciding the edge: the agent that
+// chooses the evidence is the one that needs to know.
+func TestExplainReportsOpenShutAndUnverifiable(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Mkdir(filepath.Join(directory, ".git"), 0700); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	edge := machine.Edge{To: "planned", Requires: []machine.Requirement{
+		{Condition: "agent-planning:P2", Check: "checkout-present"},
+		{Condition: "agent-plan-reviewer:two-revise-cycles", Check: "plan-revision-budget"},
+		{Condition: "P3", Check: "vibes"},
+	}}
+	spent := []Evidence{{Name: "plan.accepted"}, {Name: "plan.accepted"}, {Name: "plan.accepted"}}
+	statuses := Explain(context.Background(), edge, Env{Cwd: directory, History: spent})
+	if len(statuses) != 3 {
+		t.Fatalf("Explain returned %d statuses, want 3", len(statuses))
+	}
+	if !statuses[0].Satisfied {
+		t.Fatalf("checkout-present reported shut: %+v", statuses[0])
+	}
+	if statuses[1].Satisfied || statuses[1].Unverifiable {
+		t.Fatalf("a spent revise budget reported usable: %+v", statuses[1])
+	}
+	if !strings.Contains(statuses[1].Detail, "revise cycles") {
+		t.Fatalf("the shut gate does not say why: %+v", statuses[1])
+	}
+	if !statuses[2].Unverifiable || statuses[2].Satisfied {
+		t.Fatalf("an undecidable check reported usable: %+v", statuses[2])
+	}
+}
