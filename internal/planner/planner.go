@@ -113,7 +113,10 @@ type Options struct {
 
 	Env      []string
 	Password string
-	Reply    ReplySource
+	// TmpRoot and ChildEnvironment are the operator's local runtime policy.
+	TmpRoot          string
+	ChildEnvironment []string
+	Reply            ReplySource
 
 	Now func() time.Time
 }
@@ -351,6 +354,8 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		LogPath:          filepath.Join(directory.Path(), "launch.log"),
 		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
 		ReadyTimeout:     options.ReadyTimeout,
+		TmpRoot:          options.TmpRoot,
+		ChildEnvironment: options.ChildEnvironment,
 	}
 	if paths != nil {
 		launch.StorageRoot = paths.Root

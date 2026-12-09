@@ -29,6 +29,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
+	"github.com/ayode-institute/hartebeest/internal/runtimeconfig"
 	"github.com/ayode-institute/hartebeest/materialize"
 )
 
@@ -490,6 +491,10 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	tmpRoot, childEnv, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
 		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, StorageRoot: *storageRoot,
@@ -497,6 +502,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 		Prompt: *prompt, Context: contextText,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+		TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 	})
 	if err != nil {
 		return err
@@ -588,11 +594,15 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
 	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
+	tmpRoot, childEnv, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
 	options := execution.Options{
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
-		StorageRoot: *storageRoot,
+		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 	}
 	// One relaunch is the fallback for a refusal whose steer never reached a live
 	// session. The wait in reply.NextAssistantAnswer keeps the normal race out of
@@ -688,11 +698,16 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
+	tmpRoot, childEnv, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
 	options := execution.Options{
 		RoutePath: filepath.Join(absolute, "route.accepted.json"), AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: selection.openCode, Blesbok: selection.blesbok,
 		ProviderID: selection.provider, Report: selection.report,
 		ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, StorageRoot: *storageRoot,
+		TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 	}
 	if err := execution.ArchiveStoppedRun(context.Background(), options, absolute); err != nil {
 		return err
@@ -702,6 +717,21 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "archive published %s\n", absolute)
 	return nil
+}
+
+// runtimePolicy loads the operator's local runtime policy. HARTEBEEST_RUNTIME_CONFIG
+// names an alternate file; the default is ~/.config/eland/runtime.json. A
+// missing file is an empty policy.
+func runtimePolicy() (string, []string, error) {
+	path := strings.TrimSpace(os.Getenv("HARTEBEEST_RUNTIME_CONFIG"))
+	if path == "" {
+		path = runtimeconfig.DefaultPath()
+	}
+	config, err := runtimeconfig.Load(path)
+	if err != nil {
+		return "", nil, err
+	}
+	return config.TmpRoot, config.Encoded(), nil
 }
 
 func statusCommand(args []string, stdout, stderr io.Writer) error {

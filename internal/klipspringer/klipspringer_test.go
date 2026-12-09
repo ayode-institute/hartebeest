@@ -56,6 +56,41 @@ func TestEncodeNamesEveryRunOption(t *testing.T) {
 // A storage-v2 launch names the issue state and log directories; a legacy
 // launch keeps exactly the old envelope, so an older Klipspringer still accepts
 // it.
+// The local runtime policy reaches the child through the launch envelope: the
+// scratch filesystem and the ordered environment entries.
+func TestEncodeCarriesTheRuntimePolicy(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{
+		Binary:           "klipspringer",
+		ConfigPath:       filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"),
+		SassabyRoot:      filepath.Join(directory, "mount"),
+		Cwd:              directory,
+		ReadyFile:        filepath.Join(directory, "ready.json"),
+		TmpRoot:          "/var/tmp/eland",
+		ChildEnvironment: []string{"GOTMPDIR=replace:/home/u/.cache/gotmp"},
+	}
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if got := envelope.Options["tmpdir-root"]; got != "/var/tmp/eland" {
+		t.Fatalf("tmpdir-root = %#v", got)
+	}
+	entries, ok := envelope.Options["child-environment"].([]any)
+	if !ok || len(entries) != 1 || entries[0] != "GOTMPDIR=replace:/home/u/.cache/gotmp" {
+		t.Fatalf("child-environment = %#v", envelope.Options["child-environment"])
+	}
+	if _, err := Encode(Options{Binary: "klipspringer", ConfigPath: options.ConfigPath, InstructionsPath: options.InstructionsPath, StateRoot: options.StateRoot, SassabyRoot: options.SassabyRoot, Cwd: directory, ReadyFile: options.ReadyFile, TmpRoot: "relative"}); err == nil {
+		t.Fatal("a relative tmpdir-root was accepted")
+	}
+}
+
 func TestEncodeCarriesStorageDirectoriesOnlyWhenStorageIsUsed(t *testing.T) {
 	directory := t.TempDir()
 	options := Options{

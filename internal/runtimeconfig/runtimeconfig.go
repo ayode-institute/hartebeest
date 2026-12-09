@@ -1,0 +1,118 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package runtimeconfig loads the operator's local runtime policy: the values
+// that belong to THIS host and must never be committed to a repository.
+//
+// It is deliberately separate from the authored configuration document. The
+// configuration describes the fleet; this file describes the machine, so a
+// disk-backed scratch root or a shared build cache is an operator decision, not
+// a repository default. The file is optional: an absent file is an empty
+// policy, not an error.
+package runtimeconfig
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// ErrRuntimeConfig classifies every local policy this package refuses.
+var ErrRuntimeConfig = errors.New("runtime configuration refused")
+
+var namePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// Entry is one declared child-environment value. Mode is one of replace,
+// prepend, append, unset, pass.
+type Entry struct {
+	Name  string `json:"name"`
+	Mode  string `json:"mode"`
+	Value string `json:"value,omitempty"`
+}
+
+// Config is the local runtime policy.
+type Config struct {
+	Version          int     `json:"version"`
+	TmpRoot          string  `json:"tmpRoot,omitempty"`
+	ChildEnvironment []Entry `json:"childEnvironment,omitempty"`
+}
+
+// DefaultPath is the operator's Eland configuration directory. The runtime
+// policy sits beside mcp.json because it belongs to the same host.
+func DefaultPath() string {
+	if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
+		return filepath.Join(base, "eland", "runtime.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "eland", "runtime.json")
+}
+
+// Load reads one policy. A missing file is an empty policy; a malformed file
+// is refused so a typo never silently changes the environment.
+func Load(path string) (Config, error) {
+	if strings.TrimSpace(path) == "" {
+		return Config{}, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Config{}, nil
+		}
+		return Config{}, fmt.Errorf("%w: %v", ErrRuntimeConfig, err)
+	}
+	var config Config
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return Config{}, fmt.Errorf("%w: %s: %v", ErrRuntimeConfig, path, err)
+	}
+	if config.Version != 1 {
+		return Config{}, fmt.Errorf("%w: %s: version must be 1", ErrRuntimeConfig, path)
+	}
+	if config.TmpRoot != "" && !filepath.IsAbs(config.TmpRoot) {
+		return Config{}, fmt.Errorf("%w: %s: tmpRoot must be an absolute path", ErrRuntimeConfig, path)
+	}
+	for _, entry := range config.ChildEnvironment {
+		if !namePattern.MatchString(entry.Name) {
+			return Config{}, fmt.Errorf("%w: %s: %q is not an environment name", ErrRuntimeConfig, path, entry.Name)
+		}
+		switch entry.Mode {
+		case "replace", "prepend", "append":
+			if entry.Value == "" {
+				return Config{}, fmt.Errorf("%w: %s: %s=%s needs a value", ErrRuntimeConfig, path, entry.Name, entry.Mode)
+			}
+		case "unset", "pass":
+			if entry.Value != "" {
+				return Config{}, fmt.Errorf("%w: %s: %s=%s takes no value", ErrRuntimeConfig, path, entry.Name, entry.Mode)
+			}
+		default:
+			return Config{}, fmt.Errorf("%w: %s: %s has unknown mode %q", ErrRuntimeConfig, path, entry.Name, entry.Mode)
+		}
+	}
+	return config, nil
+}
+
+// Encoded renders the entries in the NAME=mode:value form the launch envelope
+// carries. Klipspringer remains the authority on which names are refused.
+func (c Config) Encoded() []string {
+	out := make([]string, 0, len(c.ChildEnvironment))
+	for _, entry := range c.ChildEnvironment {
+		switch entry.Mode {
+		case "unset", "pass":
+			out = append(out, entry.Name+"="+entry.Mode)
+		default:
+			out = append(out, entry.Name+"="+entry.Mode+":"+entry.Value)
+		}
+	}
+	return out
+}
