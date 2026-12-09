@@ -156,6 +156,13 @@ func renderRefs(builder *strings.Builder, title string, refs []HandoffRef) {
 // renderEvidenceSchema shows the exact answer shape, including the handoff a
 // non-terminal state owes the phase its evidence routes to.
 func renderEvidenceSchema(builder *strings.Builder, id string, exit []string, terminal bool) {
+	if !terminal {
+		// The validator enforces these bounds; the schema must state them. A
+		// planning step wrote a 258-byte nowTrue entry here and the route was
+		// refused after the step had done its work.
+		fmt.Fprintf(builder, "Handoff limits: each of nowTrue, must, mustNot, alreadySettled and yoursToDecide carries at most %d entries and each entry at most %d bytes; read and doNotRead name at most %d artifacts and each why is at most %d bytes.\n\n",
+			maxHandoffEntries, maxHandoffEntryBytes, maxHandoffReads, maxHandoffEntryBytes)
+	}
 	fmt.Fprintf(builder, "```json\n{\n  \"version\": 1,\n  \"step\": %q,\n  \"evidence\": [\n", id)
 	for index, name := range exit {
 		comma := ","
