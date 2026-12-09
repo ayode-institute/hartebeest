@@ -121,7 +121,7 @@ func runSupervisor(ctx context.Context, configuration *config.Config, options Op
 		InstructionsPath: packet.ManifestPath(),
 		StateRoot:        filepath.Join(directory, "klipspringer"),
 		SassabyRoot:      planning.SassabyRoot,
-		Cwd:              planning.Cwd,
+		ProjectDirectory: planning.Cwd,
 		ReadyFile:        filepath.Join(directory, "ready.json"),
 		PromptFile:       promptPath,
 		Report:           report,

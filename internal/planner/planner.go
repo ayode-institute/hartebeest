@@ -341,7 +341,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		InstructionsPath: plannerPacket.ManifestPath(),
 		StateRoot:        state,
 		SassabyRoot:      options.SassabyRoot,
-		Cwd:              options.Cwd,
+		ProjectDirectory: options.Cwd,
 		ReadyFile:        filepath.Join(directory.Path(), "ready.json"),
 		PromptFile:       filepath.Join(directory.Path(), planningPrompt.Path),
 		Report:           options.Report,

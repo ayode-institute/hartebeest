@@ -236,12 +236,16 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// re-recorded with a reason. It moves neither the walk nor the counters.
 			continue
 		case "routed":
-			// A routing record is derived: the completed entry before it already
-			// re-selects the same edge from the same evidence.
-			if entry.FromState != previous || entry.ToState != current {
-				return nil, "", nil, fmt.Errorf("%w: journal entry %d routed %q -> %q, but the walk went %q -> %q",
-					ErrExecution, index+1, entry.FromState, entry.ToState, previous, current)
+			// The routed entry is the authority on the walk that actually ran.
+			// A completed entry re-selects its edge from the verdict evidence,
+			// but convergence can override that edge (a repeated finding routes
+			// to disposition while the verdict still says approve). Trusting the
+			// re-selection instead refused exactly that journal on resume.
+			if entry.FromState != previous {
+				return nil, "", nil, fmt.Errorf("%w: journal entry %d routed %q -> %q, but the walk was at %q",
+					ErrExecution, index+1, entry.FromState, entry.ToState, previous)
 			}
+			current = entry.ToState
 			continue
 		default:
 			return nil, "", nil, fmt.Errorf("%w: journal entry %d has outcome %q", ErrExecution, index+1, entry.Outcome)
@@ -446,7 +450,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			InstructionsPath: packet.ManifestPath(),
 			StateRoot:        filepath.Join(instanceDir, "klipspringer"),
 			SassabyRoot:      planning.SassabyRoot,
-			Cwd:              planning.Cwd,
+			ProjectDirectory: planning.Cwd,
 			ReadyFile:        filepath.Join(instanceDir, "ready.json"),
 			PromptFile:       filepath.Join(instanceDir, "prompt.txt"),
 			Report:           report,

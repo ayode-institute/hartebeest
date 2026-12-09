@@ -48,7 +48,7 @@ type Options struct {
 	InstructionsPath string
 	StateRoot        string
 	SassabyRoot      string
-	Cwd              string
+	ProjectDirectory string
 	ReadyFile        string
 	PromptFile       string
 	Report           string
@@ -99,12 +99,12 @@ type Envelope struct {
 // Encode validates one launch and returns the envelope bytes.
 func Encode(options Options) ([]byte, error) {
 	for name, path := range map[string]string{
-		"config":       options.ConfigPath,
-		"instructions": options.InstructionsPath,
-		"state-root":   options.StateRoot,
-		"sassaby-root": options.SassabyRoot,
-		"cwd":          options.Cwd,
-		"ready-file":   options.ReadyFile,
+		"config":           options.ConfigPath,
+		"instructions":     options.InstructionsPath,
+		"state-root":       options.StateRoot,
+		"sassaby-root":     options.SassabyRoot,
+		"projectDirectory": options.ProjectDirectory,
+		"ready-file":       options.ReadyFile,
 	} {
 		if !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("%w: %s must be an absolute path: %q", ErrLaunch, name, path)
@@ -133,15 +133,15 @@ func Encode(options Options) ([]byte, error) {
 		return nil, fmt.Errorf("%w: provider-id must be blesbok or modelrouter", ErrLaunch)
 	}
 	values := map[string]any{
-		"config":       options.ConfigPath,
-		"instructions": options.InstructionsPath,
-		"state-root":   options.StateRoot,
-		"sassaby-root": options.SassabyRoot,
-		"cwd":          options.Cwd,
-		"ready-file":   options.ReadyFile,
-		"opencode":     defaultName(options.OpenCode, "opencode"),
-		"blesbok":      defaultName(options.Blesbok, "blesbok"),
-		"provider-id":  provider,
+		"config":           options.ConfigPath,
+		"instructions":     options.InstructionsPath,
+		"state-root":       options.StateRoot,
+		"sassaby-root":     options.SassabyRoot,
+		"projectDirectory": options.ProjectDirectory,
+		"ready-file":       options.ReadyFile,
+		"opencode":         defaultName(options.OpenCode, "opencode"),
+		"blesbok":          defaultName(options.Blesbok, "blesbok"),
+		"provider-id":      provider,
 	}
 	if options.StorageRoot != "" {
 		values["storage-root"] = options.StorageRoot

@@ -86,7 +86,7 @@ func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 		InstructionsPath: packet.ManifestPath(),
 		StateRoot:        filepath.Join(instanceDir, "klipspringer"),
 		SassabyRoot:      planning.SassabyRoot,
-		Cwd:              planning.Cwd,
+		ProjectDirectory: planning.Cwd,
 		ReadyFile:        filepath.Join(instanceDir, "ready.json"),
 		PromptFile:       promptPath,
 		Report:           report,

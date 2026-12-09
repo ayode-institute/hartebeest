@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -75,6 +76,8 @@ usage:
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
   hartebeest status --run DIR              print a run's route and journal
             [--storage-root DIR]             (reconcile the issue leaf's @state rows)
+  hartebeest env --run DIR --step STEP      print the effective child environment for a step
+            [--klipspringer PATH]            (no launch; the run-config decides)
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
                    [--interrupt]           interrupt the current turn and deliver immediately
                    [--klipspringer PATH]
@@ -126,6 +129,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCommand(args[1:], stdout, stderr, false)
 	case "resume":
 		return runCommand(args[1:], stdout, stderr, true)
+	case "env":
+		return envCommand(args[1:], stdout, stderr)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
 	case "archive":
@@ -732,6 +737,32 @@ func runtimePolicy() (string, []string, error) {
 		return "", nil, err
 	}
 	return config.TmpRoot, config.Encoded(), nil
+}
+
+// envCommand prints the effective child environment one step's recorded
+// run-config resolves to. It launches nothing; Klipspringer's own env command
+// is the single implementation of the merge.
+func envCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("env", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "path to the run directory")
+	step := set.String("step", "", "step id")
+	klipspringer := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if strings.TrimSpace(*runDir) == "" || strings.TrimSpace(*step) == "" {
+		return fmt.Errorf("%w: env requires --run and --step", errUsage)
+	}
+	envelope := filepath.Join(*runDir, "steps", *step, "launch.json")
+	if _, err := os.Stat(envelope); err != nil {
+		return fmt.Errorf("env: no launch envelope for step %q: %w", *step, err)
+	}
+	command := exec.Command(*klipspringer, "env", "--run-config", envelope)
+	command.Stdout = stdout
+	command.Stderr = stderr
+	return command.Run()
 }
 
 func statusCommand(args []string, stdout, stderr io.Writer) error {
