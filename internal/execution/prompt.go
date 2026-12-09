@@ -103,6 +103,7 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d chars each, at most %d artifact references. It is a brief, not a transcript.\n",
 			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryBytes, maxHandoffReads)
 	}
+	builder.WriteString("- If the question tool refuses (it has no answer), record the blocker in your evidence and end the step; do not re-ask. The route's disposition handles it.\n")
 	builder.WriteString("- No prose, no code fence, no second object.\n")
 	builder.WriteString("- That JSON object must be your FINAL assistant message. Do not end the step on a tool call: after the last tool result, send the JSON as your next and final message.")
 	return []byte(builder.String())
