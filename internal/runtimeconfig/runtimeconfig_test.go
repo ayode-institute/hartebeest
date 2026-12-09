@@ -61,11 +61,11 @@ func TestLoadEncodesTheLocalPolicy(t *testing.T) {
 
 func TestLoadRefusesAMalformedPolicy(t *testing.T) {
 	for name, body := range map[string]string{
-		"version": `{"version": 2}`,
+		"version":       `{"version": 2}`,
 		"relative root": `{"version": 1, "tmpRoot": "tmp"}`,
-		"bad name": `{"version": 1, "childEnvironment": [{"name": "lower", "mode": "replace", "value": "x"}]}`,
-		"bad mode": `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "merge", "value": "x"}]}`,
-		"no value": `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "replace"}]}`,
+		"bad name":      `{"version": 1, "childEnvironment": [{"name": "lower", "mode": "replace", "value": "x"}]}`,
+		"bad mode":      `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "merge", "value": "x"}]}`,
+		"no value":      `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "replace"}]}`,
 		"unknown field": `{"version": 1, "extra": true}`,
 	} {
 		t.Run(name, func(t *testing.T) {
