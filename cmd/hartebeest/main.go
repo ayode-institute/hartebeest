@@ -459,6 +459,20 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if set.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
 	}
+	localPath := strings.TrimSpace(os.Getenv("HARTEBEEST_LOCAL_CONFIG"))
+	if localPath == "" {
+		localPath = runtimeconfig.DefaultLocalPath()
+	}
+	local, localErr := runtimeconfig.LoadLocal(localPath)
+	if localErr != nil {
+		return localErr
+	}
+	if strings.TrimSpace(*sassabyRoot) == "" {
+		*sassabyRoot = local.RegistryDirectory
+	}
+	if strings.TrimSpace(*registryRoot) == "" && local.RegistryDirectory != "" {
+		*registryRoot = local.RegistryDirectory
+	}
 	for name, value := range map[string]string{
 		"--config": *configPath, "--machine": *machinePath, "--cwd": *cwd,
 		"--state-root": *stateRoot, "--sassaby-root": *sassabyRoot, "--prompt": *prompt,
