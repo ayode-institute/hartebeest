@@ -337,6 +337,13 @@ MIT. See [LICENSE](LICENSE). Source-file headers carry the ĀYŌDÈ notice and
 | `agents/catalog.json` | the derived capability catalog (`hartebeest catalog build`) |
 | `agents/<role>/manifest.json` | one instruction packet per declared agent |
 | `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `childEnvironment`); optional and never committed |
+| `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
 | `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
 
 The local runtime policy is read by `plan`, `run` and `resume`; `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every Klipspringer launch as `tmpdir-root` and `child-environment`.
+
+A `${file:key}` reference is resolved when the local file loads. Only files
+under the operator's configuration directories (`~/.config`,
+`$XDG_CONFIG_HOME`) are readable, the selected value must be a string, and a
+missing file or key is refused by name. `plan` uses `registryDirectory` for
+both `--sassaby-root` and `--registry-root` when those flags are omitted.
