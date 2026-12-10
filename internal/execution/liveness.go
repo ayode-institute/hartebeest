@@ -136,7 +136,7 @@ func parseTimestamp(raw string) (time.Time, bool) {
 // the legacy layout: the leaf keeps the records, the state keeps the live
 // snapshot. Reading the leaf alone in a v2 run finds nothing, and an instance
 // that died would wait for the idle window instead of being seen.
-func livenessDeclaration(leaf, stateDir, instance string) func(context.Context) (reply.Declaration, bool) {
+func livenessDeclaration(leaf, stateDir, toolsPath, instance string) func(context.Context) (reply.Declaration, bool) {
 	livePath, supervisionPath := "", ""
 	switch {
 	case strings.TrimSpace(stateDir) != "":
@@ -169,6 +169,17 @@ func livenessDeclaration(leaf, stateDir, instance string) func(context.Context) 
 			verdict = "dead"
 			evidence = fmt.Sprintf("%s; the record has not been published for %s", evidence, time.Since(published).Round(time.Second))
 		}
+		// A tool call that was handed to its tool and has not ended keeps the
+		// instance working: the stream is silent because the tool is running, and
+		// the tool's own progress is the evidence. The liveness row cannot see it —
+		// tool execution belongs to the lifecycle feed, not to the model stream —
+		// so a suite that runs for twenty minutes would otherwise be called idle.
+		if verdict == "stalled" {
+			if tool, open := openCall(toolsPath); open {
+				verdict = "working"
+				evidence = fmt.Sprintf("%s; tool call %q is executing", evidence, tool)
+			}
+		}
 		if verdict == "working" {
 			if dead, why := supervisedDead(supervisionPath, instance); dead {
 				verdict = "dead"
@@ -183,6 +194,42 @@ func livenessDeclaration(leaf, stateDir, instance string) func(context.Context) 
 		}, true
 	}
 	return declaration
+}
+
+// openCall reports the newest tool call when it was handed to its tool and has
+// not ended. A row that names a tool with no `end` phase and carries the input's
+// size and digest means the arguments completed and the tool owns the call.
+func openCall(path string) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		line := strings.TrimSpace(lines[index])
+		if line == "" {
+			continue
+		}
+		var row struct {
+			Tool       string `json:"tool"`
+			Phase      string `json:"phase"`
+			InputBytes int64  `json:"inputBytes"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil {
+			continue
+		}
+		if row.Phase == "end" {
+			return "", false
+		}
+		if row.Tool != "" && row.InputBytes > 0 {
+			return row.Tool, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // supervisedDead reports a supervisor that says the instance is not running. An

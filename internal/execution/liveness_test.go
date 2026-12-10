@@ -35,7 +35,7 @@ func TestLivenessDeclarationReadsTheNewestRow(t *testing.T) {
 	writeCollection(t, leaf, "@liveness",
 		`{"v":1,"ts":"2026-12-05T04:40:00Z","state":"thinking","verdict":"working","instance":"instance-fixture"}`,
 		`{"v":1,"ts":"`+now+`","state":"tool_input","progressSeq":412,"lastProgressAt":"`+now+`","idleMs":1100,"verdict":"working","instance":"instance-fixture","sinceStart":{"reasoningChars":10963,"contentChars":0,"toolArgChars":2216,"endedToolCalls":6,"turns":0}}`)
-	declaration, ok := livenessDeclaration(leaf, "", testInstance)(context.Background())
+	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
 	if !ok {
 		t.Fatal("a published record produced no declaration")
 	}
@@ -56,7 +56,7 @@ func TestLivenessDeclarationCallsAStaleRecordDead(t *testing.T) {
 	old := time.Now().Add(-5 * livenessStale).UTC().Format(time.RFC3339Nano)
 	writeCollection(t, leaf, "@liveness",
 		`{"v":1,"ts":"`+old+`","state":"thinking","verdict":"working","instance":"instance-fixture","idleMs":100}`)
-	declaration, ok := livenessDeclaration(leaf, "", testInstance)(context.Background())
+	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
 	if !ok || declaration.Verdict != "dead" {
 		t.Fatalf("a stale record read as %+v", declaration)
 	}
@@ -73,7 +73,7 @@ func TestLivenessDeclarationDefersToTheSupervisor(t *testing.T) {
 	writeCollection(t, leaf, "@liveness",
 		`{"v":1,"ts":"`+now+`","state":"thinking","verdict":"working","instance":"instance-fixture","idleMs":100}`)
 	writeCollection(t, leaf, "@supervision", `{"v":1,"ts":"`+now+`","alive":false,"instance":"instance-fixture"}`)
-	declaration, ok := livenessDeclaration(leaf, "", testInstance)(context.Background())
+	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
 	if !ok || declaration.Verdict != "dead" {
 		t.Fatalf("a supervised-dead instance read as %+v", declaration)
 	}
@@ -93,11 +93,11 @@ func TestLivenessDeclarationSelectsItsInstance(t *testing.T) {
 	writeCollection(t, leaf, "@supervision",
 		`{"v":1,"ts":"`+now+`","alive":false,"instance":"observer-b"}`)
 
-	worker, ok := livenessDeclaration(leaf, "", "worker-a")(context.Background())
+	worker, ok := livenessDeclaration(leaf, "", "", "worker-a")(context.Background())
 	if !ok || worker.Verdict != "working" {
 		t.Fatalf("the worker read the observer's supervisor row: %+v", worker)
 	}
-	observer, ok := livenessDeclaration(leaf, "", "observer-b")(context.Background())
+	observer, ok := livenessDeclaration(leaf, "", "", "observer-b")(context.Background())
 	if !ok || observer.Verdict != "dead" {
 		t.Fatalf("the observer did not read its own supervisor row: %+v", observer)
 	}
@@ -107,12 +107,12 @@ func TestLivenessDeclarationSelectsItsInstance(t *testing.T) {
 // evidence of death on its own.
 func TestLivenessDeclarationIsAbsentWithoutARecord(t *testing.T) {
 	leaf := t.TempDir()
-	if _, ok := livenessDeclaration(leaf, "", testInstance)(context.Background()); ok {
+	if _, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background()); ok {
 		t.Fatal("an empty leaf produced a declaration")
 	}
 	// A run with no leaf has no record to read, and the reply reader is given no
 	// declaration at all rather than an empty one.
-	if declaration := livenessDeclaration("", "", testInstance); declaration != nil {
+	if declaration := livenessDeclaration("", "", "", testInstance); declaration != nil {
 		if _, ok := declaration(context.Background()); ok {
 			t.Fatal("a run with no leaf produced a declaration")
 		}
@@ -129,7 +129,7 @@ func TestLivenessDeclarationReadsTheStateRecord(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	writeJSONFile(t, filepath.Join(state, "liveness.json"),
 		`{"v":1,"ts":"`+now+`","state":"idle","verdict":"dead","instance":"`+testInstance+`","idleMs":1611}`)
-	declaration, ok := livenessDeclaration(leaf, state, testInstance)(context.Background())
+	declaration, ok := livenessDeclaration(leaf, state, "", testInstance)(context.Background())
 	if !ok {
 		t.Fatal("a state record produced no declaration")
 	}
@@ -138,7 +138,7 @@ func TestLivenessDeclarationReadsTheStateRecord(t *testing.T) {
 	}
 
 	// A record for another instance says nothing about this one.
-	if _, ok := livenessDeclaration(leaf, state, "another-instance")(context.Background()); ok {
+	if _, ok := livenessDeclaration(leaf, state, "", "another-instance")(context.Background()); ok {
 		t.Fatal("another instance's record was read as this one's")
 	}
 
@@ -147,7 +147,7 @@ func TestLivenessDeclarationReadsTheStateRecord(t *testing.T) {
 		`{"instance":"`+testInstance+`","alive":false}`)
 	writeJSONFile(t, filepath.Join(state, "liveness.json"),
 		`{"v":1,"ts":"`+now+`","state":"tool_input","verdict":"working","instance":"`+testInstance+`","idleMs":100}`)
-	declaration, ok = livenessDeclaration(leaf, state, testInstance)(context.Background())
+	declaration, ok = livenessDeclaration(leaf, state, "", testInstance)(context.Background())
 	if !ok || declaration.Verdict != "dead" || !strings.Contains(declaration.Evidence, "not alive") {
 		t.Fatalf("a supervisor that says the instance is gone = %+v %v", declaration, ok)
 	}
@@ -161,5 +161,37 @@ func writeJSONFile(t *testing.T, path, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body+"\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A tool that is executing is progress: the model stream is silent because the
+// tool owns the turn, and a suite may run for twenty minutes. The liveness row
+// cannot see that, so the declaration reads the tool lifecycle.
+func TestLivenessDeclarationKeepsASubmittedCallWorking(t *testing.T) {
+	leaf := t.TempDir()
+	state := t.TempDir()
+	tools := filepath.Join(t.TempDir(), "tools.jsonl")
+	old := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
+	writeJSONFile(t, filepath.Join(state, "liveness.json"),
+		`{"v":1,"ts":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","state":"idle","verdict":"stalled","instance":"`+testInstance+`","idleMs":1200000,"lastProgressAt":"`+old+`"}`)
+
+	// No call: the stalled verdict stands.
+	declaration, ok := livenessDeclaration(leaf, state, "", testInstance)(context.Background())
+	if !ok || declaration.Verdict != "stalled" {
+		t.Fatalf("a silent instance = %+v %v", declaration, ok)
+	}
+
+	// A submitted call that has not ended: the instance is executing it.
+	writeJSONFile(t, tools, `{"ts":"`+old+`","tool":"api-check_run_specs","phase":"start","callId":"c1","inputBytes":1076}`)
+	declaration, ok = livenessDeclaration(leaf, state, tools, testInstance)(context.Background())
+	if !ok || declaration.Verdict != "working" || !strings.Contains(declaration.Evidence, "\"api-check_run_specs\" is executing") {
+		t.Fatalf("a submitted call = %+v %v", declaration, ok)
+	}
+
+	// Once the call ends, the silence is the instance's own again.
+	writeJSONFile(t, tools, `{"ts":"`+old+`","tool":"api-check_run_specs","phase":"end","callId":"c1"}`)
+	declaration, ok = livenessDeclaration(leaf, state, tools, testInstance)(context.Background())
+	if !ok || declaration.Verdict != "stalled" {
+		t.Fatalf("an ended call = %+v %v", declaration, ok)
 	}
 }
