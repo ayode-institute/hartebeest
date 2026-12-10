@@ -444,6 +444,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
+		// The step names the MCP servers it requires; the declaration is written
+		// beside the prompt so the launch carries a complete, inspectable record
+		// of what will be started from the worktree.
+		mcpPath := ""
+		if len(step.MCP) > 0 {
+			mcpPath = filepath.Join(instanceDir, "mcp.worktree.json")
+			if err := writeWorktreeMCP(mcpPath, step.MCP, configuration.MCPServers()); err != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+			}
+		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
 			ConfigPath:       frozenPath(runDir, "agents.projection.json"),
@@ -465,6 +475,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			ReadyTimeout:     options.ReadyTimeout,
 			TmpRoot:          options.TmpRoot,
 			ChildEnvironment: options.ChildEnvironment,
+			MCPWorktreePath:  mcpPath,
 		}
 		if store.enabled() {
 			launch.StorageRoot = store.paths.Root

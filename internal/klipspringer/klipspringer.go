@@ -86,6 +86,11 @@ type Options struct {
 	// ChildEnvironment is the ordered NAME=mode:value set the child receives
 	// after Klipspringer's own environment is built.
 	ChildEnvironment []string
+	// MCPWorktreePath is the declaration of the MCP servers this step requires:
+	// the servers the route named, with the build and launch specification from
+	// the configuration. Klipspringer builds each at the worktree's head and
+	// starts it for the session. Empty starts none.
+	MCPWorktreePath string
 }
 
 // Envelope is the closed versioned document `klipspringer run --run-config`
@@ -184,6 +189,12 @@ func Encode(options Options) ([]byte, error) {
 			return nil, fmt.Errorf("%w: report must be an absolute path", ErrLaunch)
 		}
 		values["report"] = options.Report
+	}
+	if options.MCPWorktreePath != "" {
+		if !filepath.IsAbs(options.MCPWorktreePath) {
+			return nil, fmt.Errorf("%w: mcp-worktree must be an absolute path", ErrLaunch)
+		}
+		values["mcp-worktree"] = options.MCPWorktreePath
 	}
 	if options.TmpRoot != "" {
 		if !filepath.IsAbs(options.TmpRoot) {
