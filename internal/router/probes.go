@@ -149,6 +149,44 @@ func probePlanCheck(ctx context.Context, env Env) error {
 	return fmt.Errorf("the plan checker refused the plan: %s", message)
 }
 
+// probePlanReviewRouting requires a plan review that names an owner decision to
+// route as one. A finding that asks the plan to choose between outcomes is not a
+// correction the planner can patch: sent down "revise" it makes the choice itself,
+// rewrites the sections around it, and the next review finds the new material
+// wrong. The same defect produced a 247-line revision and three fresh findings
+// while a 44-line revision of local corrections was approved.
+func probePlanReviewRouting(_ context.Context, env Env) error {
+	verdict, err := newestDocument(env.History, "plan-review.verdict")
+	if err != nil || verdict == nil {
+		return nil
+	}
+	root, ok := verdict.(map[string]any)
+	if !ok {
+		return nil
+	}
+	routing, _ := root["routing"].(string)
+	if strings.TrimSpace(routing) != "revise" {
+		return nil
+	}
+	findings, _ := root["findings"].([]any)
+	var owners []string
+	for _, entry := range findings {
+		item, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if decision, _ := item["decision"].(string); decision == "owner" {
+			id, _ := item["id"].(string)
+			owners = append(owners, id)
+		}
+	}
+	if len(owners) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the plan review routed revise while %d finding(s) need an owner decision: %s",
+		len(owners), strings.Join(owners, ", "))
+}
+
 // probeFindingsDisposed requires the disposition to name every finding of the
 // review it is deciding. A decision that accepts a verdict without saying what it
 // accepted has no memory: the next round reads the same findings as new work, and
