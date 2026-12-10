@@ -27,8 +27,15 @@ var ErrReply = errors.New("reply refused")
 // restarts it.
 const DefaultIdleTimeout = 20 * time.Minute
 
-// maxReplyBytes bounds the raw planner reply before extraction.
-const maxReplyBytes = 1 << 20
+// maxReplyBytes bounds the message page and the raw reply before extraction.
+//
+// The page holds the last turns of a session, and a session that ran a suite
+// carries the tool calls that started it: a review that ran the BVT once
+// answered with a page of eight megabytes. The bound exists so a runaway session
+// cannot exhaust memory, not to refuse a step's own record, so it is sized for
+// the largest legitimate page — thirty-two turns of tool calls — rather than for
+// an ordinary answer.
+const maxReplyBytes = 16 << 20
 
 // Source returns the final assistant message of one agent session.
 // D4 option A is the production implementation; a test supplies its own.
