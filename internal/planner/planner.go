@@ -402,7 +402,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if reason, refused := plannerRefusal(object); refused {
 		return refusal(directory, paths, "planner-refused", "", "", reason, replyInput, now)
 	}
-	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt})
+	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted()})
 	if err != nil {
 		rule, step := refusalLocation(err.Error())
 		return refusal(directory, paths, "route-refused", rule, step, err.Error(), replyInput, now)

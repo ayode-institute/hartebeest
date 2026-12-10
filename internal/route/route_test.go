@@ -208,3 +208,32 @@ func TestParseRefusesMoreThanSixtyFourStates(t *testing.T) {
 		t.Fatalf("Parse = %v; want an R9 state-count refusal", err)
 	}
 }
+
+// A step may declare the MCP servers it requires, and every name must be inside
+// the subset its agent is permitted. The declaration is what a launcher acts on,
+// so an unchecked name is refused rather than trusted.
+func TestParseChecksDeclaredMCPServers(t *testing.T) {
+	m, base := fixture(t)
+	declared := strings.Replace(base,
+		`"build": {"agent": "implementer", "objective": "Make the change"}`,
+		`"build": {"agent": "implementer", "objective": "Make the change", "mcp": ["api-check"]}`, 1)
+	agents := []string{"router", "planner", "implementer"}
+	permitted := map[string][]string{"implementer": {"api-check"}}
+
+	if _, err := Parse([]byte(declared), m, Options{Agents: agents, MCP: permitted}); err != nil {
+		t.Fatalf("a permitted declaration was refused: %v", err)
+	}
+	if _, err := Parse([]byte(declared), m, Options{Agents: agents}); err == nil ||
+		!strings.Contains(err.Error(), "supplies no permitted sets") {
+		t.Fatalf("an unchecked declaration was accepted: %v", err)
+	}
+	if _, err := Parse([]byte(declared), m, Options{Agents: agents, MCP: map[string][]string{"implementer": {"ops-console"}}}); err == nil ||
+		!strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("a server outside the agent's subset was accepted: %v", err)
+	}
+	twice := strings.Replace(declared, `"mcp": ["api-check"]`, `"mcp": ["api-check", "api-check"]`, 1)
+	if _, err := Parse([]byte(twice), m, Options{Agents: agents, MCP: permitted}); err == nil ||
+		!strings.Contains(err.Error(), "twice") {
+		t.Fatalf("a repeated declaration was accepted: %v", err)
+	}
+}

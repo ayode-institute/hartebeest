@@ -923,7 +923,7 @@ func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
-	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt)})
+	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt), MCP: configuration.MCPPermitted()})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}

@@ -460,3 +460,92 @@ func TestTransitionValidatorSpecialRole(t *testing.T) {
 		t.Fatalf("legacy TransitionValidatorAgent = %q", got)
 	}
 }
+
+// mcpDocument builds a configuration whose servers and per-agent subsets are
+// supplied by the test.
+func mcpDocument(servers, agents string) string {
+	return `{
+  "providers": {
+    "example": {
+      "api": "chat-completions",
+      "base_url": "https://provider.example/v1",
+      "api_key_env": "EXAMPLE_PROVIDER_API_KEY",
+      "models": {"default": {"id": "replace-with-your-model", "context_window_tokens": 131072}}
+    }
+  },
+  "agents": ` + agents + `,
+  "mcp": {"servers": ` + servers + `},
+  ` + defaultNodes() + `
+}`
+}
+
+const exampleAgents = `{
+    "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
+    "implementer": {"selection": "preferred", "mcp": ["api-check"], "choices": [{"provider": "example", "model": "default"}]}
+  }`
+
+const exampleServers = `{
+    "api-check": {"path": "tools/api-check", "build": ["go", "build", "-o", ".build/api-check", "."]},
+    "ops-console": {"path": "tools/ops-console", "build": ["go", "build", "."], "args": ["--silo", "development"]}
+  }`
+
+// A role may declare a subset of the known servers, and the subset is what a
+// step's declaration is later checked against.
+func TestParseReadsMCPServersAndPermittedSubset(t *testing.T) {
+	cfg, err := Parse([]byte(mcpDocument(exampleServers, exampleAgents)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got, ok := cfg.MCPServers()["api-check"]; !ok || got.Path != "tools/api-check" || len(got.Build) == 0 {
+		t.Fatalf("MCPServers() = %+v", cfg.MCPServers())
+	}
+	if got, want := strings.Join(cfg.MCPPermittedFor("implementer"), ","), "api-check"; got != want {
+		t.Fatalf("MCPPermittedFor(implementer) = %q, want %q", got, want)
+	}
+	if got := cfg.MCPPermittedFor("orchestrator"); len(got) != 0 {
+		t.Fatalf("orchestrator permits %v, want none", got)
+	}
+}
+
+// The three levels are checked at parse time: a permitted name must exist, and
+// a server must be launchable from the worktree.
+func TestParseRefusesAMalformedMCPBlock(t *testing.T) {
+	cases := []struct{ name, servers, agents, expect string }{
+		{
+			"undefiend permitted",
+			`{"api-check": {"path": "tools/api-check", "build": ["go"]}}`,
+			strings.Replace(exampleAgents, `["api-check"]`, `["missing"]`, 1),
+			"does not define",
+		},
+		{
+			"repeated permitted",
+			`{"api-check": {"path": "tools/api-check", "build": ["go"]}}`,
+			strings.Replace(exampleAgents, `["api-check"]`, `["api-check", "api-check"]`, 1),
+			"repeats mcp server",
+		},
+		{
+			"absolute path",
+			`{"api-check": {"path": "/opt/api-check", "build": ["go"]}}`,
+			exampleAgents,
+			"clean relative path",
+		},
+		{
+			"no build",
+			`{"api-check": {"path": "tools/api-check"}}`,
+			exampleAgents,
+			"no build command",
+		},
+		{
+			"bad name",
+			`{"API Check": {"path": "tools/api-check", "build": ["go"]}}`,
+			strings.Replace(exampleAgents, `["api-check"]`, `["API Check"]`, 1),
+			"must match",
+		},
+	}
+	for _, item := range cases {
+		_, err := Parse([]byte(mcpDocument(item.servers, item.agents)))
+		if err == nil || !strings.Contains(err.Error(), item.expect) {
+			t.Fatalf("%s: Parse = %v, want %q", item.name, err, item.expect)
+		}
+	}
+}

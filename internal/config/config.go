@@ -36,6 +36,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -94,6 +95,7 @@ type document struct {
 	SpecialAgents map[string]json.RawMessage `json:"special-agents"`
 	Instructions  map[string]json.RawMessage `json:"instructions"`
 	Capabilities  json.RawMessage            `json:"capabilities"`
+	MCP           json.RawMessage            `json:"mcp"`
 }
 
 // Config is a validated configuration document. Load additionally resolves and
@@ -108,10 +110,15 @@ type Config struct {
 	instructionDirs map[string]string
 	catalogPath     string
 	catalogFile     string
+	mcp             MCP
 
 	packets map[string]*packet.Packet
 	catalog *catalog.Catalog
 }
+
+// mcpServerName is the shape a server name must have: it becomes part of a tool
+// name an agent sees, so it stays lower-case and hyphenated.
+var mcpServerName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 func refuse(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrConfig, fmt.Sprintf(format, args...))
@@ -155,12 +162,17 @@ func Parse(raw []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	mcp, err := parseMCP(doc.MCP, doc.Agents)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		raw:             append([]byte(nil), raw...),
 		agents:          sortedKeys(doc.Agents),
 		special:         special,
 		instructionDirs: instructions,
 		catalogPath:     catalogPath,
+		mcp:             mcp,
 	}, nil
 }
 
@@ -325,6 +337,91 @@ func parseInstructions(raw map[string]json.RawMessage, agents map[string]json.Ra
 		}
 	}
 	return dirs, nil
+}
+
+// MCPServer is one MCP server a configuration may launch: where the tool lives
+// in the worktree a route manages, how it is built at the checked-out head, and
+// the fixed arguments it is started with. The route names servers; it never
+// names a command.
+type MCPServer struct {
+	Path  string   `json:"path"`
+	Build []string `json:"build,omitempty"`
+	Args  []string `json:"args,omitempty"`
+	Ready string   `json:"ready,omitempty"`
+}
+
+// MCP is the configuration's known servers and the subset each agent may
+// declare on a step. The three levels are nested by construction: a step's
+// declaration must sit inside its agent's subset, which must sit inside this
+// known set. A name absent here cannot be launched at all.
+type MCP struct {
+	Servers   map[string]MCPServer
+	Permitted map[string][]string
+}
+
+// MCPServers is the known server set, keyed by name.
+func (c *Config) MCPServers() map[string]MCPServer { return c.mcp.Servers }
+
+// MCPPermitted is each agent's permitted subset.
+func (c *Config) MCPPermitted() map[string][]string { return c.mcp.Permitted }
+
+// MCPPermittedFor is one agent's permitted subset, or nil.
+func (c *Config) MCPPermittedFor(agent string) []string { return c.mcp.Permitted[agent] }
+
+// parseMCP reads the known servers and each agent's permitted subset. A
+// declaration may only name a permitted server, so the subset has to be valid
+// before any route is accepted.
+func parseMCP(raw json.RawMessage, agents map[string]json.RawMessage) (MCP, error) {
+	mcp := MCP{Servers: map[string]MCPServer{}, Permitted: map[string][]string{}}
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return mcp, nil
+	}
+	var block struct {
+		Servers map[string]MCPServer `json:"servers"`
+	}
+	if err := strictDecode(raw, &block); err != nil {
+		return mcp, refuse("mcp is not a valid document: %v", err)
+	}
+	for name, server := range block.Servers {
+		if !mcpServerName.MatchString(name) {
+			return mcp, refuse("mcp server %q must match %s", name, mcpServerName)
+		}
+		if strings.TrimSpace(server.Path) == "" || filepath.IsAbs(server.Path) || filepath.Clean(server.Path) != server.Path {
+			return mcp, refuse("mcp server %q must name a clean relative path in the worktree", name)
+		}
+		if len(server.Build) == 0 {
+			return mcp, refuse("mcp server %q declares no build command", name)
+		}
+	}
+	mcp.Servers = block.Servers
+
+	for agent, body := range agents {
+		if len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		var entry struct {
+			MCP []string `json:"mcp,omitempty"`
+		}
+		if err := json.Unmarshal(body, &entry); err != nil {
+			return mcp, refuse("agents.%s is not a valid document: %v", agent, err)
+		}
+		seen := map[string]bool{}
+		permitted := make([]string, 0, len(entry.MCP))
+		for _, name := range entry.MCP {
+			if seen[name] {
+				return mcp, refuse("agents.%s repeats mcp server %q", agent, name)
+			}
+			seen[name] = true
+			if _, ok := block.Servers[name]; !ok {
+				return mcp, refuse("agents.%s permits mcp server %q, which mcp.servers does not define", agent, name)
+			}
+			permitted = append(permitted, name)
+		}
+		if len(permitted) > 0 {
+			mcp.Permitted[agent] = permitted
+		}
+	}
+	return mcp, nil
 }
 
 func parseCapabilities(raw json.RawMessage) (string, error) {

@@ -52,6 +52,10 @@ type MachineRef struct {
 type Step struct {
 	Agent     string `json:"agent"`
 	Objective string `json:"objective"`
+	// MCP names the MCP servers this step requires, chosen from the set its
+	// agent is permitted. A server named here is launched for the step; a step
+	// that names none gets none.
+	MCP []string `json:"mcp,omitempty"`
 }
 
 // Route is one planned walk from the machine's start state to a terminal state.
@@ -84,6 +88,10 @@ type Options struct {
 	// Prompt is the operator prompt the route must quote byte for byte. Empty
 	// skips R8.
 	Prompt string
+	// MCP is each agent's permitted server subset, from the configuration. A
+	// step that declares servers is refused when this is empty, because an
+	// unchecked declaration is not a permission.
+	MCP map[string][]string
 }
 
 func refuse(format string, args ...any) error {
@@ -209,6 +217,33 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 		}
 		if strings.TrimSpace(step.Objective) == "" {
 			return refuse("R4: state %q declares no objective", name)
+		}
+	}
+	// R10: a step names the MCP servers it requires, and every name must be in
+	// the subset its agent is permitted. A declaration the configuration cannot
+	// check is refused rather than trusted.
+	for _, name := range r.States() {
+		step := r.Steps[name]
+		if len(step.MCP) == 0 {
+			continue
+		}
+		if len(options.MCP) == 0 {
+			return refuse("R10: state %q declares MCP servers, and the configuration supplies no permitted sets to check them against", name)
+		}
+		permitted := options.MCP[step.Agent]
+		seen := map[string]bool{}
+		for _, server := range step.MCP {
+			if strings.TrimSpace(server) == "" {
+				return refuse("R10: state %q declares an empty MCP server name", name)
+			}
+			if seen[server] {
+				return refuse("R10: state %q declares MCP server %q twice", name, server)
+			}
+			seen[server] = true
+			if !contains(permitted, server) {
+				return refuse("R10: state %q declares MCP server %q, which agent %q is not permitted (%s)",
+					name, server, step.Agent, render(permitted))
+			}
 		}
 	}
 	// R5: the route acknowledges exactly the machine's edges among the states it

@@ -349,6 +349,7 @@ func routeCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		options.Agents = cfg.Agents()
+		options.MCP = cfg.MCPPermitted()
 		if options.SpecialAgent == "" {
 			options.SpecialAgent = cfg.RoutePlannerAgent()
 		}
