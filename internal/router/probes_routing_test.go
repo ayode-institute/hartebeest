@@ -38,3 +38,22 @@ func TestPlanReviewRoutingRefusesAReviseWithAnOwnerDecision(t *testing.T) {
 		t.Fatalf("a decide was refused: %v", err)
 	}
 }
+
+// A decide with nothing to decide sends a local correction to the dispatcher and
+// spends the plan's last revision on an abandonment.
+func TestPlanReviewDecisionRefusesADecideWithoutAnOwner(t *testing.T) {
+	dir := t.TempDir()
+	verdict := writeArtifact(t, dir, "plan-review.verdict.json",
+		`{"routing":"decide","findings":[{"id":"PR3-F1","decision":"plan"},{"id":"PR3-F2","decision":"plan"}]}`)
+	verdict.Name = "plan-review.verdict"
+	err := probePlanReviewDecision(context.Background(), Env{History: []Evidence{verdict}})
+	if err == nil || !strings.Contains(err.Error(), "PR3-F1") {
+		t.Fatalf("a decide with no owner finding passed: %v", err)
+	}
+	verdict = writeArtifact(t, dir, "plan-review.verdict.json",
+		`{"routing":"decide","findings":[{"id":"PR1-F1","decision":"owner"}]}`)
+	verdict.Name = "plan-review.verdict"
+	if err := probePlanReviewDecision(context.Background(), Env{History: []Evidence{verdict}}); err != nil {
+		t.Fatalf("a real decision was refused: %v", err)
+	}
+}

@@ -180,11 +180,48 @@ func probePlanReviewRouting(_ context.Context, env Env) error {
 			owners = append(owners, id)
 		}
 	}
-	if len(owners) == 0 {
+	if len(owners) > 0 {
+		return fmt.Errorf("the plan review routed revise while %d finding(s) need an owner decision: %s",
+			len(owners), strings.Join(owners, ", "))
+	}
+	return nil
+}
+
+// probePlanReviewDecision is the other half: a review that routes to a decision
+// when nothing needs deciding sends a local correction to the dispatcher, spends
+// a revision the plan could have used, and ends in an abandonment that had no
+// cause. A decide must carry at least one owner finding.
+func probePlanReviewDecision(_ context.Context, env Env) error {
+	verdict, err := newestDocument(env.History, "plan-review.verdict")
+	if err != nil || verdict == nil {
 		return nil
 	}
-	return fmt.Errorf("the plan review routed revise while %d finding(s) need an owner decision: %s",
-		len(owners), strings.Join(owners, ", "))
+	root, ok := verdict.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if routing, _ := root["routing"].(string); strings.TrimSpace(routing) != "decide" {
+		return nil
+	}
+	findings, _ := root["findings"].([]any)
+	var local []string
+	for _, entry := range findings {
+		item, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if decision, _ := item["decision"].(string); decision == "owner" {
+			return nil
+		}
+		if id, _ := item["id"].(string); id != "" {
+			local = append(local, id)
+		}
+	}
+	if len(local) == 0 {
+		return fmt.Errorf("the plan review routed decide with no findings to decide")
+	}
+	return fmt.Errorf("the plan review routed decide while every finding is one the planner can fix: %s",
+		strings.Join(local, ", "))
 }
 
 // probeFindingsDisposed requires the disposition to name every finding of the
