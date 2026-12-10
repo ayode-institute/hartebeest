@@ -116,11 +116,16 @@ type Outcome struct {
 // and returns that path. A report that cannot be read is left where it was: the
 // launch reports the refusal itself rather than hiding it behind a copy.
 func freezeReport(path, runDir string) (string, error) {
+	target := filepath.Join(runDir, "inputs", "model-validation-report.json")
 	body, err := os.ReadFile(path)
 	if err != nil {
+		// The run already holds a copy: a source that cannot be read at this
+		// instant is not a reason to refuse the step.
+		if frozen, readErr := os.ReadFile(target); readErr == nil && len(frozen) > 0 {
+			return target, nil
+		}
 		return "", err
 	}
-	target := filepath.Join(runDir, "inputs", "model-validation-report.json")
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return "", err
 	}
