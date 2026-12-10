@@ -38,7 +38,10 @@ const EnvelopeVersion = 1
 
 // DefaultReadyTimeout bounds startup; Klipspringer writes the ready file after
 // its gateway, collector and session exist.
-const DefaultReadyTimeout = 30 * time.Second
+// A step's startup is the gateway, the runtime, the base catalog and the
+// session; under load that is a minute or more, and a bound shorter than the
+// work it measures turns a slow start into a launch failure.
+const DefaultReadyTimeout = 120 * time.Second
 
 // Options is one launch. Every path is absolute: the envelope is read from the
 // run directory, so a relative path would resolve against the wrong directory.
