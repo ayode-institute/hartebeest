@@ -302,6 +302,7 @@ var probes = map[string]Probe{
 	"plan-check":           probePlanCheck,
 	"plan-review-routing":  probePlanReviewRouting,
 	"plan-review-decision": probePlanReviewDecision,
+	"verdict-findings":     probeVerdictFindings,
 }
 
 // KnownCheck reports whether a requirement's check is one this router can decide.

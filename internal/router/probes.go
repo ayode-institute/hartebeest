@@ -224,6 +224,60 @@ func probePlanReviewDecision(_ context.Context, env Env) error {
 		strings.Join(local, ", "))
 }
 
+// probeVerdictFindings requires a refusal to name what refused it. A review that
+// returns blocked with no finding gives the disposition nothing to decide and no
+// reviewer anything to act on: the record says a door shut and not why.
+func probeVerdictFindings(_ context.Context, env Env) error {
+	for _, name := range []string{"feature-review.verdict", "pull-request-review.verdict"} {
+		document, err := newestDocument(env.History, name)
+		if err != nil {
+			return fmt.Errorf("%s: %v", name, err)
+		}
+		if document == nil {
+			continue
+		}
+		root, ok := document.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s is not an object", name)
+		}
+		verdict, _ := root["verdict"].(string)
+		if verdict != "blocked" && verdict != "request_changes" {
+			return nil
+		}
+		raw, _ := root["findings"].([]any)
+		if len(raw) == 0 {
+			return fmt.Errorf("the %s verdict is %q with no finding: a refusal must name what refused it", name, verdict)
+		}
+		var incomplete []string
+		for index, entry := range raw {
+			item, ok := entry.(map[string]any)
+			if !ok {
+				incomplete = append(incomplete, fmt.Sprintf("#%d", index))
+				continue
+			}
+			id, _ := item["id"].(string)
+			failure, _ := item["failure"].(string)
+			criterion, _ := item["resolutionCriterion"].(string)
+			if strings.TrimSpace(id) == "" || strings.TrimSpace(failure) == "" || strings.TrimSpace(criterion) == "" {
+				incomplete = append(incomplete, valueOr(id, fmt.Sprintf("#%d", index)))
+			}
+		}
+		if len(incomplete) > 0 {
+			return fmt.Errorf("the %s verdict names %d finding(s) without an id, a failure or a resolution criterion: %s",
+				name, len(incomplete), strings.Join(incomplete, ", "))
+		}
+		return nil
+	}
+	return nil
+}
+
+func valueOr(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
+}
+
 // probeFindingsDisposed requires the disposition to name every finding of the
 // review it is deciding. A decision that accepts a verdict without saying what it
 // accepted has no memory: the next round reads the same findings as new work, and
