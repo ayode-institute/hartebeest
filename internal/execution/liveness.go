@@ -131,12 +131,25 @@ func parseTimestamp(raw string) (time.Time, bool) {
 // window measured from a message snapshot that cannot see it, which is how a
 // twenty-minute tool-argument write was killed. The snapshot and the gateway frame
 // journal remain only as the fallback for an instance that publishes no record.
-func livenessDeclaration(leaf, instance string) func(context.Context) (reply.Declaration, bool) {
-	if strings.TrimSpace(leaf) == "" {
+//
+// The record lives beside the run's state in storage v2 and beside the leaf in
+// the legacy layout: the leaf keeps the records, the state keeps the live
+// snapshot. Reading the leaf alone in a v2 run finds nothing, and an instance
+// that died would wait for the idle window instead of being seen.
+func livenessDeclaration(leaf, stateDir, instance string) func(context.Context) (reply.Declaration, bool) {
+	livePath, supervisionPath := "", ""
+	switch {
+	case strings.TrimSpace(stateDir) != "":
+		livePath = filepath.Join(stateDir, "liveness.json")
+		supervisionPath = filepath.Join(stateDir, "supervision.json")
+	case strings.TrimSpace(leaf) != "":
+		livePath = filepath.Join(leaf, "@liveness")
+		supervisionPath = filepath.Join(leaf, "@supervision")
+	default:
 		return nil
 	}
 	declaration := func(context.Context) (reply.Declaration, bool) {
-		raw, found, err := newestInstanceRow(filepath.Join(leaf, "@liveness"), instance)
+		raw, found, err := newestInstanceRow(livePath, instance)
 		if err != nil || !found {
 			return reply.Declaration{}, false
 		}
@@ -157,7 +170,7 @@ func livenessDeclaration(leaf, instance string) func(context.Context) (reply.Dec
 			evidence = fmt.Sprintf("%s; the record has not been published for %s", evidence, time.Since(published).Round(time.Second))
 		}
 		if verdict == "working" {
-			if dead, why := supervisedDead(leaf, instance); dead {
+			if dead, why := supervisedDead(supervisionPath, instance); dead {
 				verdict = "dead"
 				evidence = fmt.Sprintf("%s; %s", evidence, why)
 			}
@@ -174,8 +187,8 @@ func livenessDeclaration(leaf, instance string) func(context.Context) (reply.Dec
 
 // supervisedDead reports a supervisor that says the instance is not running. An
 // absent or unreadable record is not evidence of death: silence never kills a step.
-func supervisedDead(leaf, instance string) (bool, string) {
-	raw, found, err := newestInstanceRow(filepath.Join(leaf, "@supervision"), instance)
+func supervisedDead(path, instance string) (bool, string) {
+	raw, found, err := newestInstanceRow(path, instance)
 	if err != nil || !found {
 		return false, ""
 	}
