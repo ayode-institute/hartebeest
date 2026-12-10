@@ -110,3 +110,137 @@ func probePlanRevisionBudget(_ context.Context, env Env) error {
 	}
 	return nil
 }
+
+// probeFindingsDisposed requires the disposition to name every finding of the
+// review it is deciding. A decision that accepts a verdict without saying what it
+// accepted has no memory: the next round reads the same findings as new work, and
+// a convergence guard that counts finding ids never sees a repeat.
+func probeFindingsDisposed(_ context.Context, env Env) error {
+	disposed, err := newestDocument(env.History, "findings.disposed")
+	if err != nil {
+		return err
+	}
+	verdict, err := newestDocument(env.History, "feature-review.verdict", "pull-request-review.verdict")
+	if err != nil {
+		return err
+	}
+	if verdict == nil {
+		// No review in this run's history: a plan-reviewed disposition decides a
+		// plan, and there is no finding list to itemise.
+		return nil
+	}
+	wanted, err := findingIDs(verdict)
+	if err != nil {
+		return fmt.Errorf("the review verdict: %v", err)
+	}
+	named, err := disposedItems(disposed)
+	if err != nil {
+		return fmt.Errorf("findings.disposed: %v", err)
+	}
+	var missing []string
+	for _, id := range wanted {
+		item, ok := named[id]
+		if !ok {
+			missing = append(missing, id)
+			continue
+		}
+		if strings.TrimSpace(item.disposition) == "" || strings.TrimSpace(item.reason) == "" {
+			missing = append(missing, id+" (no disposition or reason)")
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("findings.disposed does not name %d of the review's %d finding(s): %s",
+			len(missing), len(wanted), strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// newestDocument reads the newest artifact of the named evidence kinds, or nil
+// when the history carries none of them.
+func newestDocument(history []Evidence, names ...string) (any, error) {
+	for index := len(history) - 1; index >= 0; index-- {
+		for _, name := range names {
+			if history[index].Name != name {
+				continue
+			}
+			document, err := readDocument(history[index].Path)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %v", name, err)
+			}
+			return document, nil
+		}
+	}
+	return nil, nil
+}
+
+// findingIDs lists the finding ids one verdict recorded.
+func findingIDs(document any) ([]string, error) {
+	root, ok := document.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("the document is not an object")
+	}
+	raw, ok := root["findings"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("findings is %T, not a list", raw)
+	}
+	ids := make([]string, 0, len(list))
+	for index, entry := range list {
+		switch item := entry.(type) {
+		case string:
+			ids = append(ids, item)
+		case map[string]any:
+			id, _ := item["id"].(string)
+			if strings.TrimSpace(id) == "" {
+				return nil, fmt.Errorf("finding %d has no id", index)
+			}
+			ids = append(ids, id)
+		default:
+			return nil, fmt.Errorf("finding %d is %T", index, entry)
+		}
+	}
+	return ids, nil
+}
+
+// disposedItem is one finding's disposition as the dispatcher recorded it.
+type disposedItem struct {
+	disposition string
+	reason      string
+}
+
+// disposedItems maps each finding id the disposition named to its decision.
+func disposedItems(document any) (map[string]disposedItem, error) {
+	items := map[string]disposedItem{}
+	if document == nil {
+		return items, nil
+	}
+	root, ok := document.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("the document is not an object")
+	}
+	raw, ok := root["findings"]
+	if !ok || raw == nil {
+		return items, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("findings is %T, not a list", raw)
+	}
+	for index, entry := range list {
+		item, ok := entry.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("finding %d is %T, not an object", index, entry)
+		}
+		id, _ := item["id"].(string)
+		if strings.TrimSpace(id) == "" {
+			return nil, fmt.Errorf("finding %d has no id", index)
+		}
+		disposition, _ := item["disposition"].(string)
+		reason, _ := item["reason"].(string)
+		items[id] = disposedItem{disposition: disposition, reason: reason}
+	}
+	return items, nil
+}
