@@ -703,6 +703,13 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("Where a step must use an MCP server, name it in that step's mcp list; the launcher builds and starts exactly those from the worktree before the step runs, so a step that needs none declares none. ")
 	builder.WriteString("Dropping an edge is how a route would silently disband a gate, so it is refused; inventing one is refused too. ")
 	builder.WriteString("Do not verify a step agent's preconditions or the contents of its packet: the step's own instance enforces them when it runs.\n\n")
+	// Three rules the routes learned the hard way: a plan that cites criteria it
+	// does not quote, or that demands a record the runner never writes, sends an
+	// agent to block on something no step in the route can produce.
+	builder.WriteString("## What a plan carries\n\n")
+	builder.WriteString("Every acceptance criterion the route is judged against is written out in the plan, with its text, not only its identifier: a reviewer that must judge against AC-N cannot read a label alone. ")
+	builder.WriteString("A requirement for a runner record — a provider run id, a tool server's commit or fingerprint, a launch identity — names the path the runner writes it to: the step's instance directory holds launch.json (the run, the gateway and the model) and mcp.json (each server's name, commit, pid and url). A plan never requires an artifact the runner does not write, and never asks an agent to invent one. ")
+	builder.WriteString("A delivery step opens the pull request for its branch at the reviewed head, or updates the pull request that already exists for that branch; it pushes the head it delivered and never leaves an older pull request behind.\n\n")
 	builder.WriteString("## State machine\n\n```json\n")
 	builder.Write(machineBytes)
 	builder.WriteString("\n```\n\n")
