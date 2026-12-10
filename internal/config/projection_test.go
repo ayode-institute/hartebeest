@@ -84,3 +84,22 @@ func TestProjectionDropsRoleDescriptions(t *testing.T) {
 		t.Fatal("a description edit changed the policy projection")
 	}
 }
+
+// The MCP servers and each role's permitted subset are Hartebeest's: Blesbok
+// strict-decodes its policy document and refuses an unknown node or agent field,
+// so the projection must drop both.
+func TestProjectionDropsMCPFromBothLevels(t *testing.T) {
+	raw := []byte(`{
+  "providers": {"example": {}},
+  "agents": {"implementer": {"selection": "preferred", "choices": [], "mcp": ["api-check"]}},
+  "mcp": {"servers": {"api-check": {"path": "tools/api-check", "build": ["go", "build", "."]}}}
+}`)
+	cfg := &Config{raw: raw}
+	projected, err := cfg.Projection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(projected, []byte("mcp")) {
+		t.Fatalf("projection carries an MCP node: %s", projected)
+	}
+}

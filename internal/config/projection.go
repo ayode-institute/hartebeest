@@ -9,7 +9,7 @@ package config
 import "encoding/json"
 
 // projectionNodes are the Hartebeest-owned nodes a sibling project must not see.
-var projectionNodes = []string{"special-agents", "instructions", "capabilities"}
+var projectionNodes = []string{"special-agents", "instructions", "capabilities", "mcp"}
 
 // Projection returns the Blesbok-safe view of this configuration: the
 // "providers" and "agents" nodes only, with the Hartebeest-owned nodes removed.
@@ -56,7 +56,10 @@ func withoutDescriptions(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, err
 	}
 	for _, fields := range agents {
+		// Blesbok's policy document declares only selection and choices; a role's
+		// permitted MCP subset is Hartebeest's, not the gateway's.
 		delete(fields, "description")
+		delete(fields, "mcp")
 	}
 	return json.Marshal(agents)
 }
