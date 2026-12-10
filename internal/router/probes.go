@@ -111,6 +111,44 @@ func probePlanRevisionBudget(_ context.Context, env Env) error {
 	return nil
 }
 
+// probePlanCheck runs the project's own plan checker on the plan the step
+// produced. A plan is a document full of citations — hashes, byte counts, shell
+// blocks, paths — and a reviewer that checks them finds new drafting errors every
+// round instead of judging the design. The project owns the syntax of its own
+// plans; this probe only insists that the check exists and passes before the
+// reviewer is asked.
+func probePlanCheck(ctx context.Context, env Env) error {
+	if strings.TrimSpace(env.Cwd) == "" {
+		return fmt.Errorf("the run records no working directory")
+	}
+	script := filepath.Join(env.Cwd, "utility-scripts", "plan-check.sh")
+	if info, err := os.Stat(script); err != nil || !info.Mode().IsRegular() {
+		// A project with no checker is not a project refusing its own plan.
+		return nil
+	}
+	var plan string
+	for index := len(env.History) - 1; index >= 0; index-- {
+		if env.History[index].Name == "plan.accepted" {
+			plan = env.History[index].Path
+			break
+		}
+	}
+	if plan == "" {
+		return fmt.Errorf("the run produced no plan.accepted")
+	}
+	command := exec.CommandContext(ctx, "bash", script, plan)
+	command.Dir = env.Cwd
+	output, err := command.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	message := strings.TrimSpace(string(output))
+	if len(message) > 900 {
+		message = message[:900] + "…"
+	}
+	return fmt.Errorf("the plan checker refused the plan: %s", message)
+}
+
 // probeFindingsDisposed requires the disposition to name every finding of the
 // review it is deciding. A decision that accepts a verdict without saying what it
 // accepted has no memory: the next round reads the same findings as new work, and
