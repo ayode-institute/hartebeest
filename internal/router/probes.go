@@ -120,13 +120,16 @@ func probeFindingsDisposed(_ context.Context, env Env) error {
 	if err != nil {
 		return err
 	}
-	verdict, err := newestDocument(env.History, "feature-review.verdict", "pull-request-review.verdict")
+	// Every review that can hand a disposition a finding is read: a plan that
+	// came back with findings is decided by the same dispatcher, and a decision
+	// that does not name them is the same silence.
+	verdict, err := newestDocument(env.History,
+		"plan-review.verdict", "feature-review.verdict", "pull-request-review.verdict")
 	if err != nil {
 		return err
 	}
 	if verdict == nil {
-		// No review in this run's history: a plan-reviewed disposition decides a
-		// plan, and there is no finding list to itemise.
+		// No review in this run's history: there is no finding list to itemise.
 		return nil
 	}
 	wanted, err := findingIDs(verdict)

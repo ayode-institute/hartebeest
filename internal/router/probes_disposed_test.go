@@ -72,3 +72,18 @@ func TestFindingsDisposedWithoutFindings(t *testing.T) {
 		t.Fatalf("an empty review was refused: %v", err)
 	}
 }
+
+// A plan review hands the dispatcher findings too: a plan-stage disposition that
+// decides without naming them is the same silence.
+func TestFindingsDisposedCoversAPlanReview(t *testing.T) {
+	dir := t.TempDir()
+	verdict := writeArtifact(t, dir, "plan-review.verdict.json",
+		`{"verdict":"request_changes","routing":"decide","findings":[{"id":"PV-10"}]}`)
+	verdict.Name = "plan-review.verdict"
+	disposed := writeArtifact(t, dir, "findings.disposed.json", `{"outcome":"abandon"}`)
+	disposed.Name = "findings.disposed"
+	err := probeFindingsDisposed(context.Background(), Env{History: []Evidence{verdict, disposed}})
+	if err == nil || !strings.Contains(err.Error(), "PV-10") {
+		t.Fatalf("a plan-stage decision that named nothing passed: %v", err)
+	}
+}
