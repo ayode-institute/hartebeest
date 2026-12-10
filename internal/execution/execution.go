@@ -16,6 +16,7 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -109,6 +110,27 @@ type Outcome struct {
 	Retryable bool
 
 	storage *runStorage
+}
+
+// freezeReport copies the model-validation report into the run's inputs, once,
+// and returns that path. A report that cannot be read is left where it was: the
+// launch reports the refusal itself rather than hiding it behind a copy.
+func freezeReport(path, runDir string) (string, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(runDir, "inputs", "model-validation-report.json")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", err
+	}
+	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, body) {
+		return target, nil
+	}
+	if err := os.WriteFile(target, body, 0o600); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 // Report is the read-only view `status` prints.
@@ -431,6 +453,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		report := options.Report
 		if report == "" {
 			report = planning.Report
+		}
+		// The validation report is rewritten by the tool that owns it, and a
+		// launch that reads it while it is being replaced refuses the step for a
+		// file that exists a moment later. The run keeps its own copy: the
+		// projection is frozen the same way, for the same reason.
+		if report != "" {
+			if frozen, err := freezeReport(report, runDir); err == nil {
+				report = frozen
+			}
 		}
 		password := options.Password
 		if password == "" {
