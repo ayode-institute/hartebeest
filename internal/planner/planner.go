@@ -247,7 +247,8 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
-	composed := composePrompt(options.Prompt, data, machineBytes, catalogBytes, machineDocument)
+	composed := composePrompt(options.Prompt, data, machineBytes, catalogBytes, machineDocument,
+		configuration.MCPServers(), configuration.MCPPermitted())
 	if len(composed) > maxPromptBytes {
 		return nil, fmt.Errorf("%w: the composed prompt is %d bytes; the limit is %d", ErrPlanner, len(composed), maxPromptBytes)
 	}
@@ -675,7 +676,7 @@ func defaultName(value, fallback string) string {
 // composePrompt is the exact input the planner receives: the operator prompt
 // verbatim, the machine and the catalog, the route contract, and one rule about
 // the answer's shape.
-func composePrompt(operator string, data request.Data, machineBytes, catalogBytes []byte, document *machine.Machine) []byte {
+func composePrompt(operator string, data request.Data, machineBytes, catalogBytes []byte, document *machine.Machine, servers map[string]config.MCPServer, permitted map[string][]string) []byte {
 	var builder strings.Builder
 	// The operator prompt is labelled, because R8 requires the route to quote it
 	// byte for byte and a planner that cannot find its boundaries refuses rather
@@ -699,6 +700,7 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("You do not decide the path. The machine owns the edges and the condition under which each may fire, ")
 	builder.WriteString("and the runtime takes exactly one edge after each state, chosen from the evidence that state actually produced. ")
 	builder.WriteString("Your route names the states in scope, the agent and objective for each, and acknowledges every edge among them. ")
+	builder.WriteString("Where a step must use an MCP server, name it in that step's mcp list; the launcher builds and starts exactly those from the worktree before the step runs, so a step that needs none declares none. ")
 	builder.WriteString("Dropping an edge is how a route would silently disband a gate, so it is refused; inventing one is refused too. ")
 	builder.WriteString("Do not verify a step agent's preconditions or the contents of its packet: the step's own instance enforces them when it runs.\n\n")
 	builder.WriteString("## State machine\n\n```json\n")
@@ -729,12 +731,28 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("\n## Capability catalog\n\n```json\n")
 	builder.Write(catalogBytes)
 	builder.WriteString("\n```\n\n")
+	builder.WriteString("## MCP servers a step may declare\n\n")
+	if len(servers) == 0 {
+		builder.WriteString("The configuration declares no MCP servers, so no step may declare one.\n\n")
+	} else {
+		builder.WriteString("Each declared server is built from the worktree at the head the route runs against and started for that step alone. Declare one only where the step must use it: a step that edits configuration needs none, while a step that runs the BVT needs api-check. A declaration outside the agent's set is refused, so check the table before naming one.\n\n")
+		builder.WriteString("| agent | may declare |\n|---|---|\n")
+		agents := make([]string, 0, len(permitted))
+		for agent := range permitted {
+			agents = append(agents, agent)
+		}
+		sort.Strings(agents)
+		for _, agent := range agents {
+			builder.WriteString("| " + agent + " | " + strings.Join(permitted[agent], ", ") + " |\n")
+		}
+		builder.WriteString("\nThe servers are " + strings.Join(sortedServerNames(servers), ", ") + ".\n\n")
+	}
 	builder.WriteString("## Route schema\n\n")
 	builder.WriteString("Return exactly one JSON object with these members and no others:\n\n")
 	builder.WriteString("```json\n{\n  \"version\": 2,\n  \"prompt\": \"<the text under ## Operator prompt, byte for byte, without that heading>\",\n")
 	builder.WriteString("  \"machine\": {\"id\": \"<machine id>\", \"version\": <machine version>, \"sha256\": \"<machine digest>\"},\n")
 	builder.WriteString("  \"entry\": \"<the machine's start state>\",\n")
-	builder.WriteString("  \"steps\": {\"<state>\": {\"agent\": \"<an agent the state admits>\", \"objective\": \"<what a visit to this state achieves>\"}},\n")
+	builder.WriteString("  \"steps\": {\"<state>\": {\"agent\": \"<an agent the state admits>\", \"objective\": \"<what a visit to this state achieves>\", \"mcp\": [\"<a server this agent may declare>\"]}},\n")
 	builder.WriteString("  \"edges\": [\"<from>-><to>\"],\n")
 	builder.WriteString("  \"terminal\": [\"<terminal states the walk may end in>\"],\n")
 	builder.WriteString("  \"rationale\": \"<one short paragraph>\"\n}\n```\n\n")
@@ -747,11 +765,22 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("- R6: terminal names machine terminal states, and at least one is reachable from entry.\n")
 	fmt.Fprintf(&builder, "- R7: the runtime allows at most %d visit(s) of any one state.\n", document.MaxVisits)
 	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
-	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n\n")
+	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n")
+	builder.WriteString("- R10: a step's mcp list names only servers its agent may declare; the configuration defines them, and a step may not invent or repeat one.\n\n")
 	builder.WriteString("Answer with exactly one JSON object and nothing else: no prose, no code fence, no second object.\n\n")
 	builder.WriteString("If no legal route exists for the prompt, refuse instead and return exactly:\n\n")
 	builder.WriteString("```json\n{\"version\": 1, \"refusal\": \"<one sentence naming what is missing>\"}\n```")
 	return []byte(builder.String())
+}
+
+// sortedServerNames lists the configuration's MCP servers in a stable order.
+func sortedServerNames(servers map[string]config.MCPServer) []string {
+	names := make([]string, 0, len(servers))
+	for name := range servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // sortedStateNames lists the machine's states in a stable order.

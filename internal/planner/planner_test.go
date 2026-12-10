@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/request"
 )
@@ -175,7 +176,9 @@ func TestPlanRecordsTheOffendingStep(t *testing.T) {
 // runs refused rather than guess a boundary.
 func TestComposePromptLabelsTheOperatorPrompt(t *testing.T) {
 	document := &machine.Machine{ID: "fixture", Version: 1}
-	prompt := string(composePrompt("Resolve issue #1", request.Data{Facts: "request-marker"}, []byte("{}"), []byte("{}"), document))
+	prompt := string(composePrompt("Resolve issue #1", request.Data{Facts: "request-marker"}, []byte("{}"), []byte("{}"), document,
+		map[string]config.MCPServer{"api-check": {Path: "tools/api-check", Build: []string{"go", "build", "."}}},
+		map[string][]string{"agent-implementation": {"api-check"}}))
 	if !strings.HasPrefix(prompt, "## Operator prompt (exactly 16 bytes, sha256 ") {
 		t.Fatalf("the operator prompt is not labelled at the head: %q", prompt[:90])
 	}
@@ -187,6 +190,33 @@ func TestComposePromptLabelsTheOperatorPrompt(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "ending at the end-of-operator-prompt marker") {
 		t.Fatal("R8 does not state the boundary")
+	}
+}
+
+// The planner cannot declare a server it was never told about: the prompt lists
+// the servers and the subset each agent may declare, and states the rule.
+func TestComposePromptNamesTheDeclarableMCPServers(t *testing.T) {
+	document := &machine.Machine{ID: "fixture", Version: 1}
+	prompt := string(composePrompt("Resolve issue #1", request.Data{}, []byte("{}"), []byte("{}"), document,
+		map[string]config.MCPServer{
+			"api-check":   {Path: "tools/api-check", Build: []string{"go", "build", "."}},
+			"ops-console": {Path: "tools/ops-console", Build: []string{"go", "build", "."}},
+		},
+		map[string][]string{"agent-implementation": {"api-check", "ops-console"}}))
+	for _, want := range []string{
+		"## MCP servers a step may declare",
+		"| agent-implementation | api-check, ops-console |",
+		"The servers are api-check, ops-console.",
+		"R10: a step's mcp list names only servers its agent may declare",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the prompt does not state %q", want)
+		}
+	}
+	// A configuration with no servers says so rather than offering an empty table.
+	empty := string(composePrompt("Resolve issue #1", request.Data{}, []byte("{}"), []byte("{}"), document, nil, nil))
+	if !strings.Contains(empty, "declares no MCP servers") {
+		t.Fatal("an empty server set is not stated")
 	}
 }
 
