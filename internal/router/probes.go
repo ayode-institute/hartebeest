@@ -224,6 +224,32 @@ func probePlanReviewDecision(_ context.Context, env Env) error {
 		strings.Join(local, ", "))
 }
 
+// probeDeliveryReason requires a delivery that did not open its pull request to
+// say why. The artifact is what the disposition reads; one that records only
+// opened:false leaves the decision to guess, and a guess is what a disposition is
+// for avoiding.
+func probeDeliveryReason(_ context.Context, env Env) error {
+	document, err := newestDocument(env.History, "pull-request.opened")
+	if err != nil || document == nil {
+		return err
+	}
+	root, ok := document.(map[string]any)
+	if !ok {
+		return fmt.Errorf("pull-request.opened is not an object")
+	}
+	opened, _ := root["opened"].(bool)
+	outcome, _ := root["outcome"].(string)
+	if opened || (outcome != "" && outcome != "blocked") {
+		return nil
+	}
+	for _, field := range []string{"reason", "blockedReason"} {
+		if value, _ := root[field].(string); strings.TrimSpace(value) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("pull-request.opened records opened=false with no reason: a refused delivery must say why")
+}
+
 // probeVerdictFindings requires a refusal to name what refused it. A review that
 // returns blocked with no finding gives the disposition nothing to decide and no
 // reviewer anything to act on: the record says a door shut and not why.
