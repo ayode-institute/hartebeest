@@ -348,3 +348,33 @@ func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
 		}
 	}
 }
+
+// The step's MCP declaration travels in the envelope: Klipspringer builds and
+// starts exactly what the route declared, so the path must be absolute and the
+// key must be present when a step declares servers.
+func TestEncodeCarriesTheWorktreeMCPDeclaration(t *testing.T) {
+	directory := t.TempDir()
+	base := Options{
+		Binary: "klipspringer", ConfigPath: filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"), SassabyRoot: filepath.Join(directory, "mount"),
+		ProjectDirectory: directory, ReadyFile: filepath.Join(directory, "ready.json"),
+	}
+	declaration := filepath.Join(directory, "mcp.worktree.json")
+	base.MCPWorktreePath = declaration
+	encoded, err := Encode(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := envelope.Options["mcp-worktree"].(string); got != declaration {
+		t.Fatalf("mcp-worktree = %v, want %q", envelope.Options["mcp-worktree"], declaration)
+	}
+	base.MCPWorktreePath = "mcp.worktree.json"
+	if _, err := Encode(base); err == nil {
+		t.Fatal("a relative declaration path was accepted")
+	}
+}
