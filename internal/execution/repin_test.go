@@ -106,6 +106,27 @@ func TestRepinRecordsADeliberateChangeToTheMachine(t *testing.T) {
 func TestRepinRecordsADeliberateChangeToTheConfiguration(t *testing.T) {
 	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")})
 	runDir := filepath.Dir(fixture.planning)
+	// A storage-v2 run files its copies under inputs/; that is the layout a
+	// launcher reads, so it is the one the refresh has to cover.
+	manifestPath := filepath.Join(runDir, "inputs.json")
+	var record map[string]any
+	if err := json.Unmarshal(mustRead(t, manifestPath), &record); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range record["inputs"].([]any) {
+		input := entry.(map[string]any)
+		name, _ := input["name"].(string)
+		if name == "agents.authored.json" || name == "agents.projection.json" {
+			input["path"] = "inputs/" + name
+		}
+	}
+	encoded, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	body, err := os.ReadFile(fixture.config)
 	if err != nil {
 		t.Fatal(err)
@@ -142,14 +163,22 @@ func TestRepinRecordsADeliberateChangeToTheConfiguration(t *testing.T) {
 		}
 	}
 
-	// The run's copy is untouched — proof the repin read the live document rather
-	// than the copy that still matches the planned digest.
-	copied, err := os.ReadFile(filepath.Join(runDir, "agents.authored.json"))
+	// The run's copy is rewritten to the bytes the repin digested. A launcher
+	// reads the copy, so a record whose digest describes the live document while
+	// its copy still holds the old one describes two different runs.
+	copied, err := os.ReadFile(filepath.Join(runDir, "inputs", "agents.authored.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(copied) != string(body) {
-		t.Fatal("the run's copy of the configuration was rewritten")
+	if string(copied) != string(updated) {
+		t.Fatalf("the run's copy was not refreshed:\n%s", copied)
+	}
+	projectedCopy, err := os.ReadFile(filepath.Join(runDir, "inputs", "agents.projection.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(projectedCopy), "alternate-model") {
+		t.Fatalf("the run's projection copy was not refreshed:\n%s", projectedCopy)
 	}
 	sum := sha256.Sum256(updated)
 	if recorded := recordedDigest(t, runDir, "agents.authored.json"); recorded != hex.EncodeToString(sum[:]) {

@@ -93,6 +93,12 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 		detail = append(detail, fmt.Sprintf("%s %s -> %s", input.Name, input.SHA256, digest))
 		input.SHA256 = digest
 		input.Bytes = int64(len(body))
+		// The digest now describes the live source. The run also holds a copy of
+		// that source, and a launcher reads the copy: leaving it stale is
+		// evidence that disagrees with itself.
+		if err := refreshFrozenCopy(options.RunDir, *input, body); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRepin, err)
+		}
 	}
 	// The route names the machine by digest, and route loading refuses a machine that
 	// does not match it (R2). That check is right — a route is an answer to a specific
@@ -168,6 +174,38 @@ func Repin(ctx context.Context, options RepinOptions) ([]string, error) {
 		return nil, fmt.Errorf("%w: %v", ErrRepin, err)
 	}
 	return detail, nil
+}
+
+// externalInputs are the inputs a run reads from outside itself. For these the
+// recorded bytes come from the source the plan names, and the run's file is a
+// copy of them.
+var externalInputs = map[string]bool{
+	"agents.authored.json":   true,
+	"agents.projection.json": true,
+	"machine.json":           true,
+}
+
+// refreshFrozenCopy writes the bytes a repin just digested to the run's copy,
+// when the input is one the run reads from outside. A digest that describes the
+// live source while the copy still holds the old bytes is a record that
+// contradicts itself, and the copy is what a launcher consumes.
+func refreshFrozenCopy(runDir string, input inputRecord, body []byte) error {
+	if !externalInputs[input.Name] {
+		return nil
+	}
+	if filepath.IsAbs(inputPath(input)) {
+		// The record names the source itself, so the run holds no copy of it.
+		return nil
+	}
+	target := filepath.Join(runDir, inputPath(input))
+	rel, err := filepath.Rel(runDir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("the recorded copy %q leaves the run directory", input.Path)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(target, body, 0o600)
 }
 
 // manifestNamesConfiguration reports whether the plan froze the configuration or
