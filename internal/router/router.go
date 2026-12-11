@@ -60,26 +60,54 @@ type Decision struct {
 	Value string
 }
 
-// Select chooses exactly one edge out of the given state.
-func Select(input Input) (Decision, error) {
+// EdgeResult is one edge out of a state and whether its guards hold, with the
+// reason a reader needs when they do not.
+type EdgeResult struct {
+	To        string
+	Reason    string
+	Value     string
+	Satisfied bool
+}
+
+// Evaluate reports every edge out of input.From against input.History. Select
+// decides; this explains, so a caller that must show its working — a human, a
+// contract test, a resolver command — reads the same rule the runner applies
+// instead of re-implementing it.
+func Evaluate(input Input) ([]EdgeResult, error) {
 	if input.Machine == nil {
-		return Decision{}, fmt.Errorf("%w: a machine is required", ErrRouting)
+		return nil, fmt.Errorf("%w: a machine is required", ErrRouting)
 	}
 	state, ok := input.Machine.States[input.From]
 	if !ok {
-		return Decision{}, fmt.Errorf("%w: state %q is not declared", ErrRouting, input.From)
+		return nil, fmt.Errorf("%w: state %q is not declared", ErrRouting, input.From)
 	}
-	if len(state.Next) == 0 {
-		return Decision{}, fmt.Errorf("%w: state %q declares no edge", ErrRouting, input.From)
-	}
-	var fired []Decision
-	considered := make([]string, 0, len(state.Next))
+	results := make([]EdgeResult, 0, len(state.Next))
 	for _, edge := range state.Next {
 		reason, value, matched := evaluate(edge, input.History)
-		considered = append(considered, fmt.Sprintf("-> %s: %s", edge.To, reason))
-		if matched {
-			fired = append(fired, Decision{From: input.From, To: edge.To, Edge: edge, Guard: firstGuard(edge), Value: value})
+		results = append(results, EdgeResult{To: edge.To, Reason: reason, Value: value, Satisfied: matched})
+	}
+	return results, nil
+}
+
+// Select chooses exactly one edge out of the given state.
+func Select(input Input) (Decision, error) {
+	results, err := Evaluate(input)
+	if err != nil {
+		return Decision{}, err
+	}
+	if len(results) == 0 {
+		return Decision{}, fmt.Errorf("%w: state %q declares no edge", ErrRouting, input.From)
+	}
+	state := input.Machine.States[input.From]
+	var fired []Decision
+	considered := make([]string, 0, len(results))
+	for index, result := range results {
+		considered = append(considered, fmt.Sprintf("-> %s: %s", result.To, result.Reason))
+		if !result.Satisfied {
+			continue
 		}
+		edge := state.Next[index]
+		fired = append(fired, Decision{From: input.From, To: edge.To, Edge: edge, Guard: firstGuard(edge), Value: result.Value})
 	}
 	switch len(fired) {
 	case 1:

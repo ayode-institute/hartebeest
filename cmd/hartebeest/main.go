@@ -57,6 +57,9 @@ usage:
                          [--output PATH]
   hartebeest machine validate --machine P  validate a declared state machine
   hartebeest machine checks                 list the entry preconditions a machine may name
+  hartebeest machine resolve --machine P    decide which edge a state takes for an evidence set
+            --state S [--evidence NAME=PATH ...] [--explain]
+                                             exits 0 one edge, 3 none, 4 more than one
   hartebeest route validate --machine P    validate one planned route against its machine
             --route P [--config P] [--special-agent NAME] [--prompt TEXT]
   hartebeest plan --config PATH            plan one route and record the evidence
@@ -100,6 +103,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "hartebeest: %v\n", err)
 		if errors.Is(err, errUsage) {
 			os.Exit(2)
+		}
+		var coded interface{ ExitCode() int }
+		if errors.As(err, &coded) {
+			os.Exit(coded.ExitCode())
 		}
 		os.Exit(1)
 	}
@@ -286,8 +293,11 @@ func machineCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 	}
+	if len(args) > 0 && args[0] == "resolve" {
+		return machineResolveCommand(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "validate" {
-		return fmt.Errorf("%w: machine needs the subcommand validate or checks", errUsage)
+		return fmt.Errorf("%w: machine needs the subcommand validate, checks or resolve", errUsage)
 	}
 	set := flag.NewFlagSet("machine validate", flag.ContinueOnError)
 	set.SetOutput(stderr)
@@ -915,4 +925,82 @@ func repinCommand(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "re-recorded %s\n", line)
 	}
 	return nil
+}
+
+// resolutionError carries the resolver's contract exit code, so a caller can
+// branch on "no edge" (3) and "ambiguous" (4) without reading prose.
+type resolutionError struct {
+	code int
+	text string
+}
+
+func (e resolutionError) Error() string { return e.text }
+func (e resolutionError) ExitCode() int { return e.code }
+
+// evidenceFlags collects repeated NAME=PATH evidence items.
+type evidenceFlags []router.Evidence
+
+func (f *evidenceFlags) String() string {
+	parts := make([]string, 0, len(*f))
+	for _, item := range *f {
+		parts = append(parts, item.Name+"="+item.Path)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (f *evidenceFlags) Set(value string) error {
+	name, path, found := strings.Cut(value, "=")
+	if !found || strings.TrimSpace(name) == "" || strings.TrimSpace(path) == "" {
+		return fmt.Errorf("evidence %q is not NAME=PATH", value)
+	}
+	*f = append(*f, router.Evidence{Name: strings.TrimSpace(name), Path: strings.TrimSpace(path)})
+	return nil
+}
+
+// machineResolveCommand decides a state's edge for one evidence set through the
+// router the runner uses, so a machine can be asserted outside a live route.
+func machineResolveCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("machine resolve", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	path := set.String("machine", "", "path to the machine document")
+	state := set.String("state", "", "the state whose edges are resolved")
+	explain := set.Bool("explain", false, "print every edge with the reason it did or did not match")
+	var evidence evidenceFlags
+	set.Var(&evidence, "evidence", "NAME=PATH of one evidence document (repeatable)")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if strings.TrimSpace(*path) == "" || strings.TrimSpace(*state) == "" {
+		return fmt.Errorf("%w: machine resolve needs --machine and --state", errUsage)
+	}
+	m, err := machine.Load(*path)
+	if err != nil {
+		return err
+	}
+	results, err := router.Evaluate(router.Input{Machine: m, From: strings.TrimSpace(*state), History: evidence})
+	if err != nil {
+		return err
+	}
+	satisfied := make([]string, 0, len(results))
+	for _, result := range results {
+		if result.Satisfied {
+			satisfied = append(satisfied, result.To)
+		}
+		if *explain || result.Satisfied {
+			mark := "unmet"
+			if result.Satisfied {
+				mark = "satisfied"
+			}
+			fmt.Fprintf(stdout, "%s -> %s: %s\n", mark, result.To, result.Reason)
+		}
+	}
+	switch len(satisfied) {
+	case 1:
+		return nil
+	case 0:
+		return resolutionError{code: 3, text: fmt.Sprintf("no edge out of %q is satisfied for %d evidence item(s)", *state, len(evidence))}
+	default:
+		return resolutionError{code: 4, text: fmt.Sprintf("%d edges out of %q are satisfied at once (%s); the machine is ambiguous", len(satisfied), *state, strings.Join(satisfied, ", "))}
+	}
 }
