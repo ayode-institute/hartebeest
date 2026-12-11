@@ -567,7 +567,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			URL: session.URL, SessionID: session.SessionID, Password: password,
 			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
 			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
-			Declaration: livenessDeclaration(leaf, planning.StateDir, filepath.Join(planning.LogDir, "tools.jsonl"), instance),
+			Declaration: livenessDeclaration(leaf, planning.StateDir, toolTelemetryPath(planning.LogDir), instance),
 		}
 		answer, replyErr := source.LastAssistantAnswer(ctx)
 		raw := answer.Text

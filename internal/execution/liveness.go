@@ -175,7 +175,7 @@ func livenessDeclaration(leaf, stateDir, toolsPath, instance string) func(contex
 		// tool execution belongs to the lifecycle feed, not to the model stream —
 		// so a suite that runs for twenty minutes would otherwise be called idle.
 		if verdict == "stalled" {
-			if tool, open := openCall(toolsPath); open {
+			if tool, open := openCall(toolsPath, instance); open {
 				verdict = "working"
 				evidence = fmt.Sprintf("%s; tool call %q is executing", evidence, tool)
 			}
@@ -196,10 +196,27 @@ func livenessDeclaration(leaf, stateDir, toolsPath, instance string) func(contex
 	return declaration
 }
 
-// openCall reports the newest tool call when it was handed to its tool and has
-// not ended. A row that names a tool with no `end` phase and carries the input's
-// size and digest means the arguments completed and the tool owns the call.
-func openCall(path string) (string, bool) {
+// toolTelemetryPath is where the run's tool lifecycle feed is written. The
+// launcher publishes it under the run's telemetry directory; an older layout
+// wrote it beside the journal. A reader that guesses the wrong path does not
+// fail — it silently loses the only evidence that a tool is executing, and a
+// twenty-minute suite reads as an idle instance.
+func toolTelemetryPath(logDir string) string {
+	if strings.TrimSpace(logDir) == "" {
+		return ""
+	}
+	written := filepath.Join(logDir, "telemetry", "tools.jsonl")
+	if _, err := os.Stat(written); err == nil {
+		return written
+	}
+	return filepath.Join(logDir, "tools.jsonl")
+}
+
+// openCall reports the newest tool call this instance handed to its tool and
+// has not seen end. The feed is shared by every instance in the run, so the
+// newest row as a whole is not evidence about this one: calls are matched by id,
+// and an `end` closes only the call it names.
+func openCall(path, instance string) (string, bool) {
 	if strings.TrimSpace(path) == "" {
 		return "", false
 	}
@@ -208,26 +225,37 @@ func openCall(path string) (string, bool) {
 		return "", false
 	}
 	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+	ended := map[string]bool{}
 	for index := len(lines) - 1; index >= 0; index-- {
 		line := strings.TrimSpace(lines[index])
 		if line == "" {
 			continue
 		}
 		var row struct {
-			Tool       string `json:"tool"`
-			Phase      string `json:"phase"`
-			InputBytes int64  `json:"inputBytes"`
+			Instance string `json:"instance"`
+			Tool     string `json:"tool"`
+			CallID   string `json:"callId"`
+			Phase    string `json:"phase"`
 		}
 		if json.Unmarshal([]byte(line), &row) != nil {
 			continue
 		}
-		if row.Phase == "end" {
-			return "", false
+		if instance != "" && row.Instance != "" && row.Instance != instance {
+			continue
 		}
-		if row.Tool != "" && row.InputBytes > 0 {
-			return row.Tool, true
+		switch row.Phase {
+		case "end":
+			if row.CallID != "" {
+				ended[row.CallID] = true
+			}
+		case "start":
+			if row.CallID != "" && ended[row.CallID] {
+				continue
+			}
+			if row.Tool != "" {
+				return row.Tool, true
+			}
 		}
-		return "", false
 	}
 	return "", false
 }

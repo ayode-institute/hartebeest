@@ -195,3 +195,47 @@ func TestLivenessDeclarationKeepsASubmittedCallWorking(t *testing.T) {
 		t.Fatalf("an ended call = %+v %v", declaration, ok)
 	}
 }
+
+// The feed is written under the run's telemetry directory. Reading it from the
+// run root is not a loud failure: the file is simply absent, and a tool that has
+// been executing for twenty minutes is then declared idle.
+func TestToolTelemetryPathFindsThePublishedFeed(t *testing.T) {
+	run := t.TempDir()
+	if got := toolTelemetryPath(run); got != filepath.Join(run, "tools.jsonl") {
+		t.Fatalf("a run with no telemetry = %q", got)
+	}
+	telemetry := filepath.Join(run, "telemetry")
+	if err := os.MkdirAll(telemetry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONFile(t, filepath.Join(telemetry, "tools.jsonl"), `{"tool":"read","phase":"start","callId":"c1"}`)
+	if got := toolTelemetryPath(run); got != filepath.Join(telemetry, "tools.jsonl") {
+		t.Fatalf("a published feed = %q", got)
+	}
+	if got := toolTelemetryPath(""); got != "" {
+		t.Fatalf("no run = %q", got)
+	}
+}
+
+// The feed is shared by every instance in the run. A call is open when THIS
+// instance started it and no end row names the same call, even if another
+// instance has written rows since.
+func TestOpenCallSelectsThisInstancesUnfinishedCall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tools.jsonl")
+	body := strings.Join([]string{
+		`{"instance":"worker","ts":"2026-12-11T00:29:07Z","tool":"api-check_run_specs","phase":"start","callId":"c1","inputBytes":387}`,
+		`{"instance":"observer","ts":"2026-12-11T00:49:31Z","tool":"read","phase":"start","callId":"c9"}`,
+		`{"instance":"observer","ts":"2026-12-11T00:49:32Z","tool":"read","phase":"end","callId":"c9","inputBytes":131}`,
+	}, "\n") + "\n"
+	writeJSONFile(t, path, body)
+	if tool, open := openCall(path, "worker"); !open || tool != "api-check_run_specs" {
+		t.Fatalf("the worker's open call = %q %v", tool, open)
+	}
+	if _, open := openCall(path, "observer"); open {
+		t.Fatal("an ended call was reported open")
+	}
+	writeJSONFile(t, path, body+`{"instance":"worker","ts":"2026-12-11T00:50:00Z","tool":"api-check_run_specs","phase":"end","callId":"c1"}`+"\n")
+	if _, open := openCall(path, "worker"); open {
+		t.Fatal("a closed call was reported open")
+	}
+}
