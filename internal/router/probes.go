@@ -250,6 +250,39 @@ func probeDeliveryReason(_ context.Context, env Env) error {
 	return fmt.Errorf("pull-request.opened records opened=false with no reason: a refused delivery must say why")
 }
 
+// probeDeliveryEvidence refuses a checkpoint that declares delivery: none while
+// carrying the marks of a delivery. "none" is a claim that nothing is to be
+// handed over; a branch, a checkpoint commit or a changed path in the same
+// document is the opposite claim, and an archived edge that accepted both would
+// file work that exists as work that does not.
+func probeDeliveryEvidence(_ context.Context, env Env) error {
+	document, err := newestDocument(env.History, "change.checkpointed")
+	if err != nil || document == nil {
+		return err
+	}
+	root, ok := document.(map[string]any)
+	if !ok {
+		return fmt.Errorf("change.checkpointed is not an object")
+	}
+	delivery, _ := root["delivery"].(string)
+	if strings.TrimSpace(delivery) != "none" {
+		return nil
+	}
+	var marks []string
+	for _, field := range []string{"branch", "checkpoint", "worktree"} {
+		if value, _ := root[field].(string); strings.TrimSpace(value) != "" {
+			marks = append(marks, fmt.Sprintf("%s %q", field, value))
+		}
+	}
+	if paths, _ := root["changedPaths"].([]any); len(paths) > 0 {
+		marks = append(marks, fmt.Sprintf("%d changed path(s)", len(paths)))
+	}
+	if len(marks) == 0 {
+		return nil
+	}
+	return fmt.Errorf("change.checkpointed declares delivery: none but names %s: nothing to deliver means no branch, no commit and no changed path", strings.Join(marks, ", "))
+}
+
 // probeVerdictFindings requires a refusal to name what refused it. A review that
 // returns blocked with no finding gives the disposition nothing to decide and no
 // reviewer anything to act on: the record says a door shut and not why.

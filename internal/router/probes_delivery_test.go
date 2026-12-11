@@ -35,3 +35,37 @@ func TestDeliveryReasonRequiresAReasonWhenNothingOpened(t *testing.T) {
 		t.Fatalf("an opened pull request was refused: %v", err)
 	}
 }
+
+// "delivery: none" is a claim that nothing is to be handed over. A checkpoint
+// that names a branch, a checkpoint commit or a changed path contradicts itself,
+// and the archived edge must refuse the contradiction rather than trust the
+// declaration over the evidence beside it.
+func TestDeliveryEvidenceRefusesNoneWithWorkInIt(t *testing.T) {
+	dir := t.TempDir()
+	honest := writeArtifact(t, dir, "change.checkpointed.json",
+		`{"version":1,"stage":"implemented","delivery":"none","changedPaths":[]}`)
+	honest.Name = "change.checkpointed"
+	if err := probeDeliveryEvidence(context.Background(), Env{History: []Evidence{honest}}); err != nil {
+		t.Fatalf("a change with nothing to deliver was refused: %v", err)
+	}
+
+	code := writeArtifact(t, dir, "change.checkpointed.json",
+		`{"version":1,"stage":"implemented","delivery":"code","branch":"issue-1-x","checkpoint":"0649365","changedPaths":["a.go"]}`)
+	code.Name = "change.checkpointed"
+	if err := probeDeliveryEvidence(context.Background(), Env{History: []Evidence{code}}); err != nil {
+		t.Fatalf("a code delivery was refused: %v", err)
+	}
+
+	contradiction := writeArtifact(t, dir, "change.checkpointed.json",
+		`{"version":1,"stage":"implemented","delivery":"none","branch":"issue-8334-condition-approve-edge","checkpoint":"0649365512cd530cdc1a748cd71eb004f8ffad29","changedPaths":["agents/state-machine.json"]}`)
+	contradiction.Name = "change.checkpointed"
+	err := probeDeliveryEvidence(context.Background(), Env{History: []Evidence{contradiction}})
+	if err == nil {
+		t.Fatal("delivery none with a branch, a commit and a changed path passed")
+	}
+	for _, want := range []string{"branch", "checkpoint", "changed path"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not name %q: %v", want, err)
+		}
+	}
+}
