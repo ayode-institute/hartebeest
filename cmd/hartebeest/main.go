@@ -58,7 +58,7 @@ usage:
   hartebeest machine validate --machine P  validate a declared state machine
   hartebeest machine checks                 list the entry preconditions a machine may name
   hartebeest machine resolve --machine P    decide which edge a state takes for an evidence set
-            --state S [--evidence NAME=PATH ...] [--explain]
+            --state S [--evidence NAME=PATH ...] [--evidence-dir DIR] [--explain]
                                              exits 0 one edge, 3 none, 4 more than one
   hartebeest route validate --machine P    validate one planned route against its machine
             --route P [--config P] [--special-agent NAME] [--prompt TEXT]
@@ -968,6 +968,7 @@ func machineResolveCommand(args []string, stdout, stderr io.Writer) error {
 	explain := set.Bool("explain", false, "print every edge with the reason it did or did not match")
 	var evidence evidenceFlags
 	set.Var(&evidence, "evidence", "NAME=PATH of one evidence document (repeatable)")
+	dir := set.String("evidence-dir", "", "directory of <name>.json evidence documents")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -977,6 +978,19 @@ func machineResolveCommand(args []string, stdout, stderr io.Writer) error {
 	m, err := machine.Load(*path)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(*dir) != "" {
+		entries, err := os.ReadDir(*dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			name := strings.TrimSuffix(entry.Name(), ".json")
+			evidence = append(evidence, router.Evidence{Name: name, Path: filepath.Join(*dir, entry.Name())})
+		}
 	}
 	results, err := router.Evaluate(router.Input{Machine: m, From: strings.TrimSpace(*state), History: evidence})
 	if err != nil {
