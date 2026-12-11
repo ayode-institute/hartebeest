@@ -7,6 +7,8 @@
 package execution
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,7 +118,40 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 	if err := os.WriteFile(filepath.Join(runDir, leafFile), append(encoded, '\n'), 0o600); err != nil {
 		return "", "", fmt.Errorf("%w: the run's leaf record cannot be written: %v", ErrExecution, err)
 	}
+	// The address is persisted for the whole run: the repository, its URL, the
+	// number and the ref, with the digest of the selection they were read from.
+	// Later steps read one record instead of re-deriving an address from a path.
+	if err := writeIssueRecord(runDir, selected, leaf, selectionPath); err != nil {
+		return "", "", err
+	}
 	return leaf, selected.Ref(), nil
+}
+
+// writeIssueRecord persists the run's explicit address once the selection has
+// been read, so no later step has to infer a repository from a directory.
+func writeIssueRecord(runDir string, selected registry.SelectedIssue, leaf, selectionPath string) error {
+	record := map[string]any{
+		"version":       2,
+		"repositoryUrl": selected.RepositoryURL,
+		"repository":    selected.Repository,
+		"project":       selected.Project,
+		"issue":         selected.Number,
+		"issueRef":      selected.Ref(),
+		"leaf":          leaf,
+		"selection":     selectionPath,
+	}
+	if body, err := os.ReadFile(selectionPath); err == nil {
+		sum := sha256.Sum256(body)
+		record["sha256"] = hex.EncodeToString(sum[:])
+	}
+	encoded, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%w: the run's issue record cannot be encoded: %v", ErrExecution, err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "issue.json"), append(encoded, '\n'), 0o600); err != nil {
+		return fmt.Errorf("%w: the run's issue record cannot be written: %v", ErrExecution, err)
+	}
+	return nil
 }
 
 // planningTarget is the address a run has before its dispatcher selects an

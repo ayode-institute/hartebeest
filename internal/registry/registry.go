@@ -213,19 +213,26 @@ type SelectionIssue struct {
 // the agent, so both name the same fact and both are read. When `issues` is
 // present it decides; the flat fields are only the single-issue form.
 type Selection struct {
-	Repository string           `json:"repository"`
-	Issues     []SelectionIssue `json:"issues"`
-	Issue      int              `json:"issue"`
-	Selected   bool             `json:"selected"`
+	// The address is stated explicitly: a GitHub repository URL, the slug, the
+	// number and the canonical ref. They are cross-checked, never derived from
+	// each other silently — the repository name contains dots, and any parser
+	// that guesses where it ends is the defect this shape exists to avoid.
+	RepositoryURL string           `json:"repositoryUrl"`
+	Repository    string           `json:"repository"`
+	IssueRef      string           `json:"issueRef"`
+	Issues        []SelectionIssue `json:"issues"`
+	Issue         int              `json:"issue"`
+	Selected      bool             `json:"selected"`
 }
 
 // SelectedIssue is the one issue a selection names: the canonical repository
 // (`owner/repository`), the project its leaf is addressed by, and the number.
 // The owner exists only in the selection; the leaf supplies project and number.
 type SelectedIssue struct {
-	Repository string
-	Project    string
-	Number     int
+	Repository    string
+	RepositoryURL string
+	Project       string
+	Number        int
 }
 
 // ReadSelection parses an issue-selection artifact and returns the one issue the
@@ -244,9 +251,9 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	if err := json.Unmarshal(raw, &selection); err != nil {
 		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s is not readable JSON: %v", ErrAddress, path, err)
 	}
-	repository := strings.TrimSpace(selection.Repository)
-	if repository == "" {
-		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s names no repository", ErrAddress, path)
+	repository, err := selectionRepository(selection)
+	if err != nil {
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s %v", ErrAddress, path, err)
 	}
 	name := repository
 	if index := strings.LastIndex(repository, "/"); index >= 0 {
@@ -281,6 +288,23 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	default:
 		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s names %s and selects none; one instance serves one issue, so work spanning issues needs a single umbrella issue that covers them", ErrAddress, path, issueList(chosen))
 	}
+	// Whatever was stated is checked against whatever else was stated. A
+	// selection that names a URL and a number but disagrees with its own ref is
+	// not a selection with a typo; it is two claims, and the run cannot tell
+	// which one it serves.
+	if ref := strings.TrimSpace(selection.IssueRef); ref != "" {
+		want := fmt.Sprintf("%s#%d", repository, number)
+		if ref != want {
+			return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s states issueRef %q but repository and issue give %q", ErrAddress, path, ref, want)
+		}
+	}
+	url := strings.TrimSpace(selection.RepositoryURL)
+	if url == "" {
+		url = "https://github.com/" + repository
+	}
+	if url != "https://github.com/"+repository {
+		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s states repositoryUrl %q but repository is %q", ErrAddress, path, url, repository)
+	}
 	normalized, err := project(name)
 	if err != nil {
 		return SelectedIssue{}, err
@@ -288,7 +312,33 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	if _, err := Address(normalized, number); err != nil {
 		return SelectedIssue{}, err
 	}
-	return SelectedIssue{Repository: repository, Project: normalized, Number: number}, nil
+	return SelectedIssue{Repository: repository, RepositoryURL: url, Project: normalized, Number: number}, nil
+}
+
+// selectionRepository reads the repository from whichever explicit fact the
+// selection carries, and names the fields when none does.
+func selectionRepository(selection Selection) (string, error) {
+	if repository := strings.TrimSpace(selection.Repository); repository != "" {
+		return repository, nil
+	}
+	if ref := strings.TrimSpace(selection.IssueRef); ref != "" {
+		if at := strings.LastIndex(ref, "#"); at > 0 {
+			if repository := strings.TrimSpace(ref[:at]); repository != "" {
+				return repository, nil
+			}
+		}
+		return "", fmt.Errorf("has an issueRef %q that is not <owner>/<repository>#<number>", ref)
+	}
+	if url := strings.TrimSpace(selection.RepositoryURL); url != "" {
+		const prefix = "https://github.com/"
+		if strings.HasPrefix(url, prefix) {
+			if repository := strings.Trim(strings.TrimPrefix(url, prefix), "/"); repository != "" {
+				return repository, nil
+			}
+		}
+		return "", fmt.Errorf("has a repositoryUrl %q that is not https://github.com/<owner>/<repository>", url)
+	}
+	return "", fmt.Errorf("names no repository, repositoryUrl or issueRef; state the repository explicitly")
 }
 
 // issueList renders numbers as the `#1, #2` form a refusal names them in.
