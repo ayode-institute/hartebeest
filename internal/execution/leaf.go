@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/registry"
@@ -100,7 +101,8 @@ func resolveLeaf(planning planningRecord, runDir, instanceDir string) (string, s
 		}
 		return "", "", fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrExecution, selectionPath, err)
 	}
-	selected, err := registry.ReadSelection(selectionPath)
+	planningRepo, planningNumber := planningAddress(planning)
+	selected, err := registry.ReadSelectionFor(selectionPath, planningRepo, planningNumber)
 	if err != nil {
 		return "", "", err
 	}
@@ -152,6 +154,22 @@ func writeIssueRecord(runDir string, selected registry.SelectedIssue, leaf, sele
 		return fmt.Errorf("%w: the run's issue record cannot be written: %v", ErrExecution, err)
 	}
 	return nil
+}
+
+// planningAddress is the repository and number the route was planned for. The
+// selection is made inside that run, so a selection that states the number but
+// not the repository is answered by the planning issue rather than refused.
+func planningAddress(planning planningRecord) (string, int) {
+	ref := strings.TrimSpace(planning.IssueRef)
+	at := strings.LastIndex(ref, "#")
+	if at <= 0 {
+		return "", 0
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(ref[at+1:]))
+	if err != nil {
+		return "", 0
+	}
+	return strings.TrimSpace(ref[:at]), number
 }
 
 // planningTarget is the address a run has before its dispatcher selects an

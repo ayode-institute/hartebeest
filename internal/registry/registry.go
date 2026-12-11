@@ -236,13 +236,23 @@ type SelectedIssue struct {
 }
 
 // ReadSelection parses an issue-selection artifact and returns the one issue the
-// run serves. The artifact names the plan's issue set; the dispatcher's `selected`
+// run serves, with no planning issue to fall back on. The artifact names the plan's issue set; the dispatcher's `selected`
 // verdict is the machine's to route on, not this reader's to interpret. Exactly one
 // named issue is the address. More than one selected, or a set of several that
 // selects none, is a refusal: one instance serves one issue, and the remedy is a
 // single umbrella issue. A set of one that selects none still has an address — the
 // run is that issue's, and its abandoned row belongs in that issue's leaf.
 func ReadSelection(path string) (SelectedIssue, error) {
+	return ReadSelectionFor(path, "", 0)
+}
+
+// ReadSelectionFor is ReadSelection with the planning issue as a fallback for an
+// address the selection does not state. The dispatcher's artifact names the issue
+// number; the run was planned for one issue, and when the two agree the repository
+// is not ambiguous — a selection that states the number and omits the repository
+// is answered by the plan rather than refused. A different number is still a
+// refusal: two issues do not tell this run which one it serves.
+func ReadSelectionFor(path, planningRepository string, planningIssue int) (SelectedIssue, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s cannot be read: %v", ErrAddress, path, err)
@@ -253,7 +263,15 @@ func ReadSelection(path string) (SelectedIssue, error) {
 	}
 	repository, err := selectionRepository(selection)
 	if err != nil {
-		return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s %v", ErrAddress, path, err)
+		flat := selection.Issue
+		if flat == 0 && len(selection.Issues) == 1 {
+			flat = selection.Issues[0].Number
+		}
+		if planningRepository != "" && planningIssue > 0 && flat == planningIssue {
+			repository = planningRepository
+		} else {
+			return SelectedIssue{}, fmt.Errorf("%w: the issue selection %s %v", ErrAddress, path, err)
+		}
 	}
 	name := repository
 	if index := strings.LastIndex(repository, "/"); index >= 0 {

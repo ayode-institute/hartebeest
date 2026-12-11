@@ -48,3 +48,31 @@ func TestSelectionAddressIsExplicitAndChecked(t *testing.T) {
 		t.Fatalf("a selection with no repository passed: %v", err)
 	}
 }
+
+// A selection that states the number and omits the address is answered by the
+// planning issue when the numbers agree: the run was planned for one issue, and
+// the dispatcher's artifact cannot name a different one and still be this run's.
+func TestSelectionTakesTheRepositoryFromThePlanningIssue(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "issue.selected.json")
+	if err := os.WriteFile(path, []byte(`{"selected":true,"issue":4979}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := ReadSelectionFor(path, "ayode-institute/codermerlin.academy-backend", 4979)
+	if err != nil || selected.Number != 4979 || selected.Repository != "ayode-institute/codermerlin.academy-backend" {
+		t.Fatalf("a bare selection under its own plan = %+v %v", selected, err)
+	}
+	if selected.RepositoryURL != "https://github.com/ayode-institute/codermerlin.academy-backend" {
+		t.Fatalf("the resolved URL = %q", selected.RepositoryURL)
+	}
+
+	// A different number is not this run's issue, and is still refused.
+	if _, err := ReadSelectionFor(path, "ayode-institute/codermerlin.academy-backend", 8334); err == nil {
+		t.Fatal("a selection naming another issue was resolved from the plan")
+	}
+
+	// Without a planning issue there is nothing to fall back on.
+	if _, err := ReadSelection(path); err == nil {
+		t.Fatal("a bare selection was resolved with no planning address")
+	}
+}
