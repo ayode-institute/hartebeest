@@ -316,13 +316,24 @@ func probeVerdictFindings(_ context.Context, env Env) error {
 			}
 			id, _ := item["id"].(string)
 			failure, _ := item["failure"].(string)
-			criterion, _ := item["resolutionCriterion"].(string)
+			// The criterion is the one field a producer writes in its own spelling:
+			// a review that said "resolution criterion" in the prose recorded it as
+			// resolution_criterion, and a guard that reads one spelling refuses a
+			// complete finding on the case of a key. Both spellings name the same
+			// field; neither is a free-form alias for something else.
+			criterion := ""
+			for _, key := range []string{"resolutionCriterion", "resolution_criterion"} {
+				if value, _ := item[key].(string); strings.TrimSpace(value) != "" {
+					criterion = value
+					break
+				}
+			}
 			if strings.TrimSpace(id) == "" || strings.TrimSpace(failure) == "" || strings.TrimSpace(criterion) == "" {
 				incomplete = append(incomplete, valueOr(id, fmt.Sprintf("#%d", index)))
 			}
 		}
 		if len(incomplete) > 0 {
-			return fmt.Errorf("the %s verdict names %d finding(s) without an id, a failure or a resolution criterion: %s",
+			return fmt.Errorf("the %s verdict names %d finding(s) without an id, a failure or a resolution criterion (keys: id, failure, resolutionCriterion): %s",
 				name, len(incomplete), strings.Join(incomplete, ", "))
 		}
 		return nil

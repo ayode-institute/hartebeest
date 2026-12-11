@@ -42,3 +42,35 @@ func TestVerdictFindingsRefuseAnEmptyBlock(t *testing.T) {
 		t.Fatalf("an approval was refused: %v", err)
 	}
 }
+
+// A criterion is the one field a producer spells in its own words. The taxonomy
+// calls it "resolution criterion"; a review records it as resolution_criterion as
+// often as resolutionCriterion. Either is the field; requiring one spelling
+// refuses a complete finding over a capital letter, which stopped #4117 twice.
+func TestVerdictFindingsAcceptsEitherCriterionSpelling(t *testing.T) {
+	dir := t.TempDir()
+	snake := writeArtifact(t, dir, "feature-review.verdict.json",
+		`{"verdict":"blocked","findings":[{"id":"VER-1","failure":"no control probe","resolution_criterion":"record the red run"}]}`)
+	snake.Name = "feature-review.verdict"
+	if err := probeVerdictFindings(context.Background(), Env{History: []Evidence{snake}}); err != nil {
+		t.Fatalf("a snake_case criterion was refused: %v", err)
+	}
+
+	camel := writeArtifact(t, dir, "feature-review.verdict.json",
+		`{"verdict":"blocked","findings":[{"id":"VER-1","failure":"no control probe","resolutionCriterion":"record the red run"}]}`)
+	camel.Name = "feature-review.verdict"
+	if err := probeVerdictFindings(context.Background(), Env{History: []Evidence{camel}}); err != nil {
+		t.Fatalf("a camelCase criterion was refused: %v", err)
+	}
+
+	missing := writeArtifact(t, dir, "feature-review.verdict.json",
+		`{"verdict":"blocked","findings":[{"id":"VER-1","failure":"no control probe","requirement":"something"}]}`)
+	missing.Name = "feature-review.verdict"
+	err := probeVerdictFindings(context.Background(), Env{History: []Evidence{missing}})
+	if err == nil {
+		t.Fatal("a finding with no criterion passed")
+	}
+	if !strings.Contains(err.Error(), "resolutionCriterion") {
+		t.Fatalf("the refusal does not name the key it wants: %v", err)
+	}
+}
