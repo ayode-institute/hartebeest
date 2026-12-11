@@ -695,6 +695,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			FromState: where.FromState, ToState: current, Outcome: "completed",
 			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
+			Decision:       decisionSummary(records),
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)

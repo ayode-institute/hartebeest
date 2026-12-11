@@ -49,6 +49,12 @@ type Entry struct {
 	// written before this field existed is bounded as it was.
 	Failure  string           `json:"failure,omitempty"`
 	Evidence []EvidenceRecord `json:"evidence,omitempty"`
+	// Decision is what the completed step decided, in one line, read from the
+	// artifacts it produced: a verdict and its finding ids, a disposition and
+	// its outcomes, a checkpoint and its delivery. The journal is the run's
+	// chronology, so the verdict belongs in it, not only in a file a reader has
+	// to open by hand (#8341).
+	Decision string `json:"decision,omitempty"`
 	// Artifacts is the set a progress record observed in the step's instance
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.
