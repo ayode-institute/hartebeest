@@ -57,3 +57,24 @@ func TestPlanReviewDecisionRefusesADecideWithoutAnOwner(t *testing.T) {
 		t.Fatalf("a real decision was refused: %v", err)
 	}
 }
+
+// An editorial finding is a description-only correction the decision owner
+// applies, so it justifies a decide routing just as an owner choice does. Without
+// this, a route cannot route a wording fix to the owner at all, and the plan
+// revision budget pays for prose.
+func TestPlanReviewDecisionAcceptsAnEditorialFinding(t *testing.T) {
+	dir := t.TempDir()
+	verdict := writeArtifact(t, dir, "plan-review.verdict.json",
+		`{"routing":"decide","findings":[{"id":"PR-2","decision":"editorial"},{"id":"PR-3","decision":"plan"}]}`)
+	verdict.Name = "plan-review.verdict"
+	if err := probePlanReviewDecision(context.Background(), Env{History: []Evidence{verdict}}); err != nil {
+		t.Fatalf("a decide carrying an editorial finding was refused: %v", err)
+	}
+	// A decide with neither an owner nor an editorial finding is still refused.
+	verdict = writeArtifact(t, dir, "plan-review.verdict.json",
+		`{"routing":"decide","findings":[{"id":"PR-4","decision":"plan"}]}`)
+	verdict.Name = "plan-review.verdict"
+	if err := probePlanReviewDecision(context.Background(), Env{History: []Evidence{verdict}}); err == nil {
+		t.Fatal("a decide with only plan findings was accepted")
+	}
+}

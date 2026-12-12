@@ -210,7 +210,10 @@ func probePlanReviewDecision(_ context.Context, env Env) error {
 		if !ok {
 			continue
 		}
-		if decision, _ := item["decision"].(string); decision == "owner" {
+		// `owner` needs a decision; `editorial` needs the owner to APPLY a wording
+		// correction without spending a plan revision. Both are the decision owner's
+		// to settle, so both justify a decide routing (finding taxonomy §3).
+		if decision, _ := item["decision"].(string); decision == "owner" || decision == "editorial" {
 			return nil
 		}
 		if id, _ := item["id"].(string); id != "" {
@@ -220,7 +223,7 @@ func probePlanReviewDecision(_ context.Context, env Env) error {
 	if len(local) == 0 {
 		return fmt.Errorf("the plan review routed decide with no findings to decide")
 	}
-	return fmt.Errorf("the plan review routed decide while every finding is one the planner can fix: %s",
+	return fmt.Errorf("the plan review routed decide while every finding is one the planner can fix and none is a description-only correction: %s",
 		strings.Join(local, ", "))
 }
 
