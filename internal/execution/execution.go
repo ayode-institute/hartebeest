@@ -90,6 +90,14 @@ type Options struct {
 	// LeaseTTL overrides the lease lifetime. Zero takes the package default.
 	LeaseTTL time.Duration
 
+	// HookProgram, when set, is run after every routed transition with the
+	// transition envelope on stdin. It is a side effect: a failure is recorded
+	// and reported, never fatal, and the transition it announces has already been
+	// journaled.
+	HookProgram string
+	// HookTimeout bounds one hook run. Zero takes 30 seconds.
+	HookTimeout time.Duration
+
 	Now func() time.Time
 }
 
@@ -843,6 +851,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
 		}
+		announce(options.HookProgram, options.HookTimeout, runDir, issueRef, planning.RunID,
+			id, current+"->"+next, current, next, "completed", now)
 		detail := stateReason(decision, reason)
 		if next != decision.To {
 			detail = reason
