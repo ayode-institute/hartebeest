@@ -156,33 +156,39 @@ func watchArtifacts(ctx context.Context, journal *Journal, entry Entry) func() {
 	}
 }
 
-// previousArtifacts returns the artifacts of the attempt before this one, so a
-// re-entered state can tell its agent what already exists instead of letting it
-// discover the work by re-reading the repository from scratch.
-func previousArtifacts(runDir, state string, attempt int) []Artifact {
+// previousArtifacts returns the artifacts of the attempt before this one and the
+// directory they live in, so a re-entered state can tell its agent what already
+// exists instead of letting it discover the work by re-reading the repository
+// from scratch.
+func previousArtifacts(runDir, state string, attempt int) ([]Artifact, string) {
 	if attempt <= 1 {
-		return nil
+		return nil, ""
 	}
 	directory := filepath.Join(runDir, "steps", visitID(state, attempt-1))
 	artifacts, _, err := observeArtifacts(directory)
 	if err != nil || len(artifacts) == 0 {
-		return nil
+		return nil, ""
 	}
-	return artifacts
+	return artifacts, directory
 }
 
 // resumeSection is the prompt block that names the previous attempt's work. It
-// states the digests rather than trusting the agent to find the files, and it
-// says plainly that a draft found there is to be refined, not replaced.
-func resumeSection(state string, artifacts []Artifact) string {
+// states the digests AND the paths rather than trusting the agent to find the
+// files: the step is told to write in its own instance directory, so a basename
+// alone sends it looking in a directory that cannot hold the previous attempt's
+// work. An agent that cannot find a named artifact stops and asks what happened to
+// it (the #8363 shape: "the supplied instance directory does not contain the
+// listed previous-attempt files"), and the route stalls on a file that was there
+// all along, in the sibling attempt.
+func resumeSection(state string, artifacts []Artifact, directory string) string {
 	if len(artifacts) == 0 {
 		return ""
 	}
 	builder := strings.Builder{}
 	fmt.Fprintf(&builder, "## Work a previous attempt left\n\n")
-	fmt.Fprintf(&builder, "A previous attempt at state %q stopped before finishing, and left these artifacts:\n\n", state)
+	fmt.Fprintf(&builder, "A previous attempt at state %q stopped before finishing, and left these artifacts in %s:\n\n", state, directory)
 	for _, artifact := range artifacts {
-		fmt.Fprintf(&builder, "- %s (sha256 %s, %d bytes)\n", artifact.Path, artifact.SHA256, artifact.Bytes)
+		fmt.Fprintf(&builder, "- %s (sha256 %s, %d bytes)\n", filepath.Join(directory, artifact.Path), artifact.SHA256, artifact.Bytes)
 	}
 	builder.WriteString("\nRead them first and continue from them. Do not restart the investigation. A draft you find there is the artifact to refine, not to replace with a fresh start; keep it marked `stage: draft` until it is finished.\n\n")
 	return builder.String()

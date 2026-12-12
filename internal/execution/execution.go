@@ -478,7 +478,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if current == accepted.Entry {
 			background = data.Background
 		}
-		resume := resumeSection(current, previousArtifacts(runDir, current, position.attempts[current]+1))
+		priorArtifacts, priorDirectory := previousArtifacts(runDir, current, position.attempts[current]+1)
+		resume := resumeSection(current, priorArtifacts, priorDirectory)
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
 			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,

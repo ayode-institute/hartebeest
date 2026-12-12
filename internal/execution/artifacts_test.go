@@ -122,18 +122,23 @@ func TestPreviousArtifactsFeedTheResumeSection(t *testing.T) {
 	writeFile(t, filepath.Join(runDir, "steps", "planned-1", "prompt.txt"), "harness")
 	writeFile(t, filepath.Join(runDir, "steps", "planned-2", "prompt.txt"), "harness")
 
-	if got := previousArtifacts(runDir, "planned", 1); got != nil {
-		t.Fatalf("a first visit must not resume: %+v", got)
+	if artifacts, directory := previousArtifacts(runDir, "planned", 1); artifacts != nil || directory != "" {
+		t.Fatalf("a first visit must not resume: %+v", artifacts)
 	}
-	artifacts := previousArtifacts(runDir, "planned", 2)
+	artifacts, directory := previousArtifacts(runDir, "planned", 2)
 	if len(artifacts) != 1 || artifacts[0].Path != "plan.md" {
 		t.Fatalf("previous artifacts: %+v", artifacts)
 	}
-	section := resumeSection("planned", artifacts)
-	for _, want := range []string{"Work a previous attempt left", "plan.md", artifacts[0].SHA256, "Do not restart the investigation"} {
+	section := resumeSection("planned", artifacts, directory)
+	for _, want := range []string{"Work a previous attempt left", artifacts[0].SHA256, "Do not restart the investigation"} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("resume section is missing %q:\n%s", want, section)
 		}
+	}
+	// The path, not just the basename: the step is told to write in its own
+	// instance directory, so a bare name sends the agent looking there (#8363).
+	if want := filepath.Join(directory, "plan.md"); !strings.Contains(section, want) {
+		t.Fatalf("resume section does not name %q:\n%s", want, section)
 	}
 	if strings.Contains(section, "prompt.txt") {
 		t.Fatal("the resume section named a harness file")
