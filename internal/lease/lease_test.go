@@ -1,0 +1,223 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package lease
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/kudu"
+)
+
+// fakeClient records what the holder asked for and answers as told.
+type fakeClient struct {
+	mu         sync.Mutex
+	acquires   []kudu.AcquireRequest
+	renews     []kudu.RenewRequest
+	releases   []kudu.ReleaseRequest
+	shrinks    []kudu.ShrinkRequest
+	acquireErr error
+	renewErr   error
+}
+
+func (f *fakeClient) Acquire(_ context.Context, req kudu.AcquireRequest) (kudu.Grant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acquires = append(f.acquires, req)
+	if f.acquireErr != nil {
+		return kudu.Grant{}, f.acquireErr
+	}
+	return kudu.Grant{Lease: kudu.Lease{ID: "lse_1"}, Token: "tok"}, nil
+}
+
+func (f *fakeClient) Renew(_ context.Context, req kudu.RenewRequest) (kudu.RenewResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renews = append(f.renews, req)
+	return kudu.RenewResult{}, f.renewErr
+}
+
+func (f *fakeClient) Release(_ context.Context, req kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases = append(f.releases, req)
+	return kudu.ReleaseResult{}, nil
+}
+
+func (f *fakeClient) Shrink(_ context.Context, req kudu.ShrinkRequest) (kudu.ShrinkResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shrinks = append(f.shrinks, req)
+	return kudu.ShrinkResult{}, nil
+}
+
+func (f *fakeClient) counts() (acquire, renew, release, shrink int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.acquires), len(f.renews), len(f.releases), len(f.shrinks)
+}
+
+var holderInput = kudu.HolderInput{Producer: "hartebeest", Run: "run-1"}
+
+// TestEnsureAcquiresOnceForTheSegment is the rule the design rests on: the first
+// locked step's keys are the segment's, and every later step reuses that lease.
+func TestEnsureAcquiresOnceForTheSegment(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(time.Hour))
+
+	id, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery")
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if id != "lse_1" {
+		t.Fatalf("id = %q", id)
+	}
+	again, err := holder.Ensure(context.Background(), []string{"stack:dev/api/blue"}, holderInput, "delivery")
+	if err != nil {
+		t.Fatalf("second Ensure() error = %v", err)
+	}
+	if again != id {
+		t.Fatalf("second Ensure() id = %q, want the same lease %q", again, id)
+	}
+	if acquire, _, _, _ := client.counts(); acquire != 1 {
+		t.Fatalf("acquires = %d, want exactly one for the segment", acquire)
+	}
+	if got := holder.Keys(); len(got) != 2 || got[0] != "build:global" || got[1] != "stack:dev/api/blue" {
+		t.Fatalf("keys = %v, want the first step's sorted set", got)
+	}
+}
+
+// TestEnsureRefusesWidening pins the operator ruling: a later step naming a key
+// outside the held set is a plan defect, not a second acquisition.
+func TestEnsureRefusesWidening(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(time.Hour))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	_, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	if !errors.Is(err, ErrWidens) {
+		t.Fatalf("error = %v, want ErrWidens", err)
+	}
+	if acquire, _, _, _ := client.counts(); acquire != 1 {
+		t.Fatalf("acquires = %d, want the widening refused without acquiring", acquire)
+	}
+}
+
+// TestEnsureRefusesAnEmptyStep keeps a locked step from meaning nothing.
+func TestEnsureRefusesAnEmptyStep(t *testing.T) {
+	holder := New(&fakeClient{}, WithTTL(time.Hour))
+	if _, err := holder.Ensure(context.Background(), []string{"  ", ""}, holderInput, "delivery"); !errors.Is(err, ErrNoKeys) {
+		t.Fatalf("error = %v, want ErrNoKeys", err)
+	}
+}
+
+// TestRenewRunsWhileTheHoldStands proves the holder keeps the lease alive on its
+// own goroutine, at a third of the TTL, and stops when released.
+func TestRenewRunsWhileTheHoldStands(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(30*time.Millisecond))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, renew, _, _ := client.counts(); renew > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no renewal was attempted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := holder.Release(context.Background()); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+	_, renewAfter, release, _ := client.counts()
+	time.Sleep(60 * time.Millisecond)
+	_, renewLater, _, _ := client.counts()
+	if renewLater != renewAfter {
+		t.Fatalf("renewals continued after release: %d then %d", renewAfter, renewLater)
+	}
+	if release != 1 {
+		t.Fatalf("releases = %d, want 1", release)
+	}
+}
+
+// TestFailedRenewalIsALostHold: a holder that cannot renew must stop the route,
+// not carry on working under a lease the store no longer recognises.
+func TestFailedRenewalIsALostHold(t *testing.T) {
+	client := &fakeClient{renewErr: kudu.ErrLeaseExpired}
+	holder := New(client, WithTTL(30*time.Millisecond))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for holder.Lost() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a failed renewal was not reported as a lost hold")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !errors.Is(holder.Lost(), ErrLost) {
+		t.Fatalf("Lost() = %v, want ErrLost", holder.Lost())
+	}
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); !errors.Is(err, ErrLost) {
+		t.Fatalf("Ensure() after loss = %v, want ErrLost", err)
+	}
+	_ = holder.Release(context.Background())
+}
+
+// TestShrinkDropsAKey proves the build slot can be handed back while the stack
+// keys continue, and that a key that is not held cannot be dropped.
+func TestShrinkDropsAKey(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(time.Hour))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if err := holder.Shrink(context.Background(), []string{"build:global"}); err != nil {
+		t.Fatalf("Shrink() error = %v", err)
+	}
+	if got := holder.Keys(); len(got) != 1 || got[0] != "stack:dev/api/blue" {
+		t.Fatalf("keys after shrink = %v", got)
+	}
+	if _, _, _, shrink := client.counts(); shrink != 1 {
+		t.Fatalf("shrinks = %d, want 1", shrink)
+	}
+	if err := holder.Shrink(context.Background(), []string{"build:global"}); err == nil {
+		t.Fatal("shrinking a key that is not held was accepted")
+	}
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); !errors.Is(err, ErrWidens) {
+		t.Fatalf("Ensure() of a shrunk key = %v, want ErrWidens", err)
+	}
+}
+
+// TestReleaseIsIdempotent keeps a double release (a deferred call plus a stop
+// path) from sending a second request for a lease that is already gone.
+func TestReleaseIsIdempotent(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(time.Hour))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if err := holder.Release(context.Background()); err != nil {
+		t.Fatalf("first Release() error = %v", err)
+	}
+	if err := holder.Release(context.Background()); err != nil {
+		t.Fatalf("second Release() error = %v", err)
+	}
+	if _, _, release, _ := client.counts(); release != 1 {
+		t.Fatalf("releases = %d, want exactly one", release)
+	}
+	if holder.ID() != "" {
+		t.Fatalf("ID() = %q after release", holder.ID())
+	}
+}

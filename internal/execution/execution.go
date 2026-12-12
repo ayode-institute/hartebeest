@@ -30,11 +30,13 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
+	"github.com/ayode-institute/hartebeest/internal/lease"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
+	"github.com/ayode-institute/kudu"
 )
 
 // ErrExecution classifies every route-execution refusal.
@@ -80,6 +82,13 @@ type Options struct {
 	// sequencing use it: the nudge polls the session, and a fixture that counts
 	// every request would see one reply consumed by the poll.
 	DisableNudge bool
+
+	// LeaseClient, when set, backs the route's leases instead of a Kudu client
+	// opened over the planning sassaby root. Tests inject one; production leaves
+	// it nil so the store is the mounted one the plan names.
+	LeaseClient lease.Client
+	// LeaseTTL overrides the lease lifetime. Zero takes the package default.
+	LeaseTTL time.Duration
 
 	Now func() time.Time
 }
@@ -365,6 +374,20 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
 	defer journal.Close()
+	// A route that takes a lease must give it back on every way out: a terminal,
+	// a stop, an abandoned step or a cancelled context. The release is deferred
+	// here, before any step can take one, so no path can skip it.
+	var holder *lease.Holder
+	defer func() {
+		if holder == nil {
+			return
+		}
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := holder.Release(releaseCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "hartebeest: release lease: %v\n", err)
+		}
+	}()
 	// A steer delivered while the run was stopped — or left beside the journal by a run
 	// that could not adopt it — is folded in before the walk is replayed, so the record
 	// is complete before anything reads it.
@@ -490,6 +513,48 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 			}
 		}
+		// A step that declares locks runs under the route's lease. The first locked
+		// step of the segment acquires it; every later one reuses the same id, and a
+		// step that names a key outside the acquired set is refused by the holder
+		// rather than silently widened.
+		stepEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
+		if len(step.Locks) > 0 {
+			if holder == nil {
+				client := options.LeaseClient
+				if client == nil {
+					opened, openErr := kudu.OpenSassaby(planning.SassabyRoot, kudu.Options{Service: "hartebeest"})
+					if openErr != nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+							infrastructure(fmt.Errorf("a locked step needs the lease store at %s: %w", planning.SassabyRoot, openErr)))
+					}
+					client = opened
+				}
+				holderOptions := []lease.Option{}
+				if options.LeaseTTL > 0 {
+					holderOptions = append(holderOptions, lease.WithTTL(options.LeaseTTL))
+				}
+				holder = lease.New(client, holderOptions...)
+			}
+			if lost := holder.Lost(); lost != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
+			}
+			leaseID, leaseErr := holder.Ensure(ctx, step.Locks, kudu.HolderInput{
+				Producer: "hartebeest",
+				Subject:  issueRef,
+				Run:      planning.RunID,
+				Instance: id,
+			}, "route segment "+current)
+			if leaseErr != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+			}
+			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
+			if entryErr := journal.Append(Entry{
+				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+				InstanceRunDir: instanceDir, Outcome: "lease", Reason: leaseID,
+			}); entryErr != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, entryErr)
+			}
+		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
 			ConfigPath:       frozenPath(runDir, "agents.projection.json"),
@@ -507,7 +572,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			IssueRef:         issueRef,
 			Step:             id,
 			LogPath:          filepath.Join(instanceDir, "launch.log"),
-			Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
+			Env:              stepEnv,
 			ReadyTimeout:     options.ReadyTimeout,
 			TmpRoot:          options.TmpRoot,
 			ChildEnvironment: options.ChildEnvironment,

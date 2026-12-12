@@ -596,6 +596,49 @@ func newFixture(t *testing.T, replies []string) *runFixture {
 	return newFixtureWithMachine(t, replies, "", "")
 }
 
+// newFixtureWithLocks plans a route whose named steps declare leases.
+func newFixtureWithLocks(t *testing.T, replies []string, locks map[string][]string) *runFixture {
+	t.Helper()
+	return newFixtureWithLockedSteps(t, replies, "", locks)
+}
+
+func newFixtureWithLockedSteps(t *testing.T, replies []string, storageRoot string, locks map[string][]string) *runFixture {
+	t.Helper()
+	root := t.TempDir()
+	config := copyExamples(t, root)
+	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t), storageRoot: storageRoot}
+	var calls atomic.Int64
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		index := int(calls.Add(1)) - 1
+		if index >= len(replies) {
+			index = len(replies) - 1
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"id": "msg_1", "type": "assistant", "text": replies[index], "finish": "stop",
+				"time": map[string]any{"completed": 1.0},
+			}},
+			"cursor": map[string]any{"next": nil},
+		})
+	}))
+	t.Cleanup(fixture.server.Close)
+	for name, outcome := range map[string]string{
+		"artifact-selected.json":    `{"outcome":"selected"}`,
+		"artifact-implemented.json": `{"outcome":"complete"}`,
+		"artifact-delivered.json":   `{"outcome":"delivered"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(outcome+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(fixture.target, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixture.planning = planRouteWithLocks(t, fixture, locks)
+	return fixture
+}
+
 func newFixtureWithStorage(t *testing.T, replies []string, storageRoot string) *runFixture {
 	return newFixtureWithMachine(t, replies, storageRoot, "")
 }
@@ -657,12 +700,17 @@ func (f *runFixture) options(routePath string) Options {
 }
 
 func planRoute(t *testing.T, fixture *runFixture) string {
+	return planRouteWithLocks(t, fixture, nil)
+}
+
+// planRouteWithLocks plans with the named steps declaring leases.
+func planRouteWithLocks(t *testing.T, fixture *runFixture, locks map[string][]string) string {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"data": []any{map[string]any{
-				"id": "msg_1", "type": "assistant", "text": string(routeDocument(t, fixture.machine)), "finish": "stop",
+				"id": "msg_1", "type": "assistant", "text": string(routeDocumentWithLocks(t, fixture.machine, locks)), "finish": "stop",
 				"time": map[string]any{"completed": 1.0},
 			}},
 			"cursor": map[string]any{"next": nil},
@@ -694,6 +742,11 @@ func planRoute(t *testing.T, fixture *runFixture) string {
 }
 
 func routeDocument(t *testing.T, machinePath string) []byte {
+	return routeDocumentWithLocks(t, machinePath, nil)
+}
+
+// routeDocumentWithLocks is routeDocument with the named steps declaring leases.
+func routeDocumentWithLocks(t *testing.T, machinePath string, locks map[string][]string) []byte {
 	t.Helper()
 	document, err := machine.Load(machinePath)
 	if err != nil {
@@ -704,12 +757,22 @@ func routeDocument(t *testing.T, machinePath string) []byte {
 		"prompt":  "Resolve the fixture",
 		"machine": map[string]any{"id": document.ID, "version": document.Version, "sha256": document.Digest},
 		"entry":   document.Start,
-		"steps": map[string]any{
-			"selected":    map[string]any{"agent": "router", "objective": "Select the work"},
-			"implemented": map[string]any{"agent": "implementer", "objective": "Implement the change"},
-			"delivered":   map[string]any{"agent": "router", "objective": "Record delivery"},
-			"abandoned":   map[string]any{"agent": "router", "objective": "Record abandonment"},
-		},
+		"steps": func() map[string]any {
+			steps := map[string]any{
+				"selected":    map[string]any{"agent": "router", "objective": "Select the work"},
+				"implemented": map[string]any{"agent": "implementer", "objective": "Implement the change"},
+				"delivered":   map[string]any{"agent": "router", "objective": "Record delivery"},
+				"abandoned":   map[string]any{"agent": "router", "objective": "Record abandonment"},
+			}
+			for state, keys := range locks {
+				step, ok := steps[state].(map[string]any)
+				if !ok {
+					continue
+				}
+				step["locks"] = keys
+			}
+			return steps
+		}(),
 		"edges":     []string{"selected->implemented", "selected->abandoned", "implemented->delivered", "implemented->selected"},
 		"terminal":  []string{"delivered", "abandoned"},
 		"rationale": "The selected outcome decides whether the change is implemented.",
