@@ -8,6 +8,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -105,6 +106,20 @@ func TestSelectRefusesWithoutTheNamedEvidence(t *testing.T) {
 	_, err := Select(Input{Machine: m, From: "plan-reviewed"})
 	if !errors.Is(err, ErrRouting) || !strings.Contains(err.Error(), "was not produced") {
 		t.Fatalf("Select = %v; want a not-produced refusal", err)
+	}
+}
+
+func TestGuardReadErrorNamesTheQualifiedAbsentField(t *testing.T) {
+	edge := machine.Edge{To: "archived", When: []machine.Guard{{
+		Evidence: "change.checkpointed", Field: "delivery", Equals: json.RawMessage(`"none"`),
+	}}}
+	history := []Evidence{{Name: "change.checkpointed", Path: artifact(t, `{}`)}}
+	reason, _, satisfied := evaluate(edge, history)
+	if satisfied {
+		t.Fatal("an absent delivery field satisfied the guard")
+	}
+	if !strings.Contains(reason, "change.checkpointed.delivery") {
+		t.Fatalf("reason does not name the qualified absent field: %q", reason)
 	}
 }
 

@@ -320,6 +320,39 @@ func probeDeliveryOpened(_ context.Context, env Env) error {
 	return fmt.Errorf("the delivery did not open a pull request (%s); route to the disposition, which decides on that reason, rather than reviewing nothing", reason)
 }
 
+// probeDeliveryCode and probeDeliveryNone are complementary: each admits only
+// its exact declaration, so an absent, empty, padded or different value opens
+// neither delivery edge.
+func probeDeliveryCode(ctx context.Context, env Env) error {
+	return probeDeliveryValue(ctx, env, "code")
+}
+
+func probeDeliveryNone(ctx context.Context, env Env) error {
+	return probeDeliveryValue(ctx, env, "none")
+}
+
+func probeDeliveryValue(_ context.Context, env Env, wanted string) error {
+	document, err := newestDocument(env.History, "change.checkpointed")
+	if err != nil {
+		return err
+	}
+	if document == nil {
+		return fmt.Errorf("change.checkpointed.delivery is absent: change.checkpointed was not produced")
+	}
+	root, ok := document.(map[string]any)
+	if !ok {
+		return fmt.Errorf("change.checkpointed is not an object")
+	}
+	delivery, ok := root["delivery"].(string)
+	if !ok || delivery == "" {
+		return fmt.Errorf("change.checkpointed.delivery is absent or not a non-empty string (got %v)", root["delivery"])
+	}
+	if delivery != wanted {
+		return fmt.Errorf("change.checkpointed.delivery is %q; this edge requires %q", delivery, wanted)
+	}
+	return nil
+}
+
 func probeDeliveryEvidence(_ context.Context, env Env) error {
 	document, err := newestDocument(env.History, "change.checkpointed")
 	if err != nil || document == nil {
