@@ -56,6 +56,11 @@ type Step struct {
 	// agent is permitted. A server named here is launched for the step; a step
 	// that names none gets none.
 	MCP []string `json:"mcp,omitempty"`
+	// Locks names the resources this step holds a Kudu lease on. The first
+	// locked step of a route declares the segment's whole key set; later locked
+	// steps declare the same set or a subset, because a lease is taken once for
+	// the segment and the same id is handed to every step in it.
+	Locks []string `json:"locks,omitempty"`
 }
 
 // Route is one planned walk from the machine's start state to a terminal state.
@@ -217,6 +222,28 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 		}
 		if strings.TrimSpace(step.Objective) == "" {
 			return refuse("R4: state %q declares no objective", name)
+		}
+	}
+	// R11: a step that declares locks names real keys, and names each one once.
+	// The segment's key set is not checked here: which locked step runs first is
+	// a property of the walk, not of the declaration, so the runtime holder
+	// refuses a later step that names a key outside the set it acquired
+	// (internal/lease, ErrWidens).
+	for _, name := range r.States() {
+		step := r.Steps[name]
+		if len(step.Locks) == 0 {
+			continue
+		}
+		seenLock := map[string]bool{}
+		for _, key := range step.Locks {
+			key = strings.TrimSpace(key)
+			if key == "" {
+				return refuse("R11: state %q declares an empty lock key", name)
+			}
+			if seenLock[key] {
+				return refuse("R11: state %q declares lock key %q twice", name, key)
+			}
+			seenLock[key] = true
 		}
 	}
 	// R10: a step names the MCP servers it requires, and every name must be in

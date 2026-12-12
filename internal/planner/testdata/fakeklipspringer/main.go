@@ -39,9 +39,12 @@ func main() {
 		os.Exit(3)
 	}
 	payload, err := json.Marshal(map[string]any{
-		"url":           os.Getenv("FAKE_URL"),
-		"sessionID":     "ses_fixture",
-		"runDir":        os.Getenv("FAKE_RUN_DIR"),
+		"url":       os.Getenv("FAKE_URL"),
+		"sessionID": "ses_fixture",
+		"runDir":    os.Getenv("FAKE_RUN_DIR"),
+		// The lease id a locked step was launched with, recorded so the fixture
+		// can prove the route published it rather than assuming it did.
+		"leaseId":       os.Getenv("KUDU_LEASE_ID"),
 		"configuration": map[string]any{},
 	})
 	if err != nil {
