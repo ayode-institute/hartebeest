@@ -115,6 +115,9 @@ type StepResult struct {
 
 // Outcome is the result of one execution, including a stopped run.
 type Outcome struct {
+	// IssueRef is the canonical issue this run addresses, carried so a hook can
+	// announce a stop without re-reading the registry.
+	IssueRef    string
 	RunDir      string
 	RoutePath   string
 	JournalPath string
@@ -510,6 +513,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		leaf, issueRef, err := resolveLeaf(planning, runDir, instanceDir)
 		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+		}
+		if outcome.IssueRef == "" {
+			outcome.IssueRef = issueRef
 		}
 		// The step names the MCP servers it requires; the declaration is written
 		// beside the prompt so the launch carries a complete, inspectable record
