@@ -294,6 +294,32 @@ func probeDeliveryReason(_ context.Context, env Env) error {
 // handed over; a branch, a checkpoint commit or a changed path in the same
 // document is the opposite claim, and an archived edge that accepted both would
 // file work that exists as work that does not.
+// probeDeliveryOpened refuses the review edge when the delivery did not open a
+// pull request. A review of a pull request that does not exist is not a review:
+// on 2026-12-12 one route spawned TWELVE of them on nine refused deliveries, each
+// reporting "no pull request exists to review", and the loop ended in an
+// abandonment (recommendations §2.7a). The delivery already records why it could
+// not open one; the disposition decides on that reason.
+func probeDeliveryOpened(_ context.Context, env Env) error {
+	document, err := newestDocument(env.History, "pull-request.opened")
+	if err != nil || document == nil {
+		return err
+	}
+	root, ok := document.(map[string]any)
+	if !ok {
+		return fmt.Errorf("pull-request.opened is not an object")
+	}
+	if opened, _ := root["opened"].(bool); opened {
+		return nil
+	}
+	reason, _ := root["reason"].(string)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "the delivery recorded no reason"
+	}
+	return fmt.Errorf("the delivery did not open a pull request (%s); route to the disposition, which decides on that reason, rather than reviewing nothing", reason)
+}
+
 func probeDeliveryEvidence(_ context.Context, env Env) error {
 	document, err := newestDocument(env.History, "change.checkpointed")
 	if err != nil || document == nil {

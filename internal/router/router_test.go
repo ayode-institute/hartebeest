@@ -275,3 +275,32 @@ func TestRouteCycleBudgetRefusesAnotherLoop(t *testing.T) {
 		t.Fatalf("unrelated evidence spent the cycle budget: %v", err)
 	}
 }
+
+// A review of a pull request that does not exist is not a review. One route spawned
+// twelve of them on nine refused deliveries (#4117), each reporting "no pull request
+// exists to review", and the delivery had already recorded why it could not open one.
+func TestDeliveryOpenedRefusesAReviewOfNothing(t *testing.T) {
+	dir := t.TempDir()
+	refused := writeArtifact(t, dir, "pull-request.opened.json",
+		`{"opened":false,"reason":"Precheck blocked: complete-BVT"}`)
+	refused.Name = "pull-request.opened"
+	err := probeDeliveryOpened(context.Background(), Env{History: []Evidence{refused}})
+	if err == nil {
+		t.Fatal("a refused delivery passed the review precondition")
+	}
+	for _, want := range []string{"did not open a pull request", "Precheck blocked", "disposition"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not say %q: %v", want, err)
+		}
+	}
+
+	opened := writeArtifact(t, dir, "opened.json", `{"opened":true}`)
+	opened.Name = "pull-request.opened"
+	if err := probeDeliveryOpened(context.Background(), Env{History: []Evidence{opened}}); err != nil {
+		t.Fatalf("an opened pull request was refused: %v", err)
+	}
+	// No delivery evidence yet is not a refusal: the precondition governs a review.
+	if err := probeDeliveryOpened(context.Background(), Env{}); err != nil {
+		t.Fatalf("an empty history was refused: %v", err)
+	}
+}
