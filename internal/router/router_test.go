@@ -240,3 +240,38 @@ func TestExplainReportsOpenShutAndUnverifiable(t *testing.T) {
 		t.Fatalf("an undecidable check reported usable: %+v", statuses[2])
 	}
 }
+
+// The route cycle budget is a cost guard: after routeCyclesAllowed dispositions
+// a route may still accept, deliver or abandon, but not go back to planning or
+// implementation. On 2026-12-12 one change whose code never failed a review spent
+// five routes and its review cycles because the loop had no counter but the plan
+// revisions', and a plan can be approved and still come back.
+func TestRouteCycleBudgetRefusesAnotherLoop(t *testing.T) {
+	history := func(count int) []Evidence {
+		items := make([]Evidence, count)
+		for index := range items {
+			items[index] = Evidence{Name: "findings.disposed"}
+		}
+		return items
+	}
+	for count := 0; count < routeCyclesAllowed; count++ {
+		if err := probeRouteCycleBudget(context.Background(), Env{History: history(count)}); err != nil {
+			t.Fatalf("%d dispositions failed the probe: %v", count, err)
+		}
+	}
+	err := probeRouteCycleBudget(context.Background(), Env{History: history(routeCyclesAllowed)})
+	if err == nil {
+		t.Fatal("a route past its cycle budget was allowed another loop")
+	}
+	for _, want := range []string{"review cycles", "accept the work", "cut a new route", "abandon"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	// Other evidence does not spend the budget.
+	if err := probeRouteCycleBudget(context.Background(), Env{History: []Evidence{
+		{Name: "plan.accepted"}, {Name: "feature-review.verdict"}, {Name: "pull-request.opened"},
+	}}); err != nil {
+		t.Fatalf("unrelated evidence spent the cycle budget: %v", err)
+	}
+}
