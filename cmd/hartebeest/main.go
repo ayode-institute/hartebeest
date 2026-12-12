@@ -656,13 +656,16 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if outcome != nil && outcome.Stopped != "" && outcome.Terminal == "" {
 		// The stop is announced before the archivist runs: a board should not wait
 		// on an archivist to learn the route halted.
-		execution.AnnounceStop(options, outcome, nil)
+		execution.AnnounceEnd(options, outcome, nil)
 		archiveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		if archiveErr := execution.ArchiveStop(archiveCtx, options, outcome); archiveErr != nil {
 			fmt.Fprintf(stderr, "archivist: %v\n", archiveErr)
 		}
 		cancel()
 	}
+	// An abandoned route is also an ending: announce it after the archivist, so the
+	// closeout exists before a board is told the issue is no longer handled.
+	execution.AnnounceEnd(options, outcome, nil)
 	if outcome != nil {
 		if publishErr := execution.PublishArchive(outcome.RunDir); publishErr != nil {
 			fmt.Fprintf(stderr, "archivist log: %v\n", publishErr)
