@@ -81,7 +81,12 @@ func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
 		"disposition": state,
 		"planned":     {Agents: []string{"agent-planning"}},
 	}}
-	spent := []router.Evidence{{Name: "plan.accepted"}, {Name: "plan.accepted"}, {Name: "plan.accepted"}}
+	// Spend the machine's budget, whatever it is: a fixture that hard-codes the
+	// count hides the prompt's behaviour whenever the count changes.
+	spent := make([]router.Evidence, router.PlanRevisionsAllowed()+1)
+	for index := range spent {
+		spent[index] = router.Evidence{Name: "plan.accepted"}
+	}
 	prompt := string(stepPrompt("disposition-1", "disposition",
 		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
 		router.Env{History: spent}, "/tmp/instance", "", "", nil, nil, ""))

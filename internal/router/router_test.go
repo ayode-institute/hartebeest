@@ -173,9 +173,10 @@ func TestPlanRevisionBudgetIsRegistered(t *testing.T) {
 }
 
 // The plan loop is bounded by the machine, not only by the reviewer's prose:
-// the initial plan and two revisions are allowed, and a fourth planning run is
-// refused however the edge was declared.
-func TestPlanRevisionBudgetRefusesAFourthPlanningRun(t *testing.T) {
+// the initial plan and planRevisionsAllowed revisions are allowed, and the run
+// after them is refused however the edge was declared. The number is the
+// constant, not a literal: the test pinned 2 and a real plan needed 3.
+func TestPlanRevisionBudgetRefusesTheRunPastItsRevisions(t *testing.T) {
 	plans := func(count int) []Evidence {
 		history := make([]Evidence, count)
 		for index := range history {
@@ -183,13 +184,13 @@ func TestPlanRevisionBudgetRefusesAFourthPlanningRun(t *testing.T) {
 		}
 		return history
 	}
-	for _, count := range []int{0, 1, 2} {
+	for count := 0; count <= planRevisionsAllowed; count++ {
 		if err := probePlanRevisionBudget(context.Background(), Env{History: plans(count)}); err != nil {
 			t.Fatalf("%d accepted plans failed the probe: %v", count, err)
 		}
 	}
-	if err := probePlanRevisionBudget(context.Background(), Env{History: plans(3)}); err == nil {
-		t.Fatal("a fourth planning run passed the revise budget")
+	if err := probePlanRevisionBudget(context.Background(), Env{History: plans(planRevisionsAllowed + 1)}); err == nil {
+		t.Fatalf("planning run %d passed the revise budget", planRevisionsAllowed+1)
 	}
 }
 
@@ -218,7 +219,10 @@ func TestExplainReportsOpenShutAndUnverifiable(t *testing.T) {
 		{Condition: "agent-plan-reviewer:two-revise-cycles", Check: "plan-revision-budget"},
 		{Condition: "P3", Check: "vibes"},
 	}}
-	spent := []Evidence{{Name: "plan.accepted"}, {Name: "plan.accepted"}, {Name: "plan.accepted"}}
+	spent := make([]Evidence, planRevisionsAllowed+1)
+	for index := range spent {
+		spent[index] = Evidence{Name: "plan.accepted"}
+	}
 	statuses := Explain(context.Background(), edge, Env{Cwd: directory, History: spent})
 	if len(statuses) != 3 {
 		t.Fatalf("Explain returned %d statuses, want 3", len(statuses))
