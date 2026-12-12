@@ -87,7 +87,7 @@ func TestAnnounceToleratesAFailingHook(t *testing.T) {
 
 // A stop is announced through the same envelope, so a board can clear the mark it
 // set when the route was entrained. The edge names the halt: <state>->stopped.
-func TestAnnounceStopNamesTheHalt(t *testing.T) {
+func TestAnnounceEndNamesTheHalt(t *testing.T) {
 	dir := t.TempDir()
 	program := filepath.Join(dir, "hook")
 	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
@@ -100,7 +100,7 @@ func TestAnnounceStopNamesTheHalt(t *testing.T) {
 	}
 	outcome := &Outcome{RunDir: runDir, IssueRef: "owner/project#9", Stopped: "pull-request",
 		Steps: []StepResult{{StepID: "pull-request-2", State: "pull-request", Status: "stopped"}}}
-	AnnounceStop(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
+	AnnounceEnd(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
 
 	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
 	if err != nil {
@@ -115,5 +115,50 @@ func TestAnnounceStopNamesTheHalt(t *testing.T) {
 	}
 	if envelope.Issue.Locator != "owner/project#9" {
 		t.Fatalf("locator = %q", envelope.Issue.Locator)
+	}
+}
+
+// The machine's negative terminal is an ending too: a route that abandoned does
+// not deliver, so the board must clear the mark exactly as it does for a stop.
+func TestAnnounceEndNamesTheAbandonment(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "20261212T000000Z-abandoned")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outcome := &Outcome{RunDir: runDir, IssueRef: "owner/project#11", Terminal: "abandoned",
+		Steps: []StepResult{{StepID: "abandoned-1", State: "abandoned", Status: "completed"}}}
+	AnnounceEnd(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
+	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
+	if err != nil {
+		t.Fatalf("the abandonment was not announced: %v", err)
+	}
+	var envelope HookEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Outcome != "abandoned" || envelope.Edge != "abandoned->abandoned" {
+		t.Fatalf("abandonment envelope = %+v", envelope)
+	}
+}
+
+// A delivered route is not announced as an ending: it is a success, and the board
+// has already been told what the delivery reached.
+func TestAnnounceEndIgnoresADelivery(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outcome := &Outcome{RunDir: dir, IssueRef: "owner/project#12", Terminal: "delivered"}
+	AnnounceEnd(Options{HookProgram: program, HookTimeout: time.Second}, outcome, nil)
+	if _, err := os.Stat(filepath.Join(dir, "envelope.json")); !os.IsNotExist(err) {
+		t.Fatalf("a delivered route was announced as an ending: %v", err)
 	}
 }

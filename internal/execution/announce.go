@@ -104,28 +104,38 @@ func announce(program string, timeout time.Duration, runDir, issueRef, run, visi
 	}
 }
 
-// AnnounceStop announces a halted route, so a board that marked the issue as
-// being handled can clear the mark: the transition that stopped is the fact, and
-// the envelope names it as <state>->stopped.
+// AnnounceEnd announces a route that ended without delivering: a stop, or the
+// machine's negative terminal. A board that marked the issue as being handled
+// clears the mark on either, because neither is work in progress any more.
 //
 // It uses the same hook and the same envelope as a routed transition, so an
-// adapter needs no second path to handle a stop.
-func AnnounceStop(options Options, outcome *Outcome, now func() time.Time) {
-	if outcome == nil || outcome.Stopped == "" {
+// adapter needs no second path: outcome says which ending it was, and the edge
+// names it as <state>-><ending>.
+func AnnounceEnd(options Options, outcome *Outcome, now func() time.Time) {
+	if outcome == nil {
+		return
+	}
+	ending, state := "", ""
+	switch {
+	case outcome.Stopped != "":
+		ending, state = "stopped", outcome.Stopped
+	case outcome.Terminal == "abandoned":
+		ending, state = "abandoned", "abandoned"
+	default:
 		return
 	}
 	if now == nil {
 		now = time.Now
 	}
-	visit := outcome.Stopped
+	visit := state
 	for _, step := range outcome.Steps {
-		if step.State == outcome.Stopped && step.StepID != "" {
+		if step.State == state && step.StepID != "" {
 			visit = step.StepID
 			break
 		}
 	}
 	announce(options.HookProgram, options.HookTimeout, outcome.RunDir, outcome.IssueRef,
-		filepath.Base(outcome.RunDir), visit, outcome.Stopped+"->stopped", outcome.Stopped, "stopped", "stopped", now)
+		filepath.Base(outcome.RunDir), visit, state+"->"+ending, state, ending, ending, now)
 }
 
 func tailString(text string, limit int) string {
