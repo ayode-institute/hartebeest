@@ -347,3 +347,14 @@ under the operator's configuration directories (`~/.config`,
 `$XDG_CONFIG_HOME`) are readable, the selected value must be a string, and a
 missing file or key is refused by name. `plan` uses `registryDirectory` for
 both `--sassaby-root` and `--registry-root` when those flags are omitted.
+
+## About ĀYŌDÈ
+
+ĀYŌDÈ is a public benefit corporation dedicated to advancing youth through
+opportunities in digital education. As part of that public mission, we develop
+our internal tooling in the open and release it under [MIT License](LICENSE), so that what we build
+for our own programs can be inspected, reused and improved by anyone.
+
+This project is one of the components we have chosen to release; our educational
+platform and client applications are proprietary. Learn more at
+[ayode.institute](https://ayode.institute).
