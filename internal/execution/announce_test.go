@@ -1,0 +1,86 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// The envelope is the contract with whatever announces a transition, so it is
+// asserted as data rather than trusted: provider-neutral address, the edge, the
+// outcome, and an idempotency key a handler can use to act at most once.
+func TestAnnounceFeedsTheEnvelopeAndRecordsTheOutcome(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := func() time.Time { return time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC) }
+	announce(program, 5*time.Second, runDir, "owner/project#7", "run-1", "pull-request-1",
+		"pull-request->pull-request-reviewed", "pull-request", "pull-request-reviewed", "completed", now)
+
+	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
+	if err != nil {
+		t.Fatalf("the hook was not run: %v", err)
+	}
+	var envelope HookEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("envelope is not JSON: %v", err)
+	}
+	if envelope.Issue.Provider != "github" || envelope.Issue.Locator != "owner/project#7" {
+		t.Fatalf("issue = %+v", envelope.Issue)
+	}
+	if envelope.Edge != "pull-request->pull-request-reviewed" || envelope.From != "pull-request" || envelope.To != "pull-request-reviewed" {
+		t.Fatalf("transition = %+v", envelope)
+	}
+	if envelope.Outcome != "completed" || envelope.Run != "run-1" || envelope.Visit != "pull-request-1" {
+		t.Fatalf("identity = %+v", envelope)
+	}
+	if envelope.IdempotencyKey != "run-1:pull-request-1:pull-request->pull-request-reviewed" {
+		t.Fatalf("idempotencyKey = %q", envelope.IdempotencyKey)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "hooks", "pull-request-1.json")); err != nil {
+		t.Fatalf("no hook record beside the transition: %v", err)
+	}
+}
+
+// A hook that fails must not undo the transition or take the route down: it is a
+// side effect, and the journal already holds the transition.
+func TestAnnounceToleratesAFailingHook(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nexit 7\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The call returning at all is the assertion: announce never panics or blocks
+	// past its timeout.
+	announce(program, 2*time.Second, runDir, "o/p#1", "r", "v", "a->b", "a", "b", "completed", time.Now)
+	body, err := os.ReadFile(filepath.Join(runDir, "hooks", "v.json"))
+	if err != nil {
+		t.Fatalf("a failed hook left no record: %v", err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record["error"] == nil {
+		t.Fatalf("the failure was not recorded: %v", record)
+	}
+}

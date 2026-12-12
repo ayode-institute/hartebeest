@@ -587,6 +587,9 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
 	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
 	report := set.String("report", "", "Blesbok's model-validation report (absolute; defaults to the plan's)")
+	hookProgram := set.String("hook-program", os.Getenv("HARTEBEEST_HOOK_PROGRAM"),
+		"program run after every routed transition with the transition envelope on stdin (or $HARTEBEEST_HOOK_PROGRAM); a failure is recorded, never fatal")
+	hookTimeout := set.Duration("hook-timeout", 30*time.Second, "how long one hook run may take")
 	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for each launch's ready file")
 	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
 	maxDuration := set.Duration("max-duration", 0, "optional total cap per step (0 = none)")
@@ -633,6 +636,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
+		HookProgram: *hookProgram, HookTimeout: *hookTimeout,
 	}
 	// One relaunch is the fallback for a refusal whose steer never reached a live
 	// session. The wait in reply.NextAssistantAnswer keeps the normal race out of
