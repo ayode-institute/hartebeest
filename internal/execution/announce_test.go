@@ -84,3 +84,36 @@ func TestAnnounceToleratesAFailingHook(t *testing.T) {
 		t.Fatalf("the failure was not recorded: %v", record)
 	}
 }
+
+// A stop is announced through the same envelope, so a board can clear the mark it
+// set when the route was entrained. The edge names the halt: <state>->stopped.
+func TestAnnounceStopNamesTheHalt(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "20261212T000000Z-run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outcome := &Outcome{RunDir: runDir, IssueRef: "owner/project#9", Stopped: "pull-request",
+		Steps: []StepResult{{StepID: "pull-request-2", State: "pull-request", Status: "stopped"}}}
+	AnnounceStop(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
+
+	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
+	if err != nil {
+		t.Fatalf("the stop was not announced: %v", err)
+	}
+	var envelope HookEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Outcome != "stopped" || envelope.Edge != "pull-request->stopped" || envelope.Visit != "pull-request-2" {
+		t.Fatalf("stop envelope = %+v", envelope)
+	}
+	if envelope.Issue.Locator != "owner/project#9" {
+		t.Fatalf("locator = %q", envelope.Issue.Locator)
+	}
+}

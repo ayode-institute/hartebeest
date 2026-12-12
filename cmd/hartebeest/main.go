@@ -654,6 +654,9 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	// collects the unresolved findings and the stop facts, and the artifact is
 	// published to the leaf's local archivist.md for Oribi to read.
 	if outcome != nil && outcome.Stopped != "" && outcome.Terminal == "" {
+		// The stop is announced before the archivist runs: a board should not wait
+		// on an archivist to learn the route halted.
+		execution.AnnounceStop(options, outcome, nil)
 		archiveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		if archiveErr := execution.ArchiveStop(archiveCtx, options, outcome); archiveErr != nil {
 			fmt.Fprintf(stderr, "archivist: %v\n", archiveErr)

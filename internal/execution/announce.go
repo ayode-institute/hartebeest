@@ -104,6 +104,30 @@ func announce(program string, timeout time.Duration, runDir, issueRef, run, visi
 	}
 }
 
+// AnnounceStop announces a halted route, so a board that marked the issue as
+// being handled can clear the mark: the transition that stopped is the fact, and
+// the envelope names it as <state>->stopped.
+//
+// It uses the same hook and the same envelope as a routed transition, so an
+// adapter needs no second path to handle a stop.
+func AnnounceStop(options Options, outcome *Outcome, now func() time.Time) {
+	if outcome == nil || outcome.Stopped == "" {
+		return
+	}
+	if now == nil {
+		now = time.Now
+	}
+	visit := outcome.Stopped
+	for _, step := range outcome.Steps {
+		if step.State == outcome.Stopped && step.StepID != "" {
+			visit = step.StepID
+			break
+		}
+	}
+	announce(options.HookProgram, options.HookTimeout, outcome.RunDir, outcome.IssueRef,
+		filepath.Base(outcome.RunDir), visit, outcome.Stopped+"->stopped", outcome.Stopped, "stopped", "stopped", now)
+}
+
 func tailString(text string, limit int) string {
 	text = strings.TrimSpace(text)
 	if len(text) <= limit {
