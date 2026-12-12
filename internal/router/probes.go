@@ -86,12 +86,20 @@ func probePlanApproved(_ context.Context, env Env) error {
 }
 
 // planRevisionsAllowed is how many times a route may return to planning after
-// its initial plan. The plan reviewer's contract allows a plan at most two
+// its initial plan. The plan reviewer's contract allows a plan a fixed number of
 // revise cycles, but maxVisits bounds the visits to one state, not the
 // plan -> review -> disposition cycle: a run can return to planning on every
-// disposition without ever exhausting one state's budget. This bound makes
-// "at most two revise cycles" true of the machine and not only of prose.
-const planRevisionsAllowed = 2
+// disposition without ever exhausting one state's budget. This bound makes the
+// contract true of the machine and not only of prose.
+//
+// It is four, not two, on the evidence of 2026-12-12: every route that reached a
+// third plan that night was converging — each review's findings were real, each
+// revision closed them — and every one of them died at "the plan has used its two
+// revise cycles" with a plan one wording pass from approval. The guard against
+// thrash is the repeated-finding rule (the same id across two reviews routes to
+// disposition), not the count: a count that stops converging work costs a whole
+// route to save a plan.
+const planRevisionsAllowed = 4
 
 // probePlanRevisionBudget requires a return to planning to be inside that
 // budget. The run's own evidence names every plan it accepted, so the count is
@@ -484,3 +492,8 @@ func disposedItems(document any) (map[string]disposedItem, error) {
 	}
 	return items, nil
 }
+
+// PlanRevisionsAllowed reports the machine's plan-revision budget, so a caller
+// that must spend it (a prompt fixture, an operator report) can ask instead of
+// restating a number that is allowed to change.
+func PlanRevisionsAllowed() int { return planRevisionsAllowed }
