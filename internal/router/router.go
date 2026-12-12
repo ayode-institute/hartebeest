@@ -326,6 +326,7 @@ var probes = map[string]Probe{
 	"checkout-clean":       probeCheckoutClean,
 	"plan-approved":        probePlanApproved,
 	"plan-revision-budget": probePlanRevisionBudget,
+	"route-cycle-budget":   probeRouteCycleBudget,
 	"findings-disposed":    probeFindingsDisposed,
 	"plan-check":           probePlanCheck,
 	"plan-review-routing":  probePlanReviewRouting,

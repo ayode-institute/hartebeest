@@ -93,6 +93,34 @@ func probePlanApproved(_ context.Context, env Env) error {
 // "at most two revise cycles" true of the machine and not only of prose.
 const planRevisionsAllowed = 2
 
+// routeCyclesAllowed is how many dispositions one route may spend. A disposition
+// is where a review hands the decision owner a choice: revise the plan, fix the
+// code, or end the route. Each one costs two agent sessions, and a route that
+// keeps returning to a review instead of deciding is the shape that spent five
+// routes and a hundred dollars on one change whose code never failed a review
+// (2026-12-12). The cap does not stop a route from MOVING: it refuses only the
+// edges that go back to planning or implementation, so accept, deliver and
+// abandon stay open.
+const routeCyclesAllowed = 6
+
+// probeRouteCycleBudget refuses another loop once the route has spent its
+// dispositions, and names the three exits that remain. It is a cost guard, not a
+// quality one: the repeated-finding rule still decides whether a review is
+// converging.
+func probeRouteCycleBudget(_ context.Context, env Env) error {
+	dispositions := 0
+	for _, item := range env.History {
+		if item.Name == "findings.disposed" {
+			dispositions++
+		}
+	}
+	if dispositions >= routeCyclesAllowed {
+		return fmt.Errorf("the route has spent %d of its %d review cycles; a decision owner must accept the work, cut a new route, or abandon — another review cycle is not progress",
+			dispositions, routeCyclesAllowed)
+	}
+	return nil
+}
+
 // probePlanRevisionBudget requires a return to planning to be inside that
 // budget. The run's own evidence names every plan it accepted, so the count is
 // the run's record: the first plan.accepted is the initial plan and each later
