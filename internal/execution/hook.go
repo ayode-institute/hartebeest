@@ -33,8 +33,10 @@ const (
 	// was already written, shown only to an operator hours later.
 	hookReplyValidator = "reply-validator"
 
-	// hookNone opts a state out. It is spelled out rather than left to an empty
-	// value, because a state that disables the seam should say so.
+	// hookNone opts a state out of the judgment hook. It is spelled out rather
+	// than left to an empty value, because a state that disables the seam should
+	// say so. The deterministic reply-shape check still runs: a missing field is
+	// a fact about the envelope, not a judgment about the work (#8382).
 	hookNone = "none"
 
 	// hookTransitionValidator names the model-backed occupant of the seat, when
@@ -67,29 +69,39 @@ Fix only what the refusal names. The artifacts you wrote are not in question; th
 
 // validateReply applies the reply's own checks without keeping the parsed result, so
 // a hook can see the same refusal the step would have stopped on.
-func validateReply(object []byte, id string, state machine.State, target, instanceDir, runDir string) error {
+func validateReply(object []byte, id string, state machine.State, target, instanceDir, runDir string, requireHandoff, terminal bool) error {
 	if err := refuseDraft(object); err != nil {
 		return err
 	}
-	_, _, err := parseEvidence(object, id, state.Exit, target, instanceDir, runDir)
-	return err
+	_, rawHandoff, err := parseEvidence(object, id, state.Exit, target, instanceDir, runDir)
+	if err != nil {
+		return err
+	}
+	// The brief is part of the answer's shape, not a judgement about its content.
+	// A machine that requires one and does not get it should say so to the agent
+	// that wrote the reply, in the same sentence that names the fix (#8382).
+	handoff, err := parseHandoff(rawHandoff, resolveInRoots(runDir, instanceDir))
+	if err != nil {
+		return err
+	}
+	return requireBrief(requireHandoff, handoff, terminal)
 }
 
-// reaskInvalidReply runs the reply-validator hook: when the answer fails validation,
-// the validator's own sentence is delivered to the instance and the next answer is
-// read, up to maxHookInstructions times. A delivery that fails ends the attempt — the
+// reaskInvalidReply runs the reply-validator seam: when the answer's SHAPE fails
+// validation, the validator's own sentence is delivered to the instance and the next
+// answer is read, up to maxHookInstructions times. It runs even for a state that
+// disables the judgment hook (#8382): a shape refusal is deterministic and its
+// sentence names the fix, while whether a well-formed answer MEETS the state remains
+// a judgement the declared hook owns. A delivery that fails ends the attempt — the
 // instruction is recorded as undelivered rather than silently retried, because a
-// refusal nobody received is the condition the hook exists to remove.
+// refusal nobody received is the condition the seam exists to remove.
 func reaskInvalidReply(ctx context.Context, source *reply.HTTP, client sessionClient, raw []byte, since string,
 	id, current string, state machine.State, target, instanceDir, runDir string,
-	journal *Journal, entry Entry, judge func([]byte) (*TransitionValidatorDecision, error)) ([]byte, error) {
-	if state.OnExit == hookNone {
-		return raw, nil
-	}
+	journal *Journal, entry Entry, judge func([]byte) (*TransitionValidatorDecision, error), requireHandoff, terminal bool) ([]byte, error) {
 	for attempt := 1; attempt <= maxHookInstructions; attempt++ {
 		object, err := reply.ExtractObject(raw)
 		if err == nil {
-			err = validateReply(object, id, state, target, instanceDir, runDir)
+			err = validateReply(object, id, state, target, instanceDir, runDir, requireHandoff, terminal)
 		}
 		text := ""
 		switch {

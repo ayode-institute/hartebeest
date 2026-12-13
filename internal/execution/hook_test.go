@@ -102,7 +102,7 @@ func TestARefusedReplyIsReaskedWithTheRefusal(t *testing.T) {
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"},
 		first.Text, first.ID, "plan-reviewed-9", "plan-reviewed", state, runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil)
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil, false, false)
 	if err != nil {
 		t.Fatalf("re-ask: %v", err)
 	}
@@ -135,12 +135,18 @@ func TestARefusedReplyIsReaskedWithTheRefusal(t *testing.T) {
 	}
 }
 
-// A state that disables the seam says so, and nothing is steered.
-func TestAStateMayDisableTheHook(t *testing.T) {
-	session := &hookSession{turns: []string{`{"version":1}`}}
+// A state that disables the judgment hook is not asked to meet the state's
+// requirements: a mechanically sound reply passes untouched, with no steer.
+func TestAStateMayDisableTheJudgmentHook(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "x.json")
+	if err := os.WriteFile(artifact, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"planned-1","evidence":[{"name":"x","artifact":"` + artifact + `"}]}`
+	session := &hookSession{turns: []string{good, good}}
 	server := httptest.NewServer(session.handler())
 	defer server.Close()
-	runDir := t.TempDir()
 	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -151,12 +157,47 @@ func TestAStateMayDisableTheHook(t *testing.T) {
 	raw, err := reaskInvalidReply(context.Background(), source,
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"planned-1", "planned", machine.State{OnExit: hookNone, Exit: []string{"x"}}, runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"}, nil)
-	if err != nil || string(raw) != `{"version":1}` {
-		t.Fatalf("a disabled hook changed the reply: %q %v", raw, err)
+		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"}, nil, false, false)
+	if err != nil || string(raw) != good {
+		t.Fatalf("a disabled judgment hook changed a sound reply: %q %v", raw, err)
 	}
 	if len(session.steered) != 0 {
-		t.Fatalf("a disabled hook steered the instance: %v", session.steered)
+		t.Fatalf("a disabled judgment hook steered a sound reply: %v", session.steered)
+	}
+}
+
+// The shape check is not the judgment hook. A malformed reply is refused with the
+// sentence that names the fix even in a state that declared no hook (#8382) - the
+// alternative is spending a visit on a missing field and reporting it hours later.
+func TestAHooklessStateStillReasksAMalformedReply(t *testing.T) {
+	runDir := t.TempDir()
+	artifact := filepath.Join(runDir, "x.json")
+	if err := os.WriteFile(artifact, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"version":1,"step":"planned-1","evidence":[{"name":"x","artifact":"` + artifact + `"}]}`
+	session := &hookSession{turns: []string{`{"version":1}`, good}}
+	server := httptest.NewServer(session.handler())
+	defer server.Close()
+	journal, err := OpenJournal(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	source := &reply.HTTP{URL: server.URL, SessionID: "ses_hook", IdleTimeout: 2 * time.Second, Poll: 10 * time.Millisecond}
+	first := firstAnswer(t, source)
+	raw, err := reaskInvalidReply(context.Background(), source,
+		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
+		"planned-1", "planned", machine.State{OnExit: hookNone, Exit: []string{"x"}}, runDir, runDir, runDir, journal,
+		Entry{RunID: "run-hook", StepID: "planned-1", State: "planned"}, nil, false, false)
+	if err != nil {
+		t.Fatalf("re-ask in a hookless state: %v", err)
+	}
+	if string(raw) != good {
+		t.Fatalf("the corrected answer was not read: %s", raw)
+	}
+	if len(session.steered) != 1 {
+		t.Fatalf("steers = %v, want one refusal", session.steered)
 	}
 }
 
@@ -195,7 +236,7 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge); err != nil {
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge, false, false); err != nil {
 		t.Fatalf("judge path: %v", err)
 	}
 	if asked != 2 || refused != 1 {
@@ -220,7 +261,7 @@ func TestTheJudgeIsConsultedOnlyForAValidAnswer(t *testing.T) {
 		sessionClient{URL: server2.URL, SessionID: "ses_hook"}, first2.Text, first2.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, probe); err != nil {
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, probe, false, false); err != nil {
 		t.Fatalf("invalid answer: %v", err)
 	}
 	if asked2 != 0 {
@@ -255,7 +296,7 @@ func TestAJudgeThatCannotAnswerIsOnTheRecord(t *testing.T) {
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{OnExit: hookTransitionValidator, Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge)
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, judge, false, false)
 	if err != nil {
 		t.Fatalf("a judge that cannot answer stopped the step: %v", err)
 	}
@@ -325,7 +366,7 @@ func TestReaskWaitsForTheTurnTheSteerProduces(t *testing.T) {
 		sessionClient{URL: server.URL, SessionID: "ses_hook"}, first.Text, first.ID,
 		"plan-reviewed-9", "plan-reviewed", machine.State{Exit: []string{"plan-review.verdict"}},
 		runDir, runDir, runDir, journal,
-		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil)
+		Entry{RunID: "run-hook", StepID: "plan-reviewed-9", State: "plan-reviewed"}, nil, false, false)
 	if err != nil {
 		t.Fatalf("re-ask: %v", err)
 	}
