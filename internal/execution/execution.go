@@ -433,6 +433,21 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// and its planning issue is still the address that carries the old mark.
 	if leaf, _, leafErr := resolveLeaf(planning, runDir, ""); leafErr == nil && leaf != "" {
 		clearFinished(planning, leaf)
+		// A resume is an assertion that the route is being managed (#8380): the
+		// board's entrainment mark and the console's live link are both removed by
+		// the stop that preceded it, and no transition re-adds them until the
+		// resumed state completes. Announce the resume itself - same hook, same
+		// envelope, outcome "resumed" - and re-assert the live link so a reader
+		// cannot see a running route as parked.
+		// Only a resumed walk announces: a fresh run enters through its own first
+		// transition (triaged -> planned), which already announces.
+		resumedState := current
+		if resumedState != "" && len(replayed) > 0 {
+			announce(options.HookProgram, options.HookTimeout, runDir, outcome.IssueRef,
+				planning.RunID, filepath.Base(runDir), resumedState+"->"+resumedState, resumedState, resumedState,
+				"resumed", now)
+		}
+		markLive(planning, leaf)
 	}
 	// A completed visit carries the selection that makes the run addressable. If
 	// the resolution after that completion failed, the record is missing; replay

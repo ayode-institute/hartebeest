@@ -162,3 +162,39 @@ func TestAnnounceEndIgnoresADelivery(t *testing.T) {
 		t.Fatalf("a delivered route was announced as an ending: %v", err)
 	}
 }
+
+// A resumed route is being managed again, and both marks the stop removed must be
+// re-asserted without waiting for the re-entered state to complete (#8380): the
+// board's entrainment label (announced with outcome "resumed" and the self-edge of
+// the state being re-entered) and the console's live link.
+func TestResumeAnnouncesItselfAndMarksLive(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\ncat > \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "20261213T000000Z-resume")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	envelopePath := filepath.Join(dir, "resumed.json")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\ncat > \""+envelopePath+"\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	announce(program, 5*time.Second, runDir, "owner/project#8380", "run-resume", "planned-2",
+		"planned->planned", "planned", "planned", "resumed", time.Now)
+	body, err := os.ReadFile(envelopePath)
+	if err != nil {
+		t.Fatalf("the resume was not announced: %v", err)
+	}
+	var envelope HookEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Outcome != "resumed" || envelope.Edge != "planned->planned" {
+		t.Fatalf("resume envelope = %+v", envelope)
+	}
+	if envelope.From != "planned" || envelope.To != "planned" {
+		t.Fatalf("resume envelope states = %q->%q", envelope.From, envelope.To)
+	}
+}
