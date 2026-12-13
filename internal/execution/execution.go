@@ -552,10 +552,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if holder == nil {
 				client := options.LeaseClient
 				if client == nil {
-					opened, openErr := kudu.OpenSassaby(planning.SassabyRoot, kudu.Options{Service: "hartebeest"})
+					storeRoot := leaseStoreRoot(planning.SassabyRoot)
+					opened, openErr := openLeaseStore(storeRoot)
 					if openErr != nil {
 						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
-							infrastructure(fmt.Errorf("a locked step needs the lease store at %s: %w", planning.SassabyRoot, openErr)))
+							infrastructure(fmt.Errorf("a locked step needs the lease store at %s: %w", storeRoot, openErr)))
 					}
 					client = opened
 				}
@@ -791,7 +792,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			FromState: where.FromState, ToState: current, Outcome: "completed",
 			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
-			Decision:       decisionSummary(records),
+			Decision:       decisionSummary(records, journal.Entries()),
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
