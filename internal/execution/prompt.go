@@ -103,8 +103,8 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 			targets = append(targets, edge.To)
 		}
 		fmt.Fprintf(&builder, "- The handoff must address the state your evidence routes to (%s), and `for` must be exactly one of the agent names printed for that state. A brief for a phase this evidence does not reach stops the route.\n", strings.Join(targets, ", "))
-		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d chars each, at most %d artifact references. It is a brief, not a transcript.\n",
-			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryBytes, maxHandoffReads)
+		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d characters each, at most %d artifact references. It is a brief, not a transcript.\n",
+			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryChars, maxHandoffReads)
 	}
 	builder.WriteString("- If the question tool refuses (it has no answer), record the blocker in your evidence and end the step; do not re-ask. The route's disposition handles it.\n")
 	builder.WriteString("- No prose, no code fence, no second object.\n")
@@ -180,8 +180,8 @@ func renderEvidenceSchema(builder *strings.Builder, id string, exit []string, te
 		// The validator enforces these bounds; the schema must state them. A
 		// planning step wrote a 258-byte nowTrue entry here and the route was
 		// refused after the step had done its work.
-		fmt.Fprintf(builder, "Handoff limits: each of nowTrue, must, mustNot, alreadySettled and yoursToDecide carries at most %d entries and each entry at most %d bytes; read and doNotRead name at most %d artifacts and each why is at most %d bytes.\n\n",
-			maxHandoffEntries, maxHandoffEntryBytes, maxHandoffReads, maxHandoffEntryBytes)
+		fmt.Fprintf(builder, "Handoff limits: each of nowTrue, must, mustNot, alreadySettled and yoursToDecide carries at most %d entries and each entry at most %d characters; read and doNotRead name at most %d artifacts and each why is at most %d characters.\n\n",
+			maxHandoffEntries, maxHandoffEntryChars, maxHandoffReads, maxHandoffEntryChars)
 	}
 	fmt.Fprintf(builder, "```json\n{\n  \"version\": 1,\n  \"step\": %q,\n  \"evidence\": [\n", id)
 	for index, name := range exit {
