@@ -344,8 +344,17 @@ func probeDeliveryValue(_ context.Context, env Env, wanted string) error {
 		return fmt.Errorf("change.checkpointed is not an object")
 	}
 	delivery, ok := root["delivery"].(string)
-	if !ok || delivery == "" {
-		return fmt.Errorf("change.checkpointed.delivery is absent or not a non-empty string (got %v)", root["delivery"])
+	if !ok || strings.TrimSpace(delivery) == "" {
+		// The evidence document may BE the checkpoint, or it may be the step
+		// packet that carries the checkpoint as a member. Both declare the same
+		// delivery; a guard that read only the root refused a valid `code`
+		// declaration that was one level down (#4117's implemented-3).
+		if nested, nestedOK := root["change.checkpointed"].(map[string]any); nestedOK {
+			delivery, ok = nested["delivery"].(string)
+		}
+	}
+	if !ok || strings.TrimSpace(delivery) == "" {
+		return fmt.Errorf("change.checkpointed.delivery is absent or not a non-empty string (got %v)", delivery)
 	}
 	if delivery != wanted {
 		return fmt.Errorf("change.checkpointed.delivery is %q; this edge requires %q", delivery, wanted)
