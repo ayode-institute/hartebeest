@@ -173,6 +173,12 @@ func TestRunRoutesARepeatedReviewToDisposition(t *testing.T) {
 		if entry.Outcome == "completed" && entry.StepID == "fixing-2" {
 			t.Fatal("the second fixing visit was launched")
 		}
+		// The repeated id is on both review rows, so the convergence check is
+		// answerable from the journal instead of a question the route cannot
+		// produce (#8341).
+		if entry.Outcome == "completed" && entry.State == "reviewed" && !containsID(decisionFindingIDs(entry.Decision), "F2") {
+			t.Fatalf("%s decision = %q, want F2", entry.StepID, entry.Decision)
+		}
 	}
 	if !found {
 		t.Fatal("the second review did not route to disposition")

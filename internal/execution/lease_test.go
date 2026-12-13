@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ayode-institute/hartebeest/internal/lease"
 	"github.com/ayode-institute/kudu"
 )
 
@@ -67,6 +68,47 @@ func (r *recordingLease) recorded() ([]kudu.AcquireRequest, []kudu.ReleaseReques
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]kudu.AcquireRequest(nil), r.acquires...), append([]kudu.ReleaseRequest(nil), r.releases...)
+}
+
+// The holder must read the same store the ops-console lease gate reads. A
+// Sassaby mount's top level holds only projects, so the fleet's `_leases` lives
+// under the reserved `fleet/` container (#8353).
+func TestLeaseStoreRootIsTheReservedFleetContainer(t *testing.T) {
+	for _, root := range []string{"/srv/sassaby", "/srv/sassaby/"} {
+		if got, want := leaseStoreRoot(root), "/srv/sassaby/fleet"; got != want {
+			t.Fatalf("leaseStoreRoot(%q) = %q, want %q", root, got, want)
+		}
+	}
+}
+
+// The holder opens <sassaby-root>/fleet through the real call site, not only
+// through the helper: a locked step with no injected client must reach the
+// opener with the fleet store, which is where the ops-console gate looks.
+func TestALockedStepOpensTheFleetLeaseStore(t *testing.T) {
+	fixture := newFixtureWithLocks(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+	}, map[string][]string{"implemented": {"build:global"}})
+
+	opened := ""
+	original := openLeaseStore
+	openLeaseStore = func(root string) (lease.Client, error) {
+		opened = root
+		return &recordingLease{}, nil
+	}
+	t.Cleanup(func() { openLeaseStore = original })
+
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Stopped != "" {
+		t.Fatalf("run stopped: %s", outcome.Stopped)
+	}
+	if want := filepath.Join(fixture.sassaby, "fleet"); opened != want {
+		t.Fatalf("opened lease store %q, want %q", opened, want)
+	}
 }
 
 // TestALockedStepRunsUnderALeaseAndGivesItBack is the contract the protected
