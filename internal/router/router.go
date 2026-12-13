@@ -192,7 +192,7 @@ func guardValue(guard machine.Guard, history []Evidence) (any, error) {
 	}
 	value, err := lookup(document, guard.Field)
 	if err != nil {
-		return nil, fmt.Errorf("evidence %q: %v", guard.Evidence, err)
+		return nil, fmt.Errorf("evidence %q: field %s.%s: %v", guard.Evidence, guard.Evidence, guard.Field, err)
 	}
 	return value, nil
 }
@@ -335,6 +335,8 @@ var probes = map[string]Probe{
 	"delivery-reason":      probeDeliveryReason,
 	"delivery-evidence":    probeDeliveryEvidence,
 	"delivery-opened":      probeDeliveryOpened,
+	"delivery-code":        probeDeliveryCode,
+	"delivery-none":        probeDeliveryNone,
 }
 
 // KnownCheck reports whether a requirement's check is one this router can decide.

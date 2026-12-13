@@ -36,6 +36,57 @@ func TestDeliveryReasonRequiresAReasonWhenNothingOpened(t *testing.T) {
 	}
 }
 
+func TestDeliveryValueProbesAreExactAndComplementary(t *testing.T) {
+	tests := []struct {
+		name     string
+		probe    Probe
+		admitted string
+		refused  string
+	}{
+		{name: "code", probe: probeDeliveryCode, admitted: "code", refused: "none"},
+		{name: "none", probe: probeDeliveryNone, admitted: "none", refused: "code"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cases := []struct {
+				name     string
+				document string
+				history  bool
+				admits   bool
+			}{
+				{name: "admitted value", document: `{"delivery":"` + test.admitted + `"}`, history: true, admits: true},
+				{name: "other value", document: `{"delivery":"` + test.refused + `"}`, history: true},
+				{name: "empty value", document: `{"delivery":""}`, history: true},
+				{name: "padded value", document: `{"delivery":" ` + test.admitted + ` "}`, history: true},
+				{name: "non-string value", document: `{"delivery":true}`, history: true},
+				{name: "absent field", document: `{}`, history: true},
+				{name: "absent document", history: false},
+			}
+			for _, testCase := range cases {
+				t.Run(testCase.name, func(t *testing.T) {
+					var history []Evidence
+					if testCase.history {
+						history = []Evidence{writeArtifact(t, t.TempDir(), "change.checkpointed.json", testCase.document)}
+					}
+					err := test.probe(context.Background(), Env{History: history})
+					if testCase.admits {
+						if err != nil {
+							t.Fatalf("admitted value was refused: %v", err)
+						}
+						return
+					}
+					if err == nil {
+						t.Fatal("refused value passed")
+					}
+					if !strings.Contains(err.Error(), "change.checkpointed.delivery") {
+						t.Fatalf("refusal does not name the delivery field: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
 // "delivery: none" is a claim that nothing is to be handed over. A checkpoint
 // that names a branch, a checkpoint commit or a changed path contradicts itself,
 // and the archived edge must refuse the contradiction rather than trust the
