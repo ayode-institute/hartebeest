@@ -700,7 +700,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			raw, replyErr = reaskInvalidReply(ctx, source,
 				sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password},
 				raw, answer.ID, id, current, state, planning.Cwd, instanceDir, runDir, journal,
-				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge)
+				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge,
+				machineDocument.RequireHandoff, machineDocument.IsTerminal(current))
 		}
 		stopWatch()
 		// The agent has produced its answer; the instance is no longer live even
