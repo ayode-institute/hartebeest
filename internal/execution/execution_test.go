@@ -387,7 +387,7 @@ func TestEvidenceSchemaStatesTheRealLimits(t *testing.T) {
 	if want := fmt.Sprintf("<=%d characters", maxHandoffSummary); !strings.Contains(schema, want) {
 		t.Fatalf("schema does not state %q: %s", want, schema)
 	}
-	if want := fmt.Sprintf("each entry at most %d bytes", maxHandoffEntryBytes); !strings.Contains(schema, want) {
+	if want := fmt.Sprintf("each entry at most %d characters", maxHandoffEntryChars); !strings.Contains(schema, want) {
 		t.Fatalf("schema does not state %q: %s", want, schema)
 	}
 	if want := fmt.Sprintf("at most %d entries", maxHandoffEntries); !strings.Contains(schema, want) {

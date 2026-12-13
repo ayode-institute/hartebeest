@@ -70,3 +70,26 @@ func TestHandoffSummaryIsMeasuredInCharacters(t *testing.T) {
 		t.Fatal("a summary over the character limit was accepted")
 	}
 }
+
+// The entry limit is a character budget, and 512 of them. A 233-character
+// yoursToDecide entry stopped a two-and-a-half-hour review (#4117) under the old
+// 200 limit; the prompt has always promised characters, not bytes.
+func TestHandoffEntryIsMeasuredInCharacters(t *testing.T) {
+	resolve := func(string) (string, error) { return "", nil }
+	entry := strings.Repeat("\u2014", maxHandoffEntryChars) // em dash: 3 bytes, 1 character
+	raw := json.RawMessage(`{"to":"implemented","for":"implementer","summary":"s","yoursToDecide":["` + entry + `"]}`)
+	if _, err := parseHandoff(raw, resolve); err != nil {
+		t.Fatalf("an entry of %d characters was refused: %v", maxHandoffEntryChars, err)
+	}
+	over := strings.Repeat("\u2014", maxHandoffEntryChars+1)
+	raw = json.RawMessage(`{"to":"implemented","for":"implementer","summary":"s","yoursToDecide":["` + over + `"]}`)
+	if _, err := parseHandoff(raw, resolve); err == nil {
+		t.Fatal("an entry over the character limit was accepted")
+	}
+	// The exact shape that stopped #4117: 233 characters, refused by the old 200.
+	old := strings.Repeat("x", 233)
+	raw = json.RawMessage(`{"to":"implemented","for":"implementer","summary":"s","yoursToDecide":["` + old + `"]}`)
+	if _, err := parseHandoff(raw, resolve); err != nil {
+		t.Fatalf("a 233-character entry was refused: %v", err)
+	}
+}
