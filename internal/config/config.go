@@ -111,6 +111,7 @@ type Config struct {
 	catalogPath     string
 	catalogFile     string
 	mcp             MCP
+	leases          map[string][]string
 
 	packets map[string]*packet.Packet
 	catalog *catalog.Catalog
@@ -166,6 +167,10 @@ func Parse(raw []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	leases, err := parseLeases(doc.Agents)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		raw:             append([]byte(nil), raw...),
 		agents:          sortedKeys(doc.Agents),
@@ -173,6 +178,7 @@ func Parse(raw []byte) (*Config, error) {
 		instructionDirs: instructions,
 		catalogPath:     catalogPath,
 		mcp:             mcp,
+		leases:          leases,
 	}, nil
 }
 
@@ -365,6 +371,11 @@ func (c *Config) MCPServers() map[string]MCPServer { return c.mcp.Servers }
 // MCPPermitted is each agent's permitted subset.
 func (c *Config) MCPPermitted() map[string][]string { return c.mcp.Permitted }
 
+// LeasePermitted is each agent's permitted lease keys. A plan chooses WHEN a key
+// is held; the configuration limits WHAT an agent may require. A missing agent
+// means "may require none".
+func (c *Config) LeasePermitted() map[string][]string { return c.leases }
+
 // MCPPermittedFor is one agent's permitted subset, or nil.
 func (c *Config) MCPPermittedFor(agent string) []string { return c.mcp.Permitted[agent] }
 
@@ -422,6 +433,42 @@ func parseMCP(raw json.RawMessage, agents map[string]json.RawMessage) (MCP, erro
 		}
 	}
 	return mcp, nil
+}
+
+// parseLeases reads each agent's permitted lease keys. A key is a free-form
+// resource name (build:global, merge:development, stack:<silo>/<stack>/<colour>);
+// what matters here is that every requirement a plan can express is declared by
+// the agent that will require it, so an undeclared requirement cannot appear at
+// runtime.
+func parseLeases(agents map[string]json.RawMessage) (map[string][]string, error) {
+	permitted := map[string][]string{}
+	for agent, body := range agents {
+		if len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		var entry struct {
+			Leases []string `json:"leases,omitempty"`
+		}
+		if err := json.Unmarshal(body, &entry); err != nil {
+			return nil, refuse("agents.%s is not a valid document: %v", agent, err)
+		}
+		seen := map[string]bool{}
+		keys := make([]string, 0, len(entry.Leases))
+		for _, key := range entry.Leases {
+			if strings.TrimSpace(key) == "" {
+				return nil, refuse("agents.%s declares an empty lease key", agent)
+			}
+			if seen[key] {
+				return nil, refuse("agents.%s repeats lease key %q", agent, key)
+			}
+			seen[key] = true
+			keys = append(keys, key)
+		}
+		if len(keys) > 0 {
+			permitted[agent] = keys
+		}
+	}
+	return permitted, nil
 }
 
 func parseCapabilities(raw json.RawMessage) (string, error) {

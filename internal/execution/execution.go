@@ -396,6 +396,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// a stop, an abandoned step or a cancelled context. The release is deferred
 	// here, before any step can take one, so no path can skip it.
 	var holder *lease.Holder
+	schedule := newSpanSchedule(accepted)
 	defer func() {
 		if holder == nil {
 			return
@@ -557,7 +558,18 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		stepEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
 		stepEnv = append(stepEnv, leaseEnvironment(planning.SassabyRoot)...)
 		stepEnv = append(stepEnv, attributionEnvironment(issueRef, planning.RunID)...)
-		if len(step.Locks) > 0 {
+		// In span mode the step's keys are whatever spans are open here, and the run
+		// holds one lease over the union of every span it can open (a lease cannot be
+		// widened once taken). Legacy routes still declare per-step locks.
+		spanMode := len(accepted.NodeLeases) > 0
+		stepKeys := step.Locks
+		ensureKeys := step.Locks
+		if spanMode {
+			schedule.advance(current)
+			stepKeys = accepted.NodeLeaseKeys(schedule.entered, schedule.exited)
+			ensureKeys = schedule.union
+		}
+		if len(stepKeys) > 0 || (spanMode && len(ensureKeys) > 0) {
 			if holder == nil {
 				client := options.LeaseClient
 				if client == nil {
@@ -578,7 +590,18 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if lost := holder.Lost(); lost != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
 			}
-			leaseID, leaseErr := holder.Ensure(ctx, step.Locks, kudu.HolderInput{
+			if spanMode && len(schedule.held) > 0 {
+				// Release the spans that have closed. Holding a key the run no longer
+				// needs takes exclusivity a sibling route could be using.
+				stale := subtract(schedule.held, stepKeys)
+				if len(stale) > 0 {
+					if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
+					}
+					schedule.held = stepKeys
+				}
+			}
+			leaseID, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
 				Producer: "hartebeest",
 				Subject:  issueRef,
 				Run:      planning.RunID,
@@ -588,6 +611,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
+			if spanMode {
+				schedule.held = stepKeys
+			}
 			if entryErr := journal.Append(Entry{
 				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 				InstanceRunDir: instanceDir, Outcome: "lease", Reason: leaseID,
@@ -1079,7 +1105,7 @@ func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
-	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt), MCP: configuration.MCPPermitted()})
+	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt), MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted()})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
