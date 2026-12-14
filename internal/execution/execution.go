@@ -858,7 +858,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
 					current, current, "", "state is terminal", records,
 					now().Sub(instanceStarted).Milliseconds(), true, now)
-				markTerminal(planning, leaf, current)
+				markTerminal(planning, leaf, current, records)
 				return outcome, resolveErr
 			}
 			// The completion is journaled and the walk has already advanced. The
@@ -889,7 +889,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				now().Sub(instanceStarted).Milliseconds(), true, now)
 			// The route ended: its terminal decides whether the issue is a
 			// completion awaiting acknowledgement or stays in the attention index.
-			markTerminal(planning, leaf, current)
+			markTerminal(planning, leaf, current, records)
 			store.recordStep(id, records)
 			store.writeVerdict(Verdict{
 				Run: planning.RunID, Issue: issueRef, Terminal: true,

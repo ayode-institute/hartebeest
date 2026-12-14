@@ -6,7 +6,12 @@
 
 package execution
 
-import "github.com/ayode-institute/hartebeest/internal/registrylink"
+import (
+	"encoding/json"
+	"os"
+
+	"github.com/ayode-institute/hartebeest/internal/registrylink"
+)
 
 // The run writer owns the registry's link indexes. `_live` marks a running step;
 // `_suspended`/`_succeeded` mark a finished route until the operator
@@ -49,9 +54,44 @@ func clearFinished(planning planningRecord, leaf string) {
 	}
 }
 
-// markTerminal moves the leaf to the finished index its terminal names.
-func markTerminal(planning planningRecord, leaf, state string) {
+// markTerminal moves the leaf to the finished index its terminal names — unless
+// the terminal's own evidence says the work was NOT delivered.
+//
+// Reaching a terminal state is not delivery. #8426 reached `archived` after its
+// publication was blocked (`published: false`, "no trunk write was performed"):
+// the run's evidence said so, the archivist's record said so, and the leaf went
+// into `_succeeded` because the harness classified on the state alone. The board
+// then certified an undelivered change as delivered.
+//
+// The terminal's evidence decides, because the terminal is the only node that
+// knows the whole walk. A terminal that declares `delivered: false` is a stop and
+// belongs in the attention index; a terminal that declares nothing is classified
+// by its name as before.
+func markTerminal(planning planningRecord, leaf, state string, records []EvidenceRecord) {
+	if delivered, declared := terminalDelivery(records); declared && !delivered {
+		markSuspended(planning, leaf)
+		return
+	}
 	if err := registrylink.Terminal(planning.RegistryRoot, leaf, state); err != nil {
 		warnState("registry link: %v", err)
 	}
+}
+
+// terminalDelivery reports the `delivered` boolean the terminal's evidence
+// declares, and whether it declared one at all.
+func terminalDelivery(records []EvidenceRecord) (bool, bool) {
+	for _, record := range records {
+		body, err := os.ReadFile(record.Artifact)
+		if err != nil {
+			continue
+		}
+		var probe struct {
+			Delivered *bool `json:"delivered"`
+		}
+		if err := json.Unmarshal(body, &probe); err != nil || probe.Delivered == nil {
+			continue
+		}
+		return *probe.Delivered, true
+	}
+	return false, false
 }
