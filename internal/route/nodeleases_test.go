@@ -95,3 +95,17 @@ func TestNodeLeaseRefusals(t *testing.T) {
 		})
 	}
 }
+
+// An agent's allow-list may use a prefix rule for keys that cannot be enumerated
+// in a configuration: "stack:*" admits any stack key of any stack.
+func TestAllowListPrefixAdmitsStackKeys(t *testing.T) {
+	if !allowsKey([]string{"build:global", "stack:*"}, "stack:development/execution-configurator/blue") {
+		t.Fatal("a stack key was refused by a stack:* entry")
+	}
+	if allowsKey([]string{"build:global"}, "stack:development/x/blue") {
+		t.Fatal("a stack key was admitted with no stack entry")
+	}
+	if !allowsKey([]string{"merge:development"}, "merge:development") {
+		t.Fatal("an exact entry was refused")
+	}
+}
