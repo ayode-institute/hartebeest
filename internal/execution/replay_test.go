@@ -49,6 +49,40 @@ func TestReplayReadsAPostCompletionStopAsTheNextStatesAttempt(t *testing.T) {
 	}
 }
 
+// A step that took a lease records it in the journal. That row belongs to the
+// visit, not to the walk, so replay must read it and continue rather than refuse
+// the whole journal: #8123 could not be resumed for any reason once its
+// implemented step had taken a lease ("journal entry 62 has outcome \"lease\"").
+func TestReplayReadsALeaseRowAndContinues(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"triaged": {Agents: []string{"dispatcher"}, Next: []machine.Edge{{To: "planned"}}},
+			"planned": {Agents: []string{"planner"}, Next: []machine.Edge{{To: "triaged"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "triaged", Steps: map[string]route.Step{
+		"triaged": {Agent: "dispatcher", Objective: "select"},
+		"planned": {Agent: "planner", Objective: "plan"},
+	}}
+	entries := []Entry{
+		{StepID: "triaged-1", State: "triaged", Outcome: "completed"},
+		{StepID: "triaged-1", State: "triaged", Outcome: "routed", FromState: "triaged", ToState: "planned"},
+		{StepID: "planned-1", State: "planned", Outcome: "lease", Reason: "lse_15_deadbeef"},
+		{StepID: "planned-1", State: "planned", Outcome: "progress"},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("a journal holding a lease row was refused: %v", err)
+	}
+	if current != "planned" {
+		t.Fatalf("current = %q, want planned", current)
+	}
+	if position.attempts["planned"] != 0 {
+		t.Fatalf("attempts[planned] = %d, want 0: a lease is not an attempt", position.attempts["planned"])
+	}
+}
+
 // A stop that is not the record of a post-completion launch failure still has to
 // name the state the walk is in; the tolerance above must not silently re-home an
 // unrelated stop.
