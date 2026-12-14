@@ -71,3 +71,34 @@ func TestADraftArtifactCannotSatisfyAnExitGate(t *testing.T) {
 		t.Fatalf("a finished artifact was refused: %v", err)
 	}
 }
+
+// Reaching a terminal is not delivery. #8426 reached `archived` with its
+// publication blocked (`published: false`, no trunk write) and the leaf was
+// indexed as succeeded, so the board certified an undelivered change. The
+// terminal's own evidence now decides the index.
+func TestTheTerminalEvidenceDecidesTheRegistryIndex(t *testing.T) {
+	directory := t.TempDir()
+	write := func(name, body string) string {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	delivered, declared := terminalDelivery([]EvidenceRecord{{Artifact: write("a.json", `{"delivered":true}`)}})
+	if !declared || !delivered {
+		t.Fatalf("a delivered terminal read as declared=%v delivered=%v", declared, delivered)
+	}
+	delivered, declared = terminalDelivery([]EvidenceRecord{{Artifact: write("b.json", `{"delivered":false,"reason":"blocked"}`)}})
+	if !declared || delivered {
+		t.Fatalf("a blocked terminal read as declared=%v delivered=%v", declared, delivered)
+	}
+	// A terminal that declares nothing keeps the name-based classification.
+	if _, declared := terminalDelivery([]EvidenceRecord{{Artifact: write("c.json", `{"class":"instruction"}`)}}); declared {
+		t.Fatal("an undeclared terminal was reported as declaring a delivery")
+	}
+	if _, declared := terminalDelivery(nil); declared {
+		t.Fatal("no evidence was reported as declaring a delivery")
+	}
+}
