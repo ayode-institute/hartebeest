@@ -64,6 +64,21 @@ func (r *Route) NodeLeaseKeys(entered, exited map[string]bool) []string {
 	return keys
 }
 
+// allowsKey reports whether an allow-list admits a key. An entry ending in `*` is
+// a prefix rule, which is how an agent says "any stack key of any stack" without
+// the configuration having to enumerate stacks that do not exist yet.
+func allowsKey(allowed []string, key string) bool {
+	for _, entry := range allowed {
+		if entry == key {
+			return true
+		}
+		if strings.HasSuffix(entry, "*") && strings.HasPrefix(key, strings.TrimSuffix(entry, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateNodeLeases refuses a span the machine cannot execute and a key the
 // configuration does not allow. It knows nothing about what a key means.
 func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string) error {
@@ -141,7 +156,7 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 			// the thing this check exists to prevent. An empty map skips the check, for
 			// a caller that supplies no configuration at all.
 			agent := r.Steps[from].Agent
-			if len(allow) > 0 && !contains(allow[agent], key) {
+			if len(allow) > 0 && !allowsKey(allow[agent], key) {
 				return refuse("R14: agent %q may not require %q (allowed: %s)", agent, key, strings.Join(allow[agent], ", "))
 			}
 			// Two spans on one key are fine only when nested; a gap would release
