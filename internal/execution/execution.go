@@ -556,6 +556,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// rather than silently widened.
 		stepEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
 		stepEnv = append(stepEnv, leaseEnvironment(planning.SassabyRoot)...)
+		stepEnv = append(stepEnv, attributionEnvironment(issueRef, planning.RunID)...)
 		if len(step.Locks) > 0 {
 			if holder == nil {
 				client := options.LeaseClient
