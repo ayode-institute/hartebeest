@@ -264,6 +264,13 @@ func TestLaunchRefusesAnExitedChild(t *testing.T) {
 	if !strings.Contains(err.Error(), "stderr:") || !strings.Contains(err.Error(), "the child said why") {
 		t.Fatalf("the refusal does not carry the child's stderr: %v", err)
 	}
+	// AC2: the report names the command it ran and where the child's full output went.
+	if !strings.Contains(err.Error(), "command:") || !strings.Contains(err.Error(), options.Binary) {
+		t.Fatalf("the refusal does not name the command: %v", err)
+	}
+	if !strings.Contains(err.Error(), "log: "+options.LogPath) {
+		t.Fatalf("the refusal does not name the log path: %v", err)
+	}
 }
 
 func fixtureOptions(directory, binary string) Options {

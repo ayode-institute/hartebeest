@@ -341,6 +341,16 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 		session.stop(5 * time.Second)
 		return nil, cause
 	}
+	// whatRan names the command and the log for a refusal: #8437 AC2 asks the
+	// report to say which child failed and where its full output went, so the next
+	// reader does not have to reconstruct either.
+	whatRan := func() string {
+		named := fmt.Sprintf(": command: %s run --run-config %s", binary, envelopePath)
+		if options.LogPath != "" {
+			named += fmt.Sprintf(", log: %s", options.LogPath)
+		}
+		return named
+	}
 	timeout := options.ReadyTimeout
 	if timeout <= 0 {
 		timeout = DefaultReadyTimeout
@@ -360,15 +370,15 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 			session.done <- err // keep the result observable to stop()
 			session.stop(0)
 			if err == nil {
-				return nil, fmt.Errorf("%w: klipspringer exited before it wrote a ready file%s", ErrLaunch, stderrTail.suffix())
+				return nil, fmt.Errorf("%w: klipspringer exited before it wrote a ready file%s%s", ErrLaunch, whatRan(), stderrTail.suffix())
 			}
-			return nil, fmt.Errorf("%w: klipspringer exited before ready: %v%s", ErrLaunch, err, stderrTail.suffix())
+			return nil, fmt.Errorf("%w: klipspringer exited before ready: %v%s%s", ErrLaunch, err, whatRan(), stderrTail.suffix())
 		case <-ctx.Done():
 			return stop(ctx.Err())
 		default:
 		}
 		if time.Now().After(deadline) {
-			return stop(fmt.Errorf("%w: no ready file within %s%s", ErrLaunch, timeout, stderrTail.suffix()))
+			return stop(fmt.Errorf("%w: no ready file within %s%s%s", ErrLaunch, timeout, whatRan(), stderrTail.suffix()))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
