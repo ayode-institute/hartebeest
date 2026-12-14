@@ -780,6 +780,7 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
 	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n")
 	builder.WriteString("- R10: a step's mcp list names only servers its agent may declare; the configuration defines them, and a step may not invent or repeat one.\n")
+	builder.WriteString("- R12: a walk that has a `merged` state must declare `merge:development` in the FIRST state that declares locks, beside `build:global` and the stack keys: the holder mints one lease for the segment and refuses a later step that widens it.\n")
 	builder.WriteString("- R11: a step that builds or deploys declares `locks` — the segment's whole lease key set on the FIRST such state, `build:global` plus every `stack:<silo>/<stack>/<colour>` it touches; later locked states may repeat it or name a subset, never add a key. Keys are non-empty and named once. A building step with no locks cannot hold a lease, and a step that needs a build capability the launcher cannot start is undeliverable.\n\n")
 	builder.WriteString("Answer with exactly one JSON object and nothing else: no prose, no code fence, no second object.\n\n")
 	builder.WriteString("If no legal route exists for the prompt, refuse instead and return exactly:\n\n")

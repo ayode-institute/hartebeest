@@ -246,6 +246,28 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 			seenLock[key] = true
 		}
 	}
+	// R12: a route that has a state the merge agent runs must declare the merge
+	// key on the FIRST state that declares locks. The holder mints one lease for
+	// the segment and refuses a later step that widens it, so a plan whose merge
+	// step names a key its first locked step does not can never reach the merge:
+	// #8123's fifth cut delivered its pull request and then stopped with
+	// "the step widens the segment's key set: merge:development not in the held
+	// set", and the merge had to be done by hand.
+	if r.Steps["merged"].Agent != "" {
+		firstLocked := ""
+		for _, name := range r.States() {
+			if len(r.Steps[name].Locks) > 0 {
+				firstLocked = name
+				break
+			}
+		}
+		if firstLocked == "" {
+			return refuse("R12: the walk has a merged state and no step declares locks, so the merge key cannot be held")
+		}
+		if !contains(r.Steps[firstLocked].Locks, "merge:development") {
+			return refuse("R12: the walk has a merged state, but its first locked state %q does not declare merge:development", firstLocked)
+		}
+	}
 	// R10: a step names the MCP servers it requires, and every name must be in
 	// the subset its agent is permitted. A declaration the configuration cannot
 	// check is refused rather than trusted.
