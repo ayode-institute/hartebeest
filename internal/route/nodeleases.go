@@ -163,3 +163,22 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 	}
 	return nil
 }
+
+// NodeLeaseUnion is every key any span of this route can require. The run holds
+// one lease, and a lease cannot be widened once taken, so the holder acquires the
+// union when the first span opens and shrinks it as spans close.
+func (r *Route) NodeLeaseUnion() []string {
+	seen := map[string]bool{}
+	var keys []string
+	for _, span := range r.NodeLeases {
+		for _, key := range span.Leases {
+			key = strings.TrimSpace(key)
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
