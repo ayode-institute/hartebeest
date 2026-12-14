@@ -259,6 +259,13 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// A checkpoint records what an attempt had produced, not that it
 			// completed. It moves neither the walk nor the visit counters.
 			continue
+		case "lease":
+			// A step recorded the lease it took for its locks. The lease belongs
+			// to the visit, not to the walk: it neither advances a state nor
+			// counts an attempt, and a resumed visit mints or adopts its own.
+			// Refusing the row made every leased route unresumable (#8123:
+			// "journal entry 62 has outcome \"lease\"").
+			continue
 		case "hook-failed":
 			// A state-transition hook that could not answer passes the transition — the
 			// answer already met the state's own checks — but the failure is recorded so
