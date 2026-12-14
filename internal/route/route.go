@@ -77,12 +77,13 @@ type Route struct {
 	Entry   string          `json:"entry"`
 	Steps   map[string]Step `json:"steps"`
 	Edges   []string        `json:"edges"`
-	// NodeLeases are the plan's lease SPANS, anchored on states (see NodeLease).
-	// A route with spans needs no per-step `locks`: the schedule says when each key
-	// is held, and the holder adjusts one lease as spans open and close.
-	NodeLeases []NodeLease `json:"nodeLeases,omitempty"`
-	Terminal   []string    `json:"terminal,omitempty"`
-	Rationale  string      `json:"rationale"`
+	// Omits names machine edges this route deliberately does not carry, each with
+	// the reason. A route is planned for one class of change, so it declares the
+	// tail that class needs and omits the others BY NAME: nothing is dropped
+	// silently, and a reader sees which outcomes were disclaimed.
+	Omits     []Omit   `json:"omits,omitempty"`
+	Terminal  []string `json:"terminal,omitempty"`
+	Rationale string   `json:"rationale"`
 
 	Path   string `json:"-"`
 	Digest string `json:"-"`
@@ -97,9 +98,6 @@ type Options struct {
 	// Prompt is the operator prompt the route must quote byte for byte. Empty
 	// skips R8.
 	Prompt string
-	// Leases is each agent's permitted lease keys, from the configuration: the plan
-	// chooses WHEN a key is held, the configuration limits WHAT an agent may require.
-	Leases map[string][]string
 	// MCP is each agent's permitted server subset, from the configuration. A
 	// step that declares servers is refused when this is empty, because an
 	// unchecked declaration is not a permission.
@@ -159,6 +157,12 @@ func Parse(data []byte, m *machine.Machine, options Options) (*Route, error) {
 }
 
 // States lists the route's states in a stable order.
+// Omit is one machine edge a route does not carry, and why.
+type Omit struct {
+	Edge    string `json:"edge"`
+	Because string `json:"because"`
+}
+
 func (r *Route) States() []string {
 	names := make([]string, 0, len(r.Steps))
 	for name := range r.Steps {
@@ -253,6 +257,28 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 			seenLock[key] = true
 		}
 	}
+	// R12: a route that has a state the merge agent runs must declare the merge
+	// key on the FIRST state that declares locks. The holder mints one lease for
+	// the segment and refuses a later step that widens it, so a plan whose merge
+	// step names a key its first locked step does not can never reach the merge:
+	// #8123's fifth cut delivered its pull request and then stopped with
+	// "the step widens the segment's key set: merge:development not in the held
+	// set", and the merge had to be done by hand.
+	if r.Steps["merged"].Agent != "" {
+		firstLocked := ""
+		for _, name := range r.States() {
+			if len(r.Steps[name].Locks) > 0 {
+				firstLocked = name
+				break
+			}
+		}
+		if firstLocked == "" {
+			return refuse("R12: the walk has a merged state and no step declares locks, so the merge key cannot be held")
+		}
+		if !contains(r.Steps[firstLocked].Locks, "merge:development") {
+			return refuse("R12: the walk has a merged state, but its first locked state %q does not declare merge:development", firstLocked)
+		}
+	}
 	// R10: a step names the MCP servers it requires, and every name must be in
 	// the subset its agent is permitted. A declaration the configuration cannot
 	// check is refused rather than trusted.
@@ -280,12 +306,55 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 			}
 		}
 	}
-	// R5: a route is the SUBGRAPH this change will traverse, not the whole reachable
-	// graph. The machine says which transitions are possible; the plan says which
-	// ones it will take, and its shape is the statement — a route with no deployed
-	// step has visibly not carried the deploy tail. What remains checkable is that
-	// the route invents nothing: every acknowledged edge must be a machine edge
-	// between two declared states, named once.
+	// R5: the route acknowledges exactly the machine's edges among the states it
+	// declares. A route may not invent an edge, and it may not drop one: dropping
+	// an edge is how a route would silently disband a gate.
+	omitted := map[string]bool{}
+	for _, omit := range r.Omits {
+		edge := strings.TrimSpace(omit.Edge)
+		if !strings.Contains(edge, "->") {
+			return refuse("R5: omitted edge %q is not of the form <from>-><to>", omit.Edge)
+		}
+		if strings.TrimSpace(omit.Because) == "" {
+			return refuse("R5: omitted edge %q carries no reason", edge)
+		}
+		parts := strings.SplitN(edge, "->", 2)
+		if _, ok := r.Steps[parts[0]]; !ok {
+			return refuse("R5: omitted edge %q starts at %q, which the route does not declare", edge, parts[0])
+		}
+		if !contains(m.States[parts[0]].Targets(), parts[1]) {
+			return refuse("R5: omitted edge %q is not a machine edge", edge)
+		}
+		if _, ok := r.Steps[parts[1]]; ok {
+			return refuse("R5: edge %q is omitted, but both of its states are declared: an edge between declared states must be acknowledged", edge)
+		}
+		if omitted[edge] {
+			return refuse("R5: edge %q is omitted twice", edge)
+		}
+		omitted[edge] = true
+	}
+	for _, edge := range r.Edges {
+		if omitted[edge] {
+			return refuse("R5: edge %q is both acknowledged and omitted", edge)
+		}
+	}
+	want := map[string]bool{}
+	for _, name := range r.States() {
+		for _, edge := range m.States[name].Next {
+			if _, ok := r.Steps[edge.To]; !ok {
+				// An edge whose target has no step must be omitted BY NAME, with a
+				// reason. A route is planned for one class of change, so it carries
+				// that class's tail and disclaims the others explicitly; silence is
+				// how a route would silently disband a gate.
+				if !omitted[name+"->"+edge.To] {
+					return refuse("R5: state %q declares an edge to %q, which the route neither declares a step for nor names in omits",
+						name, edge.To)
+				}
+				continue
+			}
+			want[name+"->"+edge.To] = true
+		}
+	}
 	have := map[string]bool{}
 	for _, edge := range r.Edges {
 		if !strings.Contains(edge, "->") {
@@ -295,15 +364,19 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 			return refuse("R5: edge %q is acknowledged twice", edge)
 		}
 		have[edge] = true
-		parts := strings.SplitN(edge, "->", 2)
-		if !contains(m.States[parts[0]].Targets(), parts[1]) {
-			return refuse("R5: the route acknowledges edge %q, which the machine does not declare", edge)
+	}
+	for edge := range want {
+		if !have[edge] {
+			return refuse("R5: the machine declares edge %q, which the route does not acknowledge", edge)
 		}
-		if _, ok := r.Steps[parts[0]]; !ok {
-			return refuse("R5: the route acknowledges edge %q but declares no step for %q", edge, parts[0])
-		}
-		if _, ok := r.Steps[parts[1]]; !ok {
-			return refuse("R5: the route acknowledges edge %q but declares no step for %q", edge, parts[1])
+	}
+	for edge := range have {
+		if !want[edge] {
+			parts := strings.SplitN(edge, "->", 2)
+			if !contains(m.States[parts[0]].Targets(), parts[1]) {
+				return refuse("R5: the route acknowledges edge %q, which the machine does not declare", edge)
+			}
+			return refuse("R5: the route acknowledges edge %q but declares no step for one of its states", edge)
 		}
 	}
 	// R6: the walk must be able to reach a terminal state, and any terminal it
@@ -312,9 +385,6 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 		if !m.IsTerminal(name) {
 			return refuse("R6: terminal %q is not a terminal state of the machine (%s)", name, render(m.Terminal))
 		}
-	}
-	if err := r.validateNodeLeases(m, options.Leases); err != nil {
-		return err
 	}
 	if !r.reachesTerminal(m) {
 		return refuse("R6: no terminal state is reachable from %q through the declared states", r.Entry)
