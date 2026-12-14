@@ -36,6 +36,35 @@ func TestDeliveryReasonRequiresAReasonWhenNothingOpened(t *testing.T) {
 	}
 }
 
+// The delivery role's own precondition tells it to name its BLOCKER, and #8123's
+// artifact did exactly that — `blocker` plus a `blockers` array naming two real
+// blockers — while this probe read only reason/blockedReason and suspended the
+// route for giving no reason. A refusal that names its blocker has said why.
+func TestDeliveryReasonAcceptsTheBlockersTheRoleAsksFor(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"blocker", `{"opened":false,"blocker":"precheck refused: shared git state"}`},
+		{"blockers", `{"opened":false,"blockers":[{"code":"PRECHECK_PRIVATE_INODES_FAILED","detail":"64 findings"}]}`},
+		{"blockedReason", `{"opened":false,"blockedReason":"build_stacks absent"}`},
+	}
+	for _, c := range cases {
+		artifact := writeArtifact(t, dir, c.name+".json", c.body)
+		artifact.Name = "pull-request.opened"
+		if err := probeDeliveryReason(context.Background(), Env{History: []Evidence{artifact}}); err != nil {
+			t.Fatalf("%s: a refusal naming %s was refused: %v", c.name, c.name, err)
+		}
+	}
+
+	empty := writeArtifact(t, dir, "empty.json", `{"opened":false,"blockers":[],"blocker":"  "}`)
+	empty.Name = "pull-request.opened"
+	if err := probeDeliveryReason(context.Background(), Env{History: []Evidence{empty}}); err == nil {
+		t.Fatal("an empty blockers list and a blank blocker passed as a reason")
+	}
+}
+
 func TestDeliveryValueProbesAreExactAndComplementary(t *testing.T) {
 	tests := []struct {
 		name     string

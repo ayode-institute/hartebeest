@@ -281,10 +281,19 @@ func probeDeliveryReason(_ context.Context, env Env) error {
 	if opened || (outcome != "" && outcome != "blocked") {
 		return nil
 	}
-	for _, field := range []string{"reason", "blockedReason"} {
+	// The artifact is written by the delivery agent, whose own precondition says it
+	// names its BLOCKER. Reading only reason/blockedReason stopped a route whose
+	// artifact carried `blocker` and a `blockers` array naming two real blockers:
+	// the delivery explained itself and the route was suspended for giving no
+	// reason (#8123). Accept the vocabulary the role uses, and a non-empty
+	// blocker list, since an entry without a scalar `blocker` still says why.
+	for _, field := range []string{"reason", "blockedReason", "blocker"} {
 		if value, _ := root[field].(string); strings.TrimSpace(value) != "" {
 			return nil
 		}
+	}
+	if entries, ok := root["blockers"].([]any); ok && len(entries) > 0 {
+		return nil
 	}
 	return fmt.Errorf("pull-request.opened records opened=false with no reason: a refused delivery must say why")
 }
