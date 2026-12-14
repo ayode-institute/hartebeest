@@ -195,3 +195,21 @@ func TestAnUnescapableCycleIsRefused(t *testing.T) {
 		t.Fatalf("an unescapable cycle = %v", err)
 	}
 }
+
+// The exit list says which artifacts must exist; the evidence shape says what
+// they must contain. A shape that names evidence the exit list does not require,
+// or a type the validator cannot check, is a machine defect and refuses.
+func TestEvidenceShapeDeclarations(t *testing.T) {
+	good := State{Exit: []string{"a.opened"}, Evidence: map[string]map[string]string{"a.opened": {"opened": "boolean"}}}
+	if err := validateEvidenceShape("s", good); err != nil {
+		t.Fatalf("a declared shape was refused: %v", err)
+	}
+	undeclared := State{Exit: []string{"a.opened"}, Evidence: map[string]map[string]string{"other": {"x": "boolean"}}}
+	if err := validateEvidenceShape("s", undeclared); err == nil {
+		t.Fatal("a shape for evidence outside the exit list was accepted")
+	}
+	unknownType := State{Exit: []string{"a.opened"}, Evidence: map[string]map[string]string{"a.opened": {"opened": "bool"}}}
+	if err := validateEvidenceShape("s", unknownType); err == nil {
+		t.Fatal("an unchecked type name was accepted")
+	}
+}
