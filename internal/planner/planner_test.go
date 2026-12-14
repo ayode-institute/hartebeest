@@ -371,3 +371,24 @@ func TestPlanRecordsInputPathsAbsolute(t *testing.T) {
 		t.Fatalf("machinePath = %q, want an absolute examples/machine.json", record.MachinePath)
 	}
 }
+
+// The prompt is the schema the model is held to: a member it cannot see is a
+// member R1 forbids it to write. Leases are spans, so the skeleton carries
+// `nodeLeases` and a step carries no `locks`; the graph rule is the subgraph the
+// change traverses, not the whole reachable graph.
+func TestPromptDeclaresSpansAndASubgraph(t *testing.T) {
+	document := &machine.Machine{ID: "fixture", Version: 1}
+	body := string(composePrompt("Resolve issue #1", request.Data{}, []byte("{}"), []byte("{}"), document, nil, nil))
+	if !strings.Contains(body, `"nodeLeases"`) {
+		t.Fatal("the route skeleton does not show nodeLeases, so a planner emitting spans would be refused by R1")
+	}
+	if strings.Contains(body, `"locks": ["<a lease key`) {
+		t.Fatal("the route skeleton still offers per-step locks")
+	}
+	if !strings.Contains(body, "SUBGRAPH this change traverses") {
+		t.Fatal("R3 still describes the whole reachable graph")
+	}
+	if !strings.Contains(body, "Edges you do not write are not carried") {
+		t.Fatal("R5 still demands every machine edge among the declared states")
+	}
+}
