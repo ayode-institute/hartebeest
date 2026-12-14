@@ -60,6 +60,11 @@ func withoutDescriptions(raw json.RawMessage) (json.RawMessage, error) {
 		// permitted MCP subset is Hartebeest's, not the gateway's.
 		delete(fields, "description")
 		delete(fields, "mcp")
+		// The lease allow-list is Hartebeest's too: a sibling project's policy
+		// document declares selection and choices, and an unknown field there is a
+		// refused launch ("run configuration refused" — the diagnostic printed the
+		// child stderr that said exactly that).
+		delete(fields, "leases")
 	}
 	return json.Marshal(agents)
 }

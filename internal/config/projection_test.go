@@ -103,3 +103,27 @@ func TestProjectionDropsMCPFromBothLevels(t *testing.T) {
 		t.Fatalf("projection carries an MCP node: %s", projected)
 	}
 }
+
+// The lease allow-list is Hartebeest's: a sibling project's strict document
+// declares selection and choices only, so the projection must not leak `leases`.
+func TestProjectionDropsTheLeaseAllowList(t *testing.T) {
+	cfg, err := Parse([]byte(`{
+  "providers": {"example": {"api": "chat-completions", "base_url": "https://example.invalid/v1", "api_key_env": "K",
+    "models": {"default": {"id": "m", "context_window_tokens": 1024}}}},
+  "agents": {"implementer": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}],
+    "leases": ["build:global"]}},
+  "special-agents": {"route-planner": {"agent": "implementer"}},
+  "instructions": {"implementer": {"packet": "implementer"}},
+  "capabilities": {"catalog": "catalog.json"}
+}`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	projected, err := cfg.Projection()
+	if err != nil {
+		t.Fatalf("Projection: %v", err)
+	}
+	if bytes.Contains(projected, []byte("leases")) {
+		t.Fatalf("the projection leaks the lease allow-list: %s", projected)
+	}
+}
