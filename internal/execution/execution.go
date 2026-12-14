@@ -775,6 +775,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
 		records, rawHandoff, err := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)
+		if err == nil && len(state.Evidence) > 0 {
+			// The name being present is not the answer being right. Validate the
+			// artifact's declared shape HERE, in the step, so an agent can correct
+			// its reply instead of the route stopping at routing with the work done.
+			err = validateEvidenceShape(id, state.Evidence, records)
+		}
 		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}

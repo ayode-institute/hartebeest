@@ -45,6 +45,14 @@ type State struct {
 	Agents []string `json:"agents"`
 	Next   []Edge   `json:"next"`
 	Exit   []string `json:"exit"`
+	// Evidence declares the SHAPE of each exit artifact: evidence name -> field ->
+	// JSON type (boolean, string, number, object, array). The exit list says which
+	// artifacts must exist; this says what they must contain. Without it a step can
+	// answer with the right name and the wrong type and the failure only surfaces at
+	// routing, one state later and after the expensive work (#8426: `"opened":
+	// "true"` — a string where the guard requires the boolean — stopped a route
+	// after its BVT and both infrastructure checks had passed).
+	Evidence map[string]map[string]string `json:"evidence,omitempty"`
 	// OnExit names the state-transition hook that may run when this state's node
 	// answers. Absent means the built-in reply validator; `"none"` disables the seam
 	// for this state and says so, rather than leaving it to an empty value.
@@ -234,8 +242,37 @@ func (m *Machine) validate() error {
 	return m.reachesTerminal()
 }
 
+// evidenceTypes is closed: a declared field type must be one the validator can
+// check, so a typo in the machine refuses rather than silently skipping.
+var evidenceTypes = map[string]bool{"boolean": true, "string": true, "number": true, "object": true, "array": true}
+
+func validateEvidenceShape(name string, state State) error {
+	declared := map[string]bool{}
+	for _, item := range state.Exit {
+		declared[item] = true
+	}
+	for evidence, fields := range state.Evidence {
+		if !declared[evidence] {
+			return refuse("state %q declares a shape for evidence %q, which its exit list does not require", name, evidence)
+		}
+		if len(fields) == 0 {
+			return refuse("state %q evidence %q declares no fields", name, evidence)
+		}
+		for field, kind := range fields {
+			if !evidenceTypes[kind] {
+				return refuse("state %q evidence %q field %q declares type %q; allowed: array, boolean, number, object, string", name, evidence, field, kind)
+			}
+		}
+	}
+	return nil
+}
+
 func validateState(name string, state State, states map[string]State, terminal map[string]bool) error {
 	if !idPattern.MatchString(name) {
+		if err := validateEvidenceShape(name, state); err != nil {
+			return err
+		}
+
 		return refuse("state %q must match %s", name, idPattern)
 	}
 	if len(state.Agents) == 0 {

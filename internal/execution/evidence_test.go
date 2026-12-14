@@ -102,3 +102,36 @@ func TestTheTerminalEvidenceDecidesTheRegistryIndex(t *testing.T) {
 		t.Fatal("no evidence was reported as declaring a delivery")
 	}
 }
+
+// #8426: the delivery answered `"opened": "true"` — a string — and the exit gate
+// accepted it because only the name was checked. The route then stopped at
+// routing, after the BVT and both infrastructure checks had passed.
+func TestAMalformedEvidenceFieldIsRefusedInTheStep(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "pull-request.opened")
+	contract := map[string]map[string]string{"pull-request.opened": {"opened": "boolean"}}
+	if err := os.WriteFile(path, []byte(`{"opened":"true"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	records := []EvidenceRecord{{Name: "pull-request.opened", Artifact: path}}
+	err := validateEvidenceShape("pull-request-1", contract, records)
+	if err == nil {
+		t.Fatal("a string satisfied a boolean field")
+	}
+	if !strings.Contains(err.Error(), "must be a JSON boolean") {
+		t.Fatalf("the refusal does not name the type: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"opened":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateEvidenceShape("pull-request-1", contract, records); err != nil {
+		t.Fatalf("a well-typed field was refused: %v", err)
+	}
+	// An absent field is a defect, not a wildcard.
+	if err := os.WriteFile(path, []byte(`{"other":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateEvidenceShape("pull-request-1", contract, records); err == nil {
+		t.Fatal("an absent required field was accepted")
+	}
+}
