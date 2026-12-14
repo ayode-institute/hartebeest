@@ -70,15 +70,20 @@ type Step struct {
 // may end in. The path through the graph is not recorded here, because it is
 // not knowable until each state has produced its evidence.
 type Route struct {
-	Version   int             `json:"version"`
-	Prompt    string          `json:"prompt"`
-	Context   string          `json:"context,omitempty"`
-	Machine   MachineRef      `json:"machine"`
-	Entry     string          `json:"entry"`
-	Steps     map[string]Step `json:"steps"`
-	Edges     []string        `json:"edges"`
-	Terminal  []string        `json:"terminal,omitempty"`
-	Rationale string          `json:"rationale"`
+	Version int             `json:"version"`
+	Prompt  string          `json:"prompt"`
+	Context string          `json:"context,omitempty"`
+	Machine MachineRef      `json:"machine"`
+	Entry   string          `json:"entry"`
+	Steps   map[string]Step `json:"steps"`
+	Edges   []string        `json:"edges"`
+	// Omits names machine edges this route deliberately does not carry, each with
+	// the reason. A route is planned for one class of change, so it declares the
+	// tail that class needs and omits the others BY NAME: nothing is dropped
+	// silently, and a reader sees which outcomes were disclaimed.
+	Omits     []Omit   `json:"omits,omitempty"`
+	Terminal  []string `json:"terminal,omitempty"`
+	Rationale string   `json:"rationale"`
 
 	Path   string `json:"-"`
 	Digest string `json:"-"`
@@ -152,6 +157,12 @@ func Parse(data []byte, m *machine.Machine, options Options) (*Route, error) {
 }
 
 // States lists the route's states in a stable order.
+// Omit is one machine edge a route does not carry, and why.
+type Omit struct {
+	Edge    string `json:"edge"`
+	Because string `json:"because"`
+}
+
 func (r *Route) States() []string {
 	names := make([]string, 0, len(r.Steps))
 	for name := range r.Steps {
@@ -298,15 +309,48 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 	// R5: the route acknowledges exactly the machine's edges among the states it
 	// declares. A route may not invent an edge, and it may not drop one: dropping
 	// an edge is how a route would silently disband a gate.
+	omitted := map[string]bool{}
+	for _, omit := range r.Omits {
+		edge := strings.TrimSpace(omit.Edge)
+		if !strings.Contains(edge, "->") {
+			return refuse("R5: omitted edge %q is not of the form <from>-><to>", omit.Edge)
+		}
+		if strings.TrimSpace(omit.Because) == "" {
+			return refuse("R5: omitted edge %q carries no reason", edge)
+		}
+		parts := strings.SplitN(edge, "->", 2)
+		if _, ok := r.Steps[parts[0]]; !ok {
+			return refuse("R5: omitted edge %q starts at %q, which the route does not declare", edge, parts[0])
+		}
+		if !contains(m.States[parts[0]].Targets(), parts[1]) {
+			return refuse("R5: omitted edge %q is not a machine edge", edge)
+		}
+		if _, ok := r.Steps[parts[1]]; ok {
+			return refuse("R5: edge %q is omitted, but both of its states are declared: an edge between declared states must be acknowledged", edge)
+		}
+		if omitted[edge] {
+			return refuse("R5: edge %q is omitted twice", edge)
+		}
+		omitted[edge] = true
+	}
+	for _, edge := range r.Edges {
+		if omitted[edge] {
+			return refuse("R5: edge %q is both acknowledged and omitted", edge)
+		}
+	}
 	want := map[string]bool{}
 	for _, name := range r.States() {
 		for _, edge := range m.States[name].Next {
 			if _, ok := r.Steps[edge.To]; !ok {
-				// An edge to a state outside the route's scope is still declared by
-				// the machine; the route must acknowledge it, because the runner
-				// would otherwise hold an edge it has no objective for.
-				return refuse("R5: state %q declares an edge to %q, which the route does not declare a step for",
-					name, edge.To)
+				// An edge whose target has no step must be omitted BY NAME, with a
+				// reason. A route is planned for one class of change, so it carries
+				// that class's tail and disclaims the others explicitly; silence is
+				// how a route would silently disband a gate.
+				if !omitted[name+"->"+edge.To] {
+					return refuse("R5: state %q declares an edge to %q, which the route neither declares a step for nor names in omits",
+						name, edge.To)
+				}
+				continue
 			}
 			want[name+"->"+edge.To] = true
 		}
