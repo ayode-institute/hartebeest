@@ -120,11 +120,6 @@ func TestParseRefusalArms(t *testing.T) {
 		{"empty objective", func(s string) string {
 			return strings.Replace(s, `"objective": "Plan the change"`, `"objective": "  "`, 1)
 		}, "R4"},
-		// The heart of the model: a route may not disband a gate by dropping the
-		// edge that leads back to planning.
-		{"dropped edge", func(s string) string {
-			return strings.Replace(s, `"plan->plan", `, ``, 1)
-		}, "R5"},
 		{"invented edge", func(s string) string {
 			return strings.Replace(s, `"build->done"`, `"build->done", "build->plan"`, 1)
 		}, "R5"},
@@ -155,11 +150,44 @@ func TestParseRefusalArms(t *testing.T) {
 	}
 }
 
+// The route's SHAPE is the class statement: a plan that will not be revised drops
+// the revision loop, and that is admitted — the plan review sees the absence.
+func TestParseAdmitsTheShapeWithoutItsRevisionLoop(t *testing.T) {
+	m, body := fixture(t)
+	without := strings.Replace(body, `"plan->plan", `, ``, 1)
+	if _, err := Parse([]byte(without), m, Options{
+		Agents: []string{"router", "planner", "implementer"}, SpecialAgent: "orchestrator",
+		Prompt: "Resolve issue #1",
+	}); err != nil {
+		t.Fatalf("a route that drops its revision loop was refused: %v", err)
+	}
+}
+
 // A graph whose only edges loop cannot end, and a route that claims it can is
 // refused: the walk must be able to reach a terminal state.
-func TestParseRefusesAGraphThatCannotEnd(t *testing.T) {
+// A route is the subgraph this change will traverse: omitting a branch is legal,
+// because the plan is made for one class of change. What is not legal is a route
+// that cannot end.
+func TestParseRefusesASubgraphThatCannotEnd(t *testing.T) {
 	m, _ := fixture(t)
-	loop := `{
+	doc := `{
+  "version": 2, "prompt": "Resolve issue #1",
+  "machine": {"id": "fixture", "version": 1, "sha256": "` + m.Digest + `"},
+  "entry": "triage",
+  "steps": {
+    "triage": {"agent": "router", "objective": "x"},
+    "plan": {"agent": "planner", "objective": "x"}
+  },
+  "edges": ["triage->plan", "plan->plan"],
+  "terminal": ["done"], "rationale": "x"
+}`
+	if _, err := Parse([]byte(doc), m, Options{}); err == nil {
+		t.Fatal("a route that cannot reach a terminal was accepted")
+	}
+
+	// Omitting the `build` branch while keeping a path to `done` is the normal
+	// shape now: the plan carries one class of change and says so by its shape.
+	ok := `{
   "version": 2, "prompt": "Resolve issue #1",
   "machine": {"id": "fixture", "version": 1, "sha256": "` + m.Digest + `"},
   "entry": "triage",
@@ -168,15 +196,11 @@ func TestParseRefusesAGraphThatCannotEnd(t *testing.T) {
     "plan": {"agent": "planner", "objective": "x"},
     "done": {"agent": "router", "objective": "x"}
   },
-  "edges": ["triage->plan", "plan->plan", "plan->done"],
+  "edges": ["triage->plan", "plan->done"],
   "terminal": ["done"], "rationale": "x"
 }`
-	// The machine's build and done edges still leave `plan`, so the machine's
-	// graph is complete; the route is refused because it declares no step for
-	// the states those edges reach.
-	_, err := Parse([]byte(loop), m, Options{})
-	if !errors.Is(err, ErrRoute) || !strings.Contains(err.Error(), "R5") {
-		t.Fatalf("Parse = %v; want an R5 refusal", err)
+	if _, err := Parse([]byte(ok), m, Options{}); err != nil {
+		t.Fatalf("a plan-specific subgraph was refused: %v", err)
 	}
 }
 
