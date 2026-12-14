@@ -54,13 +54,13 @@ func TestSpanCoversInterveningNodesWithoutTheirRequiringIt(t *testing.T) {
 		t.Fatalf("a build..test span was refused: %v", err)
 	}
 
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true}, map[string]bool{}); len(keys) != 1 {
+	if keys := r.NodeLeaseKeys(map[string]bool{"build": true}, map[string]bool{}, "build"); len(keys) != 1 {
 		t.Fatalf("at build: keys = %v, want the span's key", keys)
 	}
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": false}, map[string]bool{}); len(keys) != 1 {
+	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": true}, map[string]bool{}, "test"); len(keys) != 1 {
 		t.Fatalf("inside the span: keys = %v, want the span's key held", keys)
 	}
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": true}, map[string]bool{"test": true}); len(keys) != 0 {
+	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": true}, map[string]bool{"test": true}, "merge"); len(keys) != 0 {
 		t.Fatalf("after test exits: keys = %v, want the span released", keys)
 	}
 }
@@ -107,5 +107,38 @@ func TestAllowListPrefixAdmitsStackKeys(t *testing.T) {
 	}
 	if !allowsKey([]string{"merge:development"}, "merge:development") {
 		t.Fatal("an exact entry was refused")
+	}
+}
+
+// A run takes one lease at its first opening and cannot widen it, so the set is
+// every span the walk can still open — and nothing it has left behind. At a fork
+// both arms are still live; once the walk commits to one arm, the other arm's
+// spans are released, because a sibling route may need them.
+func TestOpenableLeaseKeysShrinksToTheArmTheWalkTakes(t *testing.T) {
+	r := &Route{
+		Edges: []string{"build->left", "build->right", "left->merge", "right->merge"},
+		NodeLeases: []NodeLease{
+			{FromNode: "build", ThroughNode: "left", Leases: []string{"build:global"}},
+			{AtNode: "left", Leases: []string{"stack:sil/x/blue"}},
+			{AtNode: "right", Leases: []string{"stack:sil/y/green"}},
+			{AtNode: "merge", Leases: []string{"merge:development"}},
+		},
+	}
+
+	fork := r.OpenableLeaseKeys(map[string]bool{"build": true}, map[string]bool{}, "build")
+	if len(fork) != 4 {
+		t.Fatalf("at the fork = %v, want all four spans: the walk can still take either arm", fork)
+	}
+
+	right := r.OpenableLeaseKeys(map[string]bool{"build": true, "right": true}, map[string]bool{"build": true}, "right")
+	if len(right) != 2 || right[0] != "stack:sil/y/green" || right[1] != "merge:development" {
+		t.Fatalf("at right = %v, want the right arm and the merge, and nothing from the left arm", right)
+	}
+
+	// Open and openable differ: at `left` the build span is open (its end is
+	// `left` itself), while the merge span is merely openable.
+	open := r.NodeLeaseKeys(map[string]bool{"build": true, "left": true}, map[string]bool{"build": true}, "left")
+	if len(open) != 2 || open[0] != "build:global" || open[1] != "stack:sil/x/blue" {
+		t.Fatalf("at left = %v, want the build span and the left arm", open)
 	}
 }

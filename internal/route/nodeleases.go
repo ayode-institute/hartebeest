@@ -40,16 +40,93 @@ func (n NodeLease) ends() (string, string) {
 	return n.FromNode, n.ThroughNode
 }
 
-// NodeLeaseKeys is the key set a step at one state must hold, given the states the
-// executed walk has entered and exited. The runtime keeps one lease for the run
-// and adjusts its set as spans open and close; a single-id lease stays the
-// contract the gate reads.
-func (r *Route) NodeLeaseKeys(entered, exited map[string]bool) []string {
+// spanOpen reports whether the span is live at state now: it has been entered,
+// its end has not been exited, and the walk can still reach that end. A span whose
+// end the walk can no longer reach has been diverged from and is closed — carrying
+// its key to the end of the run would hold exclusivity for a check that will never
+// happen.
+func (r *Route) spanOpen(span NodeLease, entered, exited map[string]bool, now string) bool {
+	from, through := span.ends()
+	if exited[through] || !entered[from] {
+		return false
+	}
+	return r.reaches(now, through)
+}
+
+// spanOpenable reports whether the span can still open in this walk: either it is
+// open now, or its start is still reachable.
+func (r *Route) spanOpenable(span NodeLease, entered, exited map[string]bool, now string) bool {
+	from, through := span.ends()
+	if exited[through] {
+		return false
+	}
+	if entered[from] {
+		return r.reaches(now, through)
+	}
+	return r.reaches(now, from)
+}
+
+// NodeLeaseKeys is the key set a step at state now must hold: the spans that are
+// open there. The runtime keeps one lease for the run and derives each step's keys
+// from this schedule.
+func (r *Route) NodeLeaseKeys(entered, exited map[string]bool, now string) []string {
 	seen := map[string]bool{}
 	var keys []string
 	for _, span := range r.NodeLeases {
-		from, through := span.ends()
-		if !entered[from] || exited[through] {
+		if !r.spanOpen(span, entered, exited, now) {
+			continue
+		}
+		for _, key := range span.Leases {
+			key = strings.TrimSpace(key)
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// reaches reports whether target is reachable from start along the route's own
+// edges.
+func (r *Route) reaches(start, target string) bool {
+	if start == target {
+		return true
+	}
+	seen := map[string]bool{}
+	queue := []string{start}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if seen[current] {
+			continue
+		}
+		seen[current] = true
+		for _, edge := range r.Edges {
+			parts := strings.SplitN(edge, "->", 2)
+			if len(parts) != 2 || parts[0] != current {
+				continue
+			}
+			if parts[1] == target {
+				return true
+			}
+			queue = append(queue, parts[1])
+		}
+	}
+	return false
+}
+
+// OpenableLeaseKeys is the set a run must hold when it takes its one lease at
+// state now: the keys of every span that is open there or can still open later in
+// this walk. A lease cannot be widened once taken and a key a later span needs
+// cannot be handed back and re-taken, so the set is the maximum the walk can still
+// require — and nothing it has already left behind.
+func (r *Route) OpenableLeaseKeys(entered, exited map[string]bool, now string) []string {
+	seen := map[string]bool{}
+	var keys []string
+	for _, span := range r.NodeLeases {
+		if !r.spanOpenable(span, entered, exited, now) {
 			continue
 		}
 		for _, key := range span.Leases {
@@ -86,33 +163,6 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 	for _, name := range r.States() {
 		declared[name] = true
 	}
-	// reachable reports whether from can reach through along the route's own edges.
-	reachable := func(from, through string) bool {
-		if from == through {
-			return true
-		}
-		seen := map[string]bool{}
-		queue := []string{from}
-		for len(queue) > 0 {
-			current := queue[0]
-			queue = queue[1:]
-			if seen[current] {
-				continue
-			}
-			seen[current] = true
-			for _, edge := range r.Edges {
-				parts := strings.SplitN(edge, "->", 2)
-				if len(parts) != 2 || parts[0] != current {
-					continue
-				}
-				if parts[1] == through {
-					return true
-				}
-				queue = append(queue, parts[1])
-			}
-		}
-		return false
-	}
 	type spanKeys struct {
 		from, through string
 		key           string
@@ -135,7 +185,7 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		if m.States[from].Agents == nil {
 			return refuse("R14: span starts at %q, which the machine does not declare", from)
 		}
-		if !reachable(from, through) {
+		if !r.reaches(from, through) {
 			return refuse("R14: span %s..%s can never open: %q does not reach %q along the route's edges", from, through, from, through)
 		}
 		if len(span.Leases) == 0 {

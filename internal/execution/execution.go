@@ -559,17 +559,23 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		stepEnv = append(stepEnv, leaseEnvironment(planning.SassabyRoot)...)
 		stepEnv = append(stepEnv, attributionEnvironment(issueRef, planning.RunID)...)
 		// In span mode the step's keys are whatever spans are open here, and the run
-		// holds one lease over the union of every span it can open (a lease cannot be
-		// widened once taken). Legacy routes still declare per-step locks.
+		// holds ONE lease, taken when the first span opens. It cannot be widened once
+		// taken and a key a later span needs cannot be handed back, so the set is the
+		// spans this walk can still open and it is held to the end of the walk. Before
+		// the first span opens the run holds nothing at all — a merge lease held
+		// through triage is exclusivity a sibling route could be using.
+		// Legacy routes still declare per-step locks.
 		spanMode := len(accepted.NodeLeases) > 0
 		stepKeys := step.Locks
 		ensureKeys := step.Locks
+		purpose := "route segment " + current
 		if spanMode {
 			schedule.advance(current)
-			stepKeys = accepted.NodeLeaseKeys(schedule.entered, schedule.exited)
-			ensureKeys = schedule.union
+			stepKeys = accepted.NodeLeaseKeys(schedule.entered, schedule.exited, current)
+			ensureKeys = schedule.acquisition(accepted, current, stepKeys)
+			purpose = "route lease, first span open at " + current
 		}
-		if len(stepKeys) > 0 || (spanMode && len(ensureKeys) > 0) {
+		if len(ensureKeys) > 0 {
 			if holder == nil {
 				client := options.LeaseClient
 				if client == nil {
@@ -591,14 +597,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
 			}
 			if spanMode && len(schedule.held) > 0 {
-				// Release the spans that have closed. Holding a key the run no longer
-				// needs takes exclusivity a sibling route could be using.
-				stale := subtract(schedule.held, stepKeys)
+				// Hand back the spans this walk can no longer open. Shrinking keeps the
+				// keys still held (a release-and-re-acquire would race a sibling for the
+				// keys the run still needs), and the keep set is the openable set rather
+				// than the open set, so a key a later span needs is never dropped.
+				stale := subtract(schedule.held, ensureKeys)
 				if len(stale) > 0 {
 					if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
 						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
 					}
-					schedule.held = stepKeys
 				}
 			}
 			leaseID, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
@@ -606,13 +613,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				Subject:  issueRef,
 				Run:      planning.RunID,
 				Instance: id,
-			}, "route segment "+current)
+			}, purpose)
 			if leaseErr != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
 			if spanMode {
-				schedule.held = stepKeys
+				schedule.held = ensureKeys
 			}
 			if entryErr := journal.Append(Entry{
 				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
