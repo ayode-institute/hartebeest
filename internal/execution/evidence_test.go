@@ -9,6 +9,7 @@ package execution
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,5 +39,35 @@ func TestTheReplyEnvelopeIgnoresAnExtraField(t *testing.T) {
 	if _, _, err := parseEvidence([]byte(`{"version":1,"step":"plan-reviewed-10","evidence":[]}`),
 		"plan-reviewed-10", []string{"plan-review.verdict"}, directory); err == nil {
 		t.Fatal("a reply missing its required evidence was accepted")
+	}
+}
+
+// The envelope names the evidence; the artifact makes the claim. #8426's merge
+// answered with an artifact that said `stage: draft`, `status:
+// refused_pending_lease_release` and `mergeCommit: null` — a refusal — and the
+// step was recorded complete because only the envelope was checked for a draft
+// marker. A draft artifact can never satisfy an exit gate.
+func TestADraftArtifactCannotSatisfyAnExitGate(t *testing.T) {
+	directory := t.TempDir()
+	artifact := filepath.Join(directory, "development.merged")
+	draft := `{"stage":"draft","class":"instruction","status":"refused_pending_lease_release","mergeCommit":null}`
+	if err := os.WriteFile(artifact, []byte(draft), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envelope := `{"version":1,"step":"merged-2","evidence":[{"name":"development.merged","artifact":"` + artifact + `"}]}`
+	_, _, err := parseEvidence([]byte(envelope), "merged-2", []string{"development.merged"}, directory)
+	if err == nil {
+		t.Fatal("a draft artifact satisfied the exit gate")
+	}
+	if !strings.Contains(err.Error(), "stage=draft") {
+		t.Fatalf("the refusal does not name the draft marker: %v", err)
+	}
+
+	// The same artifact, finished, is accepted: the marker is the only block.
+	if err := os.WriteFile(artifact, []byte(`{"stage":"final","class":"instruction","status":"merged","mergeCommit":"abc123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := parseEvidence([]byte(envelope), "merged-2", []string{"development.merged"}, directory); err != nil {
+		t.Fatalf("a finished artifact was refused: %v", err)
 	}
 }

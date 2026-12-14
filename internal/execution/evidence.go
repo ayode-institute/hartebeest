@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 )
 
 // maxEvidenceBytes bounds one step's evidence object.
@@ -95,6 +96,19 @@ func parseEvidence(object []byte, stepID string, exit []string, target string, r
 		digest, size, err := fileDigest(resolved)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: step %s evidence %q: %v", ErrExecution, stepID, name, err)
+		}
+		// The draft marker is refused on the ARTIFACT, not only on the envelope.
+		// A step that answers "merged" while its evidence file says `stage: draft`
+		// and `mergeCommit: null` is a refusal wearing the shape of a result: the
+		// #8426 merge was refused (P1: the reviewed head had moved) and the route
+		// still counted the step complete and advanced to `published`. The
+		// envelope carries names; the artifact carries the claim.
+		body, err := os.ReadFile(resolved)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: step %s evidence %q: %v", ErrExecution, stepID, name, err)
+		}
+		if err := refuseDraft(body); err != nil {
+			return nil, nil, fmt.Errorf("step %s evidence %q: %w", stepID, name, err)
 		}
 		records = append(records, EvidenceRecord{Name: name, Artifact: resolved, SHA256: digest, Bytes: size})
 	}

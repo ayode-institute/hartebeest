@@ -205,7 +205,7 @@ func refuseDraft(object []byte) error {
 		return nil
 	}
 	if strings.EqualFold(strings.TrimSpace(probe.Stage), "draft") {
-		return fmt.Errorf("the reply declares stage=draft, which is progress rather than this step's evidence; finish the artifact and answer again")
+		return fmt.Errorf("the answer declares stage=draft, which is progress rather than this step's evidence; finish the artifact and answer again")
 	}
 	return nil
 }
