@@ -310,15 +310,24 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 	command.Env = mergeEnvironment(os.Environ(), options.Env)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var log io.WriteCloser
+	// The child's stderr is kept in a bounded tail as well as written to the log,
+	// so a refusal can say what the child said instead of only its exit status.
+	// The operator's ruling on process.go is exactly this: a failure reports the
+	// child's captured stderr and exit status before teardown. Without it a launch
+	// refusal is one line — "exited before ready: exit status 1" — and the cause
+	// takes strace and by-hand runs to find (it did, twice, on 2026-12-14).
+	stderrTail := &tailBuffer{limit: 4096}
 	if options.LogPath != "" {
 		file, err := os.OpenFile(options.LogPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return nil, fmt.Errorf("%w: launch log: %v", ErrLaunch, err)
 		}
 		log = file
-		command.Stdout, command.Stderr = file, file
+		command.Stdout = file
+		command.Stderr = io.MultiWriter(file, stderrTail)
 	} else {
-		command.Stdout, command.Stderr = io.Discard, io.Discard
+		command.Stdout = io.Discard
+		command.Stderr = stderrTail
 	}
 	if err := command.Start(); err != nil {
 		if log != nil {
@@ -351,15 +360,15 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 			session.done <- err // keep the result observable to stop()
 			session.stop(0)
 			if err == nil {
-				return nil, fmt.Errorf("%w: klipspringer exited before it wrote a ready file", ErrLaunch)
+				return nil, fmt.Errorf("%w: klipspringer exited before it wrote a ready file%s", ErrLaunch, stderrTail.suffix())
 			}
-			return nil, fmt.Errorf("%w: klipspringer exited before ready: %v", ErrLaunch, err)
+			return nil, fmt.Errorf("%w: klipspringer exited before ready: %v%s", ErrLaunch, err, stderrTail.suffix())
 		case <-ctx.Done():
 			return stop(ctx.Err())
 		default:
 		}
 		if time.Now().After(deadline) {
-			return stop(fmt.Errorf("%w: no ready file within %s", ErrLaunch, timeout))
+			return stop(fmt.Errorf("%w: no ready file within %s%s", ErrLaunch, timeout, stderrTail.suffix()))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

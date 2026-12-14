@@ -245,7 +245,7 @@ func TestLaunchRefusesAnExitedChild(t *testing.T) {
 		t.Skip("the fixture is a POSIX shell script")
 	}
 	directory := t.TempDir()
-	options := fixtureOptions(directory, writeScript(t, "exit 3\n"))
+	options := fixtureOptions(directory, writeScript(t, "echo 'the child said why' >&2\nexit 3\n"))
 	options.ReadyTimeout = 2 * time.Second
 	envelope, err := Encode(options)
 	if err != nil {
@@ -255,8 +255,14 @@ func TestLaunchRefusesAnExitedChild(t *testing.T) {
 	if err := os.WriteFile(envelopePath, envelope, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Launch(context.Background(), options, envelopePath); err == nil {
+	_, err = Launch(context.Background(), options, envelopePath)
+	if err == nil {
 		t.Fatal("a launch whose child exited before ready was accepted")
+	}
+	// The refusal must carry what the child said, not only its exit status: the
+	// operator's ruling on process.go, applied here.
+	if !strings.Contains(err.Error(), "stderr:") || !strings.Contains(err.Error(), "the child said why") {
+		t.Fatalf("the refusal does not carry the child's stderr: %v", err)
 	}
 }
 
