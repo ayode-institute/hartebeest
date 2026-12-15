@@ -264,10 +264,10 @@ func renderArtifactContract(builder *strings.Builder, state machine.State) {
 			}
 			values := []string{}
 			if len(guard.Equals) > 0 {
-				values = append(values, unquote(string(guard.Equals)))
+				values = append(values, strings.TrimSpace(string(guard.Equals)))
 			}
 			for _, value := range guard.In {
-				values = append(values, unquote(string(value)))
+				values = append(values, strings.TrimSpace(string(value)))
 			}
 			for _, value := range values {
 				item.values = append(item.values, value)
@@ -298,11 +298,27 @@ func renderArtifactContract(builder *strings.Builder, state machine.State) {
 				builder.WriteString(", ")
 			}
 			targets := strings.Join(item.targets[value], ", ")
-			fmt.Fprintf(builder, "`%q` → %s", value, targets)
+			// The value is the guard's RAW JSON: a boolean renders as `true`,
+			// a string keeps its quotes. The declared type is named so a model
+			// cannot copy a quoted boolean into the artifact (issue #8426's
+			// api-checked step wrote "true" for a boolean guard).
+			if kind := declaredType(state, parts[0], item.path); kind != "" {
+				fmt.Fprintf(builder, "`%s` (%s) → %s", value, kind, targets)
+				continue
+			}
+			fmt.Fprintf(builder, "`%s` → %s", value, targets)
 		}
 		builder.WriteString("\n")
 	}
 	builder.WriteString("\n")
+}
+
+// declaredType is the machine's declared JSON type for one artifact field.
+func declaredType(state machine.State, artifact, field string) string {
+	if contract, ok := state.Evidence[artifact]; ok {
+		return contract[field]
+	}
+	return ""
 }
 
 func unquote(raw string) string {

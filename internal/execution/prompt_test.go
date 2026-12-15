@@ -120,3 +120,32 @@ func TestStepPromptRendersTheFrozenSelection(t *testing.T) {
 		}
 	}
 }
+
+// A guard's value is RAW JSON: a boolean guard must render `true`, never
+// `"true"`. #8426's api-checked agent copied the quoted form into its evidence
+// and the route stopped on the declared boolean shape.
+func TestPromptRendersBooleanGuardsUnquoted(t *testing.T) {
+	state := machine.State{
+		Agents:   []string{"agent-delivery"},
+		Exit:     []string{"api-check.passed"},
+		Evidence: map[string]map[string]string{"api-check.passed": {"passed": "boolean", "waived": "boolean"}},
+		Next: []machine.Edge{
+			{To: "infra-checked-blue", When: []machine.Guard{{Evidence: "api-check.passed", Field: "passed", Equals: json.RawMessage(`true`)}}},
+			{To: "disposition", When: []machine.Guard{{Evidence: "api-check.passed", Field: "passed", Equals: json.RawMessage(`false`)}}},
+		},
+	}
+	document := &machine.Machine{States: map[string]machine.State{
+		"api-checked":        state,
+		"infra-checked-blue": {Agents: []string{"agent-delivery"}},
+		"disposition":        {Agents: []string{"dispatcher"}},
+	}}
+	prompt := string(stepPrompt("api-checked-1", "api-checked",
+		route.Step{Agent: "agent-delivery", Objective: "run the BVT"}, state, document,
+		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+	if !strings.Contains(prompt, "`true` (boolean)") || !strings.Contains(prompt, "`false` (boolean)") {
+		t.Fatalf("the boolean guard values are not rendered as booleans:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "`\"true\"`") {
+		t.Fatal("the boolean guard rendered as a quoted string")
+	}
+}
