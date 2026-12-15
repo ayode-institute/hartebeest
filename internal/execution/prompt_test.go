@@ -100,3 +100,23 @@ func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
 		t.Fatalf("the prompt hides an open gate:\n%s", fresh)
 	}
 }
+
+// A step with a frozen selection is told exactly what to run and what its
+// evidence must cite; the step does not choose the selection.
+func TestStepPromptRendersTheFrozenSelection(t *testing.T) {
+	state := machine.State{Agents: []string{"agent-delivery"}, Exit: []string{"api-check.json"}, Next: []machine.Edge{{To: "done"}}}
+	document := &machine.Machine{States: map[string]machine.State{"api-checked": state, "done": {Agents: []string{"agent-delivery"}}}}
+	spec := &route.StepSpec{
+		Kind: route.StepSpecKind, Suites: []string{"10-things.yaml"}, Scenarios: []string{"10-things.yaml#things list"},
+		DerivedFrom: route.StepSpecDerivedFrom{Routes: []string{"GET /v2/things"}},
+	}
+	spec.Digest = route.StepSpecDigest(spec)
+	prompt := string(stepPrompt("api-checked-1", "api-checked",
+		route.Step{Agent: "agent-delivery", Objective: "run the surface", Spec: spec}, state, document,
+		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+	for _, want := range []string{"Frozen api-check selection", spec.Digest, "10-things.yaml", "10-things.yaml#things list", "selectionDigest"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the step prompt does not carry %q", want)
+		}
+	}
+}

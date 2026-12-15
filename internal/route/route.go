@@ -61,6 +61,10 @@ type Step struct {
 	// steps declare the same set or a subset, because a lease is taken once for
 	// the segment and the same id is handed to every step in it.
 	Locks []string `json:"locks,omitempty"`
+	// Spec freezes the api-check selection this step executes (issue #8474).
+	// The selector derives the proposal; the planner may widen it; R12 freezes
+	// the result and the execution proves the same digest ran.
+	Spec *StepSpec `json:"spec,omitempty"`
 }
 
 // Route is one planned walk from the machine's start state to a terminal state.
@@ -104,6 +108,10 @@ type Options struct {
 	// step that declares servers is refused when this is empty, because an
 	// unchecked declaration is not a permission.
 	MCP map[string][]string
+	// Surface is the harness's request fact for a selection-freezing route: the
+	// corpus the frozen selection must exist inside, and the selector's proposal
+	// the plan may widen but never narrow (issue #8474).
+	Surface *SurfaceManifest
 }
 
 func refuse(format string, args ...any) error {
@@ -279,6 +287,13 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 					name, server, step.Agent, render(permitted))
 			}
 		}
+	}
+	// R12: a step that freezes an api-check selection names a real corpus
+	// identity, lists no suite that selects nothing, asserts the corpus only
+	// when it escalated, carries the selector's digest, and widens rather than
+	// narrows the proposal.
+	if err := validateStepSpecs(r.Steps, options); err != nil {
+		return err
 	}
 	// R5: a route is the SUBGRAPH this change will traverse, not the whole reachable
 	// graph. The machine says which transitions are possible; the plan says which
