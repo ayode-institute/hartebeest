@@ -781,6 +781,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			// its reply instead of the route stopping at routing with the work done.
 			err = validateEvidenceShape(id, state.Evidence, records)
 		}
+		if err == nil && step.Spec != nil {
+			// A frozen api-check selection is a promise about what RAN. The
+			// evidence must cite the same digest and scenario set, or the step
+			// cannot claim it executed the plan's selection.
+			err = validateSurfaceEvidence(id, step.Spec, records)
+		}
 		if err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
@@ -1118,7 +1124,11 @@ func loadPlan(runDir, routePath string, planning planningRecord) (*config.Config
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
-	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt), MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted()})
+	surface, err := frozenSurface(runDir, data)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	accepted, err := route.Load(routePath, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: configuration.RoutePlannerAgent(), Prompt: string(prompt), MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted(), Surface: surface})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
@@ -1187,4 +1197,27 @@ func frozenPath(runDir, name string) string {
 		}
 	}
 	return filepath.Join(runDir, name)
+}
+
+// frozenSurface loads the plan's frozen surface manifest, when it recorded one.
+// The digest is checked against the run's input record before the bytes are
+// trusted, so a manifest edited after planning cannot widen or narrow what the
+// route is validated against.
+func frozenSurface(runDir string, data manifest) (*route.SurfaceManifest, error) {
+	for _, input := range data.Inputs {
+		if input.Name != "surface-manifest.json" {
+			continue
+		}
+		path := filepath.Join(runDir, inputPath(input))
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: surface manifest: %v", ErrExecution, err)
+		}
+		sum := sha256.Sum256(body)
+		if hex.EncodeToString(sum[:]) != input.SHA256 {
+			return nil, fmt.Errorf("%w: surface manifest no longer matches its recorded digest", ErrExecution)
+		}
+		return route.LoadSurfaceManifest(path)
+	}
+	return nil, nil
 }

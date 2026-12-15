@@ -67,7 +67,7 @@ type ReplySource = reply.Source
 func ExtractObject(data []byte) ([]byte, error) { return reply.ExtractObject(data) }
 
 var (
-	rulePattern  = regexp.MustCompile(`\bR[1-9]\b`)
+	rulePattern  = regexp.MustCompile(`\bR[0-9]{1,2}\b`)
 	stepPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`step "([^"]+)"`),
 		regexp.MustCompile(`state "([^"]+)"`),
@@ -101,6 +101,10 @@ type Options struct {
 	Prompt   string
 	Context  string
 	Report   string
+	// Surface is the harness's request fact for a selection-freezing route
+	// (issue #8474): the corpus a step's frozen selection must exist inside,
+	// and the selector's proposal the plan may widen but never narrow.
+	Surface *route.SurfaceManifest
 
 	Klipspringer string
 	OpenCode     string
@@ -297,6 +301,15 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.Surface != nil {
+		encoded, marshalErr := json.Marshal(options.Surface)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("%w: surface manifest: %v", ErrPlanner, marshalErr)
+		}
+		if _, err := record("surface-manifest.json", append(encoded, '\n')); err != nil {
+			return nil, err
+		}
+	}
 	if _, err = record("planner.packet.json", packetBytes); err != nil {
 		return nil, err
 	}
@@ -403,7 +416,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if reason, refused := plannerRefusal(object); refused {
 		return refusal(directory, paths, "planner-refused", "", "", reason, replyInput, now)
 	}
-	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted()})
+	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted(), Surface: options.Surface})
 	if err != nil {
 		rule, step := refusalLocation(err.Error())
 		return refusal(directory, paths, "route-refused", rule, step, err.Error(), replyInput, now)
@@ -769,6 +782,8 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("  \"edges\": [\"<from>-><to>\"],\n")
 	builder.WriteString("  \"terminal\": [\"<terminal states the walk may end in>\"],\n  \"nodeLeases\": [{\"fromNode\": \"<state>\", \"throughNode\": \"<state>\", \"leases\": [\"<key>\"]}],\n")
 	builder.WriteString("  \"rationale\": \"<one short paragraph>\"\n}\n```\n\n")
+	builder.WriteString("A step that runs api-check may carry the selection it must execute, exactly as the selector returned it:\n\n")
+	builder.WriteString("```json\n\"<state>\": {\"agent\": \"<admitted agent>\", \"objective\": \"...\", \"mcp\": [\"api-check\"],\n  \"spec\": {\"kind\": \"api-check-selection\", \"suites\": [\"<suite file>\"], \"scenarios\": [\"<suite file>#<scenario name>\"],\n           \"derivedFrom\": {\"routes\": [\"<METHOD /path>\"], \"stacks\": [\"<stack>\"]},\n           \"escalation\": {\"to\": \"corpus\", \"reason\": \"<why>\"},\n           \"digest\": \"<the sha256 the selector printed for exactly this object>\"}}\n```\n\n")
 	fmt.Fprintf(&builder, "The machine is %q version %d with digest %s; the route's machine member must equal it exactly.\n\n", document.ID, document.Version, document.Digest)
 	builder.WriteString("Rules, all enforced:\n")
 	builder.WriteString("- R1: version is 2 and no member outside the schema appears. A list of steps is no longer a route.\n")
@@ -780,6 +795,7 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
 	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n")
 	builder.WriteString("- R10: a step's mcp list names only servers its agent may declare; the configuration defines them, and a step may not invent or repeat one.\n")
+	builder.WriteString("- R12 (issue #8474): a step's `spec` freezes an api-check selection and is checked against the request's surface corpus. Every suite and scenario in it must exist in that corpus, every scenario is `<suite file>#<scenario name>` from a suite the selection lists, and a listed suite must select at least one scenario. `escalation.to` may only be `corpus`, and then the selection must equal the corpus exactly. `digest` must be the sha256 the selector printed for exactly this object. The selection must contain every suite and scenario of the request's PROPOSAL: widen, never narrow. A step with a spec must declare the api-check server. Include a spec only when the request carries a proposal; never invent one.\n")
 	builder.WriteString("- R11: leases are declared as SPANS, not per step: `nodeLeases`: [{\"fromNode\": \"<state>\", \"throughNode\": \"<state>\", \"leases\": [\"<key>\"]}] or [{\"atNode\": \"<state>\", \"leases\": [\"<key>\"]}]. The keys are held from the entry of fromNode until the exit of throughNode. Every key must be in the opening agent allowed set, and a span that can never open is refused.\n\n")
 	builder.WriteString("Answer with exactly one JSON object and nothing else: no prose, no code fence, no second object.\n\n")
 	builder.WriteString("If no legal route exists for the prompt, refuse instead and return exactly:\n\n")

@@ -66,7 +66,8 @@ usage:
             --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR [--registry-root DIR]
             [--storage-root DIR] (absolute; the fleet uses ~/eland)
             --planning-issue PROJECT#N (the issue whose leaf receives the planner's logs)
-            --prompt TEXT [--context PATH] [--klipspringer PATH] [--opencode PATH]
+            --prompt TEXT [--context PATH] [--surface-manifest PATH]
+            [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
             [--report PATH]
   hartebeest run --route PATH              execute an accepted route, one instance per step,
@@ -456,6 +457,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	planningIssue := set.String("planning-issue", "", "the issue whose leaf receives the planner's agent log: owner/repository#number (required)")
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
 	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
+	surfaceManifest := set.String("surface-manifest", "", "the harness's surface corpus and selector proposal; frozen into the plan for R12 (issue #8474)")
 	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
 	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
@@ -495,6 +497,14 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
 		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
 	}
+	var surface *route.SurfaceManifest
+	if strings.TrimSpace(*surfaceManifest) != "" {
+		loaded, loadErr := route.LoadSurfaceManifest(*surfaceManifest)
+		if loadErr != nil {
+			return loadErr
+		}
+		surface = loaded
+	}
 	contextText := ""
 	if strings.TrimSpace(*contextPath) != "" {
 		data, err := os.ReadFile(*contextPath)
@@ -529,7 +539,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
 		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, StorageRoot: *storageRoot,
 		RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
-		Prompt: *prompt, Context: contextText,
+		Prompt: *prompt, Context: contextText, Surface: surface,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		TmpRoot: tmpRoot, ChildEnvironment: childEnv,

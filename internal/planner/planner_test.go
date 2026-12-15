@@ -392,3 +392,20 @@ func TestPromptDeclaresSpansAndASubgraph(t *testing.T) {
 		t.Fatal("R5 still demands every machine edge among the declared states")
 	}
 }
+
+// A frozen api-check selection is a member the model may write, so the prompt
+// must show it; R12 is the rule it is held to, and the refusal locator must
+// understand a two-digit rule name.
+func TestPromptShowsTheSelectionFreezeAndR12(t *testing.T) {
+	document := &machine.Machine{ID: "fixture", Version: 1}
+	body := string(composePrompt("Resolve issue #1", request.Data{}, []byte("{}"), []byte("{}"), document, nil, nil))
+	if !strings.Contains(body, `"spec"`) || !strings.Contains(body, "api-check-selection") {
+		t.Fatal("the route skeleton does not show the frozen api-check selection")
+	}
+	if !strings.Contains(body, "R12 (issue #8474)") {
+		t.Fatal("the prompt does not state R12")
+	}
+	if rule, _ := refusalLocation(`machine refused: R12: state "api-checked" freezes selection kind "bvt"`); rule != "R12" {
+		t.Fatalf("a two-digit rule was not located: %q", rule)
+	}
+}

@@ -45,6 +45,9 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 		builder.WriteString(facts)
 		builder.WriteString("\n\n")
 	}
+	if step.Spec != nil {
+		renderFrozenSelection(&builder, step.Spec)
+	}
 	if brief != nil {
 		renderBrief(&builder, brief)
 	}
@@ -308,4 +311,20 @@ func unquote(raw string) string {
 		return strings.Trim(raw, `"`)
 	}
 	return value
+}
+
+// renderFrozenSelection states the api-check selection this step must execute
+// exactly (issue #8474). The plan froze it; the step does not choose, widen or
+// narrow it, and the evidence must cite the same digest.
+func renderFrozenSelection(builder *strings.Builder, spec *route.StepSpec) {
+	builder.WriteString("## Frozen api-check selection\n\n")
+	fmt.Fprintf(builder, "This step executes exactly the selection below; it is frozen into the accepted route (digest %s).\n\n", spec.Digest)
+	fmt.Fprintf(builder, "- suites: %s\n", strings.Join(spec.Suites, ", "))
+	fmt.Fprintf(builder, "- scenarios: %s\n", strings.Join(spec.Scenarios, ", "))
+	if spec.Escalation != nil {
+		fmt.Fprintf(builder, "- escalation: %s (%s)\n", spec.Escalation.To, spec.Escalation.Reason)
+	}
+	builder.WriteString("\nRun exactly these scenarios. A run that adds or drops one fails this step's gate: the exit evidence must record `selectionDigest` ")
+	builder.WriteString(spec.Digest)
+	builder.WriteString(" and the same scenario identities. Changing the selection is a repin with a reason, never a judgement inside this step.\n\n")
 }
