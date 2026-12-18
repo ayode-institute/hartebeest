@@ -76,10 +76,12 @@ usage:
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
+            [--depends-on REF] [--wake-when completed|abandoned]
   hartebeest resume --run DIR              continue a run at its first incomplete step,
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
+            [--depends-on REF] [--wake-when completed|abandoned]
   hartebeest status --run DIR              print a run's route and journal
             [--storage-root DIR]             (reconcile the issue leaf's @state rows)
   hartebeest env --run DIR --step STEP      print the effective child environment for a step
@@ -620,6 +622,10 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		"authorized actor for an abandoned terminal (human:<identity> or policy:<name>)")
 	abandonReason := set.String("abandon-reason", "", "the authorized reason for an abandoned terminal")
 	decidedAt := set.String("decided-at", "", "RFC3339 decision time for an abandoned terminal (defaults to now)")
+	dependsOn := set.String("depends-on", "",
+		"another issue or route this launch waits for (owner/repository#number or an absolute run/route path)")
+	wakeWhen := set.String("wake-when", "",
+		"the terminal state the dependency must reach: completed (default) or abandoned")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -642,6 +648,9 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
 		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
+	}
+	if _, _, err := execution.ValidateDependency(*dependsOn, *wakeWhen); err != nil {
+		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
@@ -675,6 +684,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
 		AbandonedBy: *abandonedBy, AbandonReason: *abandonReason, DecidedAt: *decidedAt,
+		DependsOn: *dependsOn, WakeWhen: *wakeWhen,
 		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 		HookProgram: *hookProgram, HookTimeout: *hookTimeout,
 	}

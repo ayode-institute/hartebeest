@@ -105,6 +105,13 @@ type Options struct {
 	AbandonReason string
 	DecidedAt     string
 
+	// DependsOn names another issue or route this launch waits for, and WakeWhen
+	// is the terminal state that wakes it (completed by default). When the
+	// dependency has not reached it, the writer records waiting-for-dependency
+	// with the recorded attributes and parks the run instead of starting a step.
+	DependsOn string
+	WakeWhen  string
+
 	// HookProgram, when set, is run after every routed transition with the
 	// transition envelope on stdin. It is a side effect: a failure is recorded
 	// and reported, never fatal, and the transition it announces has already been
@@ -303,6 +310,12 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// counts an attempt, and a resumed visit mints or adopts its own.
 			// Refusing the row made every leased route unresumable (#8123:
 			// "journal entry 62 has outcome \"lease\"").
+			continue
+		case "dependency-wait":
+			// A declared dependency was not satisfied when the run was launched.
+			// The wait is not a visit: the walk never entered the state, so a
+			// resume after the dependency completes starts where this run left
+			// off and the wait spends none of the state's budget.
 			continue
 		case "lease-release":
 			// The writer recorded the lease it gave back on the way out. Like the
@@ -535,6 +548,18 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// does not hold is filled in before the walk continues. A registry that
 	// cannot be written is logged, never a reason to refuse the local record.
 	reconcileState(planning, runDir, journal.Entries(), machineDocument, now)
+	// A declared dependency is checked at launch, before any visit. A wait is
+	// recorded as its own canonical state and journal outcome; it is not a stop
+	// and it spends none of the entry state's budget.
+	if options.DependsOn != "" {
+		reason, held, holdErr := holdForDependency(planning, options, journal, runDir, now)
+		if holdErr != nil {
+			return outcome, holdErr
+		}
+		if held {
+			return outcome, fmt.Errorf("%w: %s", ErrExecution, reason)
+		}
+	}
 	workflowGate, workflowGateResult, workflowFinding := "", "", ""
 	for current != "" {
 		if ctx.Err() != nil {

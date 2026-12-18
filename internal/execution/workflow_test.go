@@ -25,7 +25,8 @@ func workflowPlanning(t *testing.T) planningRecord {
 func TestWorkflowRecordRoundTripsEveryCanonicalState(t *testing.T) {
 	states := []string{
 		WorkflowQueued, WorkflowActive, WorkflowWaitingForLease,
-		WorkflowNeedsHuman, WorkflowFailed, WorkflowCompleted, WorkflowAbandoned,
+		WorkflowWaitingForDependency, WorkflowNeedsHuman, WorkflowFailed,
+		WorkflowCompleted, WorkflowAbandoned,
 	}
 	for _, state := range states {
 		t.Run(state, func(t *testing.T) {
@@ -37,6 +38,12 @@ func TestWorkflowRecordRoundTripsEveryCanonicalState(t *testing.T) {
 					DecidedAt: "2026-12-18T20:00:00Z",
 				}
 			}
+			if state == WorkflowWaitingForDependency {
+				attrs = WorkflowAttrs{
+					DependsOn: "owner/dependency#7", WakeWhen: WorkflowCompleted,
+					ParkedAt: "2026-12-18T20:00:00Z",
+				}
+			}
 			if err := writeWorkflowRecord(planning, "step-1", "inst-1", state, attrs, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -46,6 +53,11 @@ func TestWorkflowRecordRoundTripsEveryCanonicalState(t *testing.T) {
 			}
 			if record == nil || record.State != state || record.Step != "step-1" || record.Instance != "inst-1" {
 				t.Fatalf("record = %+v, want %s", record, state)
+			}
+			if state == WorkflowWaitingForDependency {
+				if record.DependsOn != attrs.DependsOn || record.WakeWhen != attrs.WakeWhen || record.ParkedAt != attrs.ParkedAt {
+					t.Fatalf("dependency attributes = %+v", record)
+				}
 			}
 		})
 	}
@@ -110,9 +122,12 @@ func TestAbandonedRequiresAnAuthorizedActor(t *testing.T) {
 func TestWorkflowTransitionTable(t *testing.T) {
 	legal := [][2]string{
 		{WorkflowQueued, WorkflowActive}, {WorkflowQueued, WorkflowFailed}, {WorkflowQueued, WorkflowAbandoned},
-		{WorkflowActive, WorkflowWaitingForLease}, {WorkflowActive, WorkflowNeedsHuman},
+		{WorkflowActive, WorkflowWaitingForLease}, {WorkflowActive, WorkflowWaitingForDependency},
+		{WorkflowActive, WorkflowNeedsHuman},
 		{WorkflowActive, WorkflowFailed}, {WorkflowActive, WorkflowCompleted}, {WorkflowActive, WorkflowAbandoned},
 		{WorkflowWaitingForLease, WorkflowActive}, {WorkflowWaitingForLease, WorkflowFailed}, {WorkflowWaitingForLease, WorkflowNeedsHuman},
+		{WorkflowWaitingForDependency, WorkflowQueued}, {WorkflowWaitingForDependency, WorkflowActive},
+		{WorkflowWaitingForDependency, WorkflowNeedsHuman}, {WorkflowWaitingForDependency, WorkflowFailed},
 		{WorkflowFailed, WorkflowQueued}, {WorkflowFailed, WorkflowActive}, {WorkflowFailed, WorkflowNeedsHuman},
 		{WorkflowNeedsHuman, WorkflowActive}, {WorkflowNeedsHuman, WorkflowAbandoned},
 	}
@@ -127,6 +142,7 @@ func TestWorkflowTransitionTable(t *testing.T) {
 		{WorkflowWaitingForLease, WorkflowAbandoned}, {WorkflowFailed, WorkflowCompleted},
 		{WorkflowNeedsHuman, WorkflowFailed}, {WorkflowCompleted, WorkflowActive},
 		{WorkflowAbandoned, WorkflowActive}, {WorkflowCompleted, WorkflowAbandoned},
+		{WorkflowWaitingForDependency, WorkflowCompleted}, {WorkflowWaitingForDependency, WorkflowAbandoned},
 	}
 	for _, pair := range illegal {
 		if WorkflowTransitionAllowed(pair[0], pair[1]) {
@@ -228,5 +244,119 @@ func TestGateFromEvidenceReadsOnlyAGateArtifact(t *testing.T) {
 	}
 	if name, result, _ := gateFromEvidence([]EvidenceRecord{{Name: "change.checkpointed", Artifact: other}}); name != "" || result != "" {
 		t.Fatalf("a non-gate artifact produced %q %q", name, result)
+	}
+}
+
+func dependencyPlanning(t *testing.T, state string) planningRecord {
+	t.Helper()
+	root := t.TempDir()
+	planning := planningRecord{RunID: "run-1", IssueRef: "owner/project#1", StateDir: t.TempDir(), StorageRoot: root}
+	if state == "" {
+		return planning
+	}
+	dir := filepath.Join(root, "dependency", "7", "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"v":1,"ts":"2026-12-18T20:00:00Z","run":"dep","state":"` + state + `"}`
+	if state == "abandoned" {
+		body = `{"v":1,"ts":"2026-12-18T20:00:00Z","run":"dep","state":"abandoned","abandonedBy":"human:operator","abandonReason":"scope withdrawn","decidedAt":"2026-12-18T20:00:00Z"}`
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workflow.json"), []byte(body+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return planning
+}
+
+func TestValidateDependency(t *testing.T) {
+	for _, tc := range []struct {
+		dependsOn, wakeWhen string
+		wantWakeWhen        string
+		wantErr             bool
+	}{
+		{"", "", "", false},
+		{"owner/dependency#7", "", WorkflowCompleted, false},
+		{"owner/dependency#7", WorkflowAbandoned, WorkflowAbandoned, false},
+		{"", WorkflowCompleted, "", true},
+		{"owner/dependency#7", WorkflowActive, "", true},
+	} {
+		dependsOn, wakeWhen, err := ValidateDependency(tc.dependsOn, tc.wakeWhen)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("ValidateDependency(%q, %q) error = %v, want %v", tc.dependsOn, tc.wakeWhen, err, tc.wantErr)
+		}
+		if err != nil {
+			continue
+		}
+		if dependsOn != tc.dependsOn || wakeWhen != tc.wantWakeWhen {
+			t.Fatalf("ValidateDependency(%q, %q) = %q, %q", tc.dependsOn, tc.wakeWhen, dependsOn, wakeWhen)
+		}
+	}
+}
+
+func TestEvaluateDependency(t *testing.T) {
+	when := func() time.Time { return time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC) }
+	for name, tc := range map[string]struct {
+		recordedState string
+		wakeWhen      string
+		wantState     string
+		wantText      string
+	}{
+		"satisfied":             {WorkflowCompleted, WorkflowCompleted, "", ""},
+		"unrecorded":            {"", WorkflowCompleted, WorkflowWaitingForDependency, "waiting for dependency owner/dependency#7"},
+		"still active":          {WorkflowActive, WorkflowCompleted, WorkflowWaitingForDependency, "waiting for dependency"},
+		"dependency abandoned":  {WorkflowAbandoned, WorkflowCompleted, WorkflowNeedsHuman, "was abandoned"},
+		"dependency failed":     {WorkflowFailed, WorkflowCompleted, WorkflowFailed, "failed"},
+		"terminal cannot wake":  {WorkflowCompleted, WorkflowAbandoned, WorkflowNeedsHuman, "requires abandoned"},
+		"abandoned is the wake": {WorkflowAbandoned, WorkflowAbandoned, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			planning := dependencyPlanning(t, tc.recordedState)
+			decision, err := evaluateDependency(planning, "owner/dependency#7", tc.wakeWhen, when)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision.state != tc.wantState {
+				t.Fatalf("state = %q, want %q (%+v)", decision.state, tc.wantState, decision)
+			}
+			if tc.wantState == WorkflowWaitingForDependency {
+				if decision.attrs.DependsOn != "owner/dependency#7" || decision.attrs.WakeWhen != WorkflowCompleted ||
+					decision.attrs.ParkedAt != "2026-12-18T20:00:00Z" {
+					t.Fatalf("dependency attributes = %+v", decision.attrs)
+				}
+			}
+			if tc.wantText != "" && !strings.Contains(decision.reason, tc.wantText) {
+				t.Fatalf("reason = %q, want %q", decision.reason, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestHoldForDependencyRecordsTheWaitWithoutAVisit(t *testing.T) {
+	planning := dependencyPlanning(t, "")
+	journal, err := OpenJournal(filepath.Join(t.TempDir(), "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	when := func() time.Time { return time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC) }
+	reason, held, err := holdForDependency(planning, Options{DependsOn: "owner/dependency#7"}, journal, t.TempDir(), when)
+	if err != nil || !held {
+		t.Fatalf("held=%t err=%v", held, err)
+	}
+	if !strings.Contains(reason, "owner/dependency#7") {
+		t.Fatalf("reason = %q", reason)
+	}
+	entries := journal.Entries()
+	if len(entries) != 1 || entries[0].Outcome != "dependency-wait" {
+		t.Fatalf("journal = %+v, want one dependency-wait row", entries)
+	}
+	record, err := readWorkflowRecord(planning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record == nil || record.State != WorkflowWaitingForDependency ||
+		record.DependsOn != "owner/dependency#7" || record.WakeWhen != WorkflowCompleted ||
+		record.ParkedAt != "2026-12-18T20:00:00Z" {
+		t.Fatalf("record = %+v", record)
 	}
 }
