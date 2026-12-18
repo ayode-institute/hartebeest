@@ -549,3 +549,21 @@ func TestParseRefusesAMalformedMCPBlock(t *testing.T) {
 		}
 	}
 }
+
+// A configuration with no leases still supplies an allow-list: the map is
+// non-nil and empty, so route validation fails closed instead of skipping the
+// check. A nil map is reserved for a caller that supplied no configuration.
+func TestParseLeasesReturnsANonNilEmptyMapWhenNoneAreDeclared(t *testing.T) {
+	leases, err := parseLeases(map[string]json.RawMessage{
+		"builder": json.RawMessage(`{"leases":[]}`),
+	})
+	if err != nil {
+		t.Fatalf("parseLeases: %v", err)
+	}
+	if leases == nil {
+		t.Fatal("a supplied configuration must return a non-nil map")
+	}
+	if len(leases) != 0 {
+		t.Fatalf("leases = %+v, want no entries", leases)
+	}
+}

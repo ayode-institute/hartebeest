@@ -142,3 +142,31 @@ func TestOpenableLeaseKeysShrinksToTheArmTheWalkTakes(t *testing.T) {
 		t.Fatalf("at left = %v, want the build span and the left arm", open)
 	}
 }
+
+// A configuration was supplied but declares no lease for any agent: every span
+// requirement must be refused. This is distinct from a caller that supplied no
+// configuration at all.
+func TestEmptyAllowListRefusesAnyRequiredLease(t *testing.T) {
+	m, r := spanRoute(t, []NodeLease{{AtNode: "merge", Leases: []string{"merge:development"}}},
+		[]string{"build->test", "test->merge"})
+	err := r.validate(m, Options{Agents: []string{"builder", "tester", "merger"}, SpecialAgent: "planner",
+		Prompt: "go", Leases: map[string][]string{}})
+	if err == nil || !strings.Contains(err.Error(), "may not require") {
+		t.Fatalf("err = %v, want the undeclared requirement refused", err)
+	}
+	if !strings.Contains(err.Error(), "allowed: none") {
+		t.Fatalf("err = %v, want the refusal to say no agent may require it", err)
+	}
+}
+
+// A nil allow-list is a caller with no configuration at all; the check is
+// skipped only for that case.
+func TestNilAllowListSkipsTheAllowListCheck(t *testing.T) {
+	m, r := spanRoute(t, []NodeLease{{AtNode: "merge", Leases: []string{"merge:development"}}},
+		[]string{"build->test", "test->merge"})
+	err := r.validate(m, Options{Agents: []string{"builder", "tester", "merger"}, SpecialAgent: "planner",
+		Prompt: "go", Leases: nil})
+	if err != nil {
+		t.Fatalf("a caller with no configuration was refused: %v", err)
+	}
+}
