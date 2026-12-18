@@ -97,6 +97,14 @@ type Options struct {
 	// takes DefaultLeasePendingTimeout; a negative value disables the deadline.
 	LeasePendingTimeout time.Duration
 
+	// AbandonedBy, AbandonReason and DecidedAt are the operator's authorized
+	// decision for a route that reaches the negative terminal. Without them the
+	// writer records needs-human instead of claiming an abandonment no one
+	// authorized.
+	AbandonedBy   string
+	AbandonReason string
+	DecidedAt     string
+
 	// HookProgram, when set, is run after every routed transition with the
 	// transition envelope on stdin. It is a side effect: a failure is recorded
 	// and reported, never fatal, and the transition it announces has already been
@@ -527,6 +535,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// does not hold is filled in before the walk continues. A registry that
 	// cannot be written is logged, never a reason to refuse the local record.
 	reconcileState(planning, runDir, journal.Entries(), machineDocument, now)
+	workflowGate, workflowGateResult, workflowFinding := "", "", ""
 	for current != "" {
 		if ctx.Err() != nil {
 			return outcome, ctx.Err()
@@ -555,6 +564,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err := ensureDirectory(instanceDir); err != nil {
 			return outcome, err
 		}
+		recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
+			Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
+		}, now)
 		// Background is the material a phase reads once — the issue body and its
 		// thread — so only the entry state receives it; every other phase gets the
 		// compact facts and its predecessor's brief.
@@ -752,6 +764,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					pendingSince = now()
 				}
 				blockers := leaseBlockers(denied.Blockers)
+				recordWorkflow(planning, current, id, WorkflowWaitingForLease, WorkflowAttrs{
+					PendingLease: append([]string(nil), ensureKeys...), RetryCount: attempt,
+					HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
+				}, now)
 				var deadline time.Time
 				if pendingTimeout > 0 {
 					deadline = pendingSince.Add(pendingTimeout)
@@ -790,6 +806,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
+			recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
+				Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
+				RetryCount: attempt,
+			}, now)
 			if spanMode {
 				schedule.held = ensureKeys
 			}
@@ -1039,6 +1059,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					current, current, "", "state is terminal", records,
 					now().Sub(instanceStarted).Milliseconds(), true, now)
 				markTerminal(planning, leaf, current, records)
+				workflowState, attrs := terminalWorkflow(current, options)
+				recordWorkflow(planning, current, id, workflowState, attrs, now)
 				return outcome, resolveErr
 			}
 			// The completion is journaled and the walk has already advanced. The
@@ -1061,6 +1083,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			StepID: id, State: current, Agent: step.Agent, From: where.FromState, To: next,
 			Status: "completed", Evidence: records, InstanceRunDir: instanceDir,
 		})
+		if gate, result, finding := gateFromEvidence(records); result != "" {
+			if result == "passed" {
+				workflowGate, workflowGateResult, workflowFinding = "", "", ""
+			} else {
+				workflowGate, workflowGateResult, workflowFinding = gate, result, finding
+			}
+			recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
+				Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
+			}, now)
+		}
 		if machineDocument.IsTerminal(current) {
 			// The journal holds the completion; @state now records the terminal
 			// row, whose `to` names the terminal the walk ended in.
@@ -1076,6 +1108,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				State: current, Step: id, Agent: step.Agent,
 				Outcome: "completed", Evidence: evidencePaths(records),
 			})
+			workflowState, attrs := terminalWorkflow(current, options)
+			recordWorkflow(planning, current, id, workflowState, attrs, now)
 			outcome.Terminal = current
 			current = ""
 			break
@@ -1149,6 +1183,8 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
 	}
+	workflowState, workflowAttrs := workflowForStop(reason, where.Failure)
+	recordWorkflow(planning, where.State, where.StepID, workflowState, workflowAttrs, now)
 	// The journal is committed; @state and the evidence mirror follow it and
 	// cannot fail the stop. The stopped row belongs to the leaf the run actually
 	// used. That may be the planning fallback rather than a recorded selection: a
