@@ -360,3 +360,22 @@ func TestHoldForDependencyRecordsTheWaitWithoutAVisit(t *testing.T) {
 		t.Fatalf("record = %+v", record)
 	}
 }
+
+func TestWaitingForDependencyRequiresItsAttributes(t *testing.T) {
+	planning := workflowPlanning(t)
+	if err := writeWorkflowRecord(planning, "", "", WorkflowWaitingForDependency, WorkflowAttrs{}, nil); err == nil {
+		t.Fatal("waiting-for-dependency without dependsOn was written")
+	}
+	if err := writeWorkflowRecord(planning, "", "", WorkflowWaitingForDependency,
+		WorkflowAttrs{DependsOn: "owner/project#9", WakeWhen: WorkflowActive}, nil); err == nil {
+		t.Fatal("a non-terminal wakeWhen was written")
+	}
+	if err := writeWorkflowRecord(planning, "", "", WorkflowWaitingForDependency,
+		WorkflowAttrs{DependsOn: "owner/project#9"}, nil); err != nil {
+		t.Fatalf("a well-formed dependency wait was refused: %v", err)
+	}
+	record, err := readWorkflowRecord(planning)
+	if err != nil || record == nil || record.WakeWhen != WorkflowCompleted {
+		t.Fatalf("record = %+v err=%v, want the default completed wake state", record, err)
+	}
+}

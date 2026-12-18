@@ -213,6 +213,16 @@ func writeWorkflowRecord(planning planningRecord, step, instance, state string, 
 			return err
 		}
 	}
+	if canonical == WorkflowWaitingForDependency {
+		dependsOn, wakeWhen, err := ValidateDependency(attrs.DependsOn, attrs.WakeWhen)
+		if err != nil {
+			return err
+		}
+		if dependsOn == "" {
+			return fmt.Errorf("waiting-for-dependency needs dependsOn")
+		}
+		attrs.DependsOn, attrs.WakeWhen = dependsOn, wakeWhen
+	}
 	path := workflowRecordPath(planning)
 	if path == "" {
 		return nil
