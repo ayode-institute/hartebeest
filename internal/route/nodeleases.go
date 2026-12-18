@@ -19,9 +19,11 @@ import (
 //	{fromNode: "implemented", throughNode: "pull-request", leases: ["build:global"]}
 //	{atNode: "merged", leases: ["merge:development"]}
 //
-// The keys are held from the entry of fromNode until the exit of throughNode, so
-// a node between them holds nothing itself and simply outlives the lease. atNode
-// is the degenerate span whose ends are the same state.
+// The keys are held from the entry of fromNode until the walk definitively
+// leaves the span: a transition to a state from which throughNode is no longer
+// reachable. A loop that returns to fromNode keeps the span open, so every pass
+// is protected; leaving it closes the epoch, and a later entry to fromNode starts
+// a new one. atNode is the degenerate span whose ends are the same state.
 //
 // A span is a POLICY, not an inference: a plan may deliberately cover a node that
 // does not touch the resource, and only an explicit span can say so.
@@ -40,40 +42,65 @@ func (n NodeLease) ends() (string, string) {
 	return n.FromNode, n.ThroughNode
 }
 
-// spanOpen reports whether the span is live at state now: it has been entered,
-// its end has not been exited, and the walk can still reach that end. A span whose
-// end the walk can no longer reach has been diverged from and is closed — carrying
-// its key to the end of the run would hold exclusivity for a check that will never
-// happen.
-func (r *Route) spanOpen(span NodeLease, entered, exited map[string]bool, now string) bool {
-	from, through := span.ends()
-	if exited[through] || !entered[from] {
-		return false
+// SpanState is the lifecycle of one span at the walk's current state.
+//
+// A span is open from the entry of fromNode until a transition lands on a state
+// from which throughNode is no longer reachable. It is then closed for that
+// epoch. Entering fromNode again starts a new epoch: the walk can leave a span
+// and later re-enter it, and that re-entry needs a fresh lease acquisition (or
+// an expansion of the lease the run already holds for other spans).
+type SpanState int
+
+const (
+	// SpanUnopened is a span whose start has not been entered yet.
+	SpanUnopened SpanState = iota
+	// SpanOpen is a span the walk is currently inside.
+	SpanOpen
+	// SpanClosed is a span that has been definitively exited, or whose start
+	// became unreachable before it opened. It is not openable for this epoch.
+	SpanClosed
+)
+
+// AdvanceSpans records that the walk entered state now, updating each span.
+//
+// A span opens on entry to its start. It stays open while the current state can
+// still reach its end, so a traversal that leaves the end for the start of the
+// same loop keeps the lease. It closes when the current state can no longer
+// reach the end: that is the definitive exit, and no exhausted special case is
+// needed — onExhausted is simply a state that either can or cannot reach it.
+// A closed span opens again only on a fresh entry to its start.
+func (r *Route) AdvanceSpans(states []SpanState, now string) {
+	if len(states) != len(r.NodeLeases) {
+		return
 	}
-	return r.reaches(now, through)
+	for index, span := range r.NodeLeases {
+		from, through := span.ends()
+		switch states[index] {
+		case SpanUnopened:
+			if now == from {
+				states[index] = SpanOpen
+			} else if !r.reaches(now, from) {
+				states[index] = SpanClosed
+			}
+		case SpanOpen:
+			if !r.reaches(now, through) {
+				states[index] = SpanClosed
+			}
+		case SpanClosed:
+			if now == from {
+				states[index] = SpanOpen
+			}
+		}
+	}
 }
 
-// spanOpenable reports whether the span can still open in this walk: either it is
-// open now, or its start is still reachable.
-func (r *Route) spanOpenable(span NodeLease, entered, exited map[string]bool, now string) bool {
-	from, through := span.ends()
-	if exited[through] {
-		return false
-	}
-	if entered[from] {
-		return r.reaches(now, through)
-	}
-	return r.reaches(now, from)
-}
-
-// NodeLeaseKeys is the key set a step at state now must hold: the spans that are
-// open there. The runtime keeps one lease for the run and derives each step's keys
-// from this schedule.
-func (r *Route) NodeLeaseKeys(entered, exited map[string]bool, now string) []string {
+// NodeLeaseKeys is the key set a step must hold: the spans that are open at the
+// current state.
+func (r *Route) NodeLeaseKeys(states []SpanState) []string {
 	seen := map[string]bool{}
 	var keys []string
-	for _, span := range r.NodeLeases {
-		if !r.spanOpen(span, entered, exited, now) {
+	for index, span := range r.NodeLeases {
+		if index >= len(states) || states[index] != SpanOpen {
 			continue
 		}
 		for _, key := range span.Leases {
@@ -117,16 +144,26 @@ func (r *Route) reaches(start, target string) bool {
 	return false
 }
 
-// OpenableLeaseKeys is the set a run must hold when it takes its one lease at
-// state now: the keys of every span that is open there or can still open later in
-// this walk. A lease cannot be widened once taken and a key a later span needs
-// cannot be handed back and re-taken, so the set is the maximum the walk can still
-// require — and nothing it has already left behind.
-func (r *Route) OpenableLeaseKeys(entered, exited map[string]bool, now string) []string {
+// OpenableLeaseKeys is the set a run must hold when it already holds a lease at
+// state now: the keys of every span that is open, plus every span that has not
+// opened yet but whose start the walk can still reach.
+//
+// A definitively closed span is deliberately excluded. It was opened and left;
+// re-entering it starts a new epoch and matters only when the walk actually
+// enters its start again, at which point the holder expands or acquires. Keeping
+// it in the openable union would hold its key forever and prevent that new
+// acquisition.
+func (r *Route) OpenableLeaseKeys(states []SpanState, now string) []string {
 	seen := map[string]bool{}
 	var keys []string
-	for _, span := range r.NodeLeases {
-		if !r.spanOpenable(span, entered, exited, now) {
+	for index, span := range r.NodeLeases {
+		if index >= len(states) {
+			continue
+		}
+		from, _ := span.ends()
+		openable := states[index] == SpanOpen ||
+			(states[index] == SpanUnopened && r.reaches(now, from))
+		if !openable {
 			continue
 		}
 		for _, key := range span.Leases {

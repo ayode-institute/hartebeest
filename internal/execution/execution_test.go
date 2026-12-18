@@ -639,6 +639,51 @@ func newFixtureWithLockedSteps(t *testing.T, replies []string, storageRoot strin
 	return fixture
 }
 
+// newFixtureWithSpans plans a route whose nodeLeases spans the given states. The
+// config fixture declares the build key for the router and implementer.
+func newFixtureWithSpans(t *testing.T, replies []string, spans []map[string]any) *runFixture {
+	t.Helper()
+	fixture := newFixtureWithLockedSteps(t, replies, "", nil)
+	addAgentLeases(t, fixture.config, map[string][]string{
+		"router":      {"build:global"},
+		"implementer": {"build:global"},
+	})
+	fixture.planning = planRouteWithSpans(t, fixture, spans)
+	return fixture
+}
+
+// addAgentLeases adds the leases allow-list to the named agents in a config
+// fixture.
+func addAgentLeases(t *testing.T, configPath string, leases map[string][]string) {
+	t.Helper()
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+	agents, ok := document["agents"].(map[string]any)
+	if !ok {
+		t.Fatal("config fixture has no agents object")
+	}
+	for agent, keys := range leases {
+		entry, ok := agents[agent].(map[string]any)
+		if !ok {
+			t.Fatalf("config fixture has no agent %q", agent)
+		}
+		entry["leases"] = keys
+	}
+	encoded, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newFixtureWithStorage(t *testing.T, replies []string, storageRoot string) *runFixture {
 	return newFixtureWithMachine(t, replies, storageRoot, "")
 }
@@ -706,11 +751,22 @@ func planRoute(t *testing.T, fixture *runFixture) string {
 // planRouteWithLocks plans with the named steps declaring leases.
 func planRouteWithLocks(t *testing.T, fixture *runFixture, locks map[string][]string) string {
 	t.Helper()
+	return planRouteWithDocument(t, fixture, routeDocumentWithLocks(t, fixture.machine, locks))
+}
+
+// planRouteWithSpans plans with nodeLeases spans.
+func planRouteWithSpans(t *testing.T, fixture *runFixture, spans []map[string]any) string {
+	t.Helper()
+	return planRouteWithDocument(t, fixture, routeDocumentWithSpans(t, fixture.machine, spans))
+}
+
+func planRouteWithDocument(t *testing.T, fixture *runFixture, document []byte) string {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"data": []any{map[string]any{
-				"id": "msg_1", "type": "assistant", "text": string(routeDocumentWithLocks(t, fixture.machine, locks)), "finish": "stop",
+				"id": "msg_1", "type": "assistant", "text": string(document), "finish": "stop",
 				"time": map[string]any{"completed": 1.0},
 			}},
 			"cursor": map[string]any{"next": nil},
@@ -748,6 +804,17 @@ func routeDocument(t *testing.T, machinePath string) []byte {
 // routeDocumentWithLocks is routeDocument with the named steps declaring leases.
 func routeDocumentWithLocks(t *testing.T, machinePath string, locks map[string][]string) []byte {
 	t.Helper()
+	return routeDocumentWith(t, machinePath, locks, nil)
+}
+
+// routeDocumentWithSpans is routeDocument with nodeLeases spans.
+func routeDocumentWithSpans(t *testing.T, machinePath string, spans []map[string]any) []byte {
+	t.Helper()
+	return routeDocumentWith(t, machinePath, nil, spans)
+}
+
+func routeDocumentWith(t *testing.T, machinePath string, locks map[string][]string, spans []map[string]any) []byte {
+	t.Helper()
 	document, err := machine.Load(machinePath)
 	if err != nil {
 		t.Fatal(err)
@@ -776,6 +843,9 @@ func routeDocumentWithLocks(t *testing.T, machinePath string, locks map[string][
 		"edges":     []string{"selected->implemented", "selected->abandoned", "implemented->delivered", "implemented->selected"},
 		"terminal":  []string{"delivered", "abandoned"},
 		"rationale": "The selected outcome decides whether the change is implemented.",
+	}
+	if len(spans) > 0 {
+		route["nodeLeases"] = spans
 	}
 	encoded, err := json.MarshalIndent(route, "", "  ")
 	if err != nil {

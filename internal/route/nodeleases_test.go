@@ -54,13 +54,17 @@ func TestSpanCoversInterveningNodesWithoutTheirRequiringIt(t *testing.T) {
 		t.Fatalf("a build..test span was refused: %v", err)
 	}
 
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true}, map[string]bool{}, "build"); len(keys) != 1 {
+	states := []SpanState{SpanUnopened}
+	r.AdvanceSpans(states, "build")
+	if keys := r.NodeLeaseKeys(states); len(keys) != 1 {
 		t.Fatalf("at build: keys = %v, want the span's key", keys)
 	}
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": true}, map[string]bool{}, "test"); len(keys) != 1 {
+	r.AdvanceSpans(states, "test")
+	if keys := r.NodeLeaseKeys(states); len(keys) != 1 {
 		t.Fatalf("inside the span: keys = %v, want the span's key held", keys)
 	}
-	if keys := r.NodeLeaseKeys(map[string]bool{"build": true, "test": true}, map[string]bool{"test": true}, "merge"); len(keys) != 0 {
+	r.AdvanceSpans(states, "merge")
+	if keys := r.NodeLeaseKeys(states); len(keys) != 0 {
 		t.Fatalf("after test exits: keys = %v, want the span released", keys)
 	}
 }
@@ -125,19 +129,25 @@ func TestOpenableLeaseKeysShrinksToTheArmTheWalkTakes(t *testing.T) {
 		},
 	}
 
-	fork := r.OpenableLeaseKeys(map[string]bool{"build": true}, map[string]bool{}, "build")
+	states := make([]SpanState, len(r.NodeLeases))
+	r.AdvanceSpans(states, "build")
+	fork := r.OpenableLeaseKeys(states, "build")
 	if len(fork) != 4 {
 		t.Fatalf("at the fork = %v, want all four spans: the walk can still take either arm", fork)
 	}
 
-	right := r.OpenableLeaseKeys(map[string]bool{"build": true, "right": true}, map[string]bool{"build": true}, "right")
+	r.AdvanceSpans(states, "right")
+	right := r.OpenableLeaseKeys(states, "right")
 	if len(right) != 2 || right[0] != "stack:sil/y/green" || right[1] != "merge:development" {
 		t.Fatalf("at right = %v, want the right arm and the merge, and nothing from the left arm", right)
 	}
 
 	// Open and openable differ: at `left` the build span is open (its end is
 	// `left` itself), while the merge span is merely openable.
-	open := r.NodeLeaseKeys(map[string]bool{"build": true, "left": true}, map[string]bool{"build": true}, "left")
+	leftStates := make([]SpanState, len(r.NodeLeases))
+	r.AdvanceSpans(leftStates, "build")
+	r.AdvanceSpans(leftStates, "left")
+	open := r.NodeLeaseKeys(leftStates)
 	if len(open) != 2 || open[0] != "build:global" || open[1] != "stack:sil/x/blue" {
 		t.Fatalf("at left = %v, want the build span and the left arm", open)
 	}
@@ -168,5 +178,52 @@ func TestNilAllowListSkipsTheAllowListCheck(t *testing.T) {
 		Prompt: "go", Leases: nil})
 	if err != nil {
 		t.Fatalf("a caller with no configuration was refused: %v", err)
+	}
+}
+
+// A span on a loop stays open across every pass. It closes only when the walk
+// leaves the region, and a later entry to the start is a new epoch.
+func TestSpanOnALoopStaysOpenUntilDefinitiveExit(t *testing.T) {
+	r := &Route{
+		Edges:      []string{"s0->s1", "s1->s0", "s1->done"},
+		NodeLeases: []NodeLease{{FromNode: "s0", ThroughNode: "s1", Leases: []string{"build:global"}}},
+	}
+	states := []SpanState{SpanUnopened}
+	steps := []struct {
+		state string
+		want  SpanState
+	}{
+		{"s0", SpanOpen},
+		{"s1", SpanOpen},
+		{"s0", SpanOpen},
+		{"s1", SpanOpen},
+		{"done", SpanClosed},
+		{"s1", SpanClosed}, // an interior re-entry does not reopen
+		{"s0", SpanOpen},   // a fresh start is a new epoch
+	}
+	for _, step := range steps {
+		r.AdvanceSpans(states, step.state)
+		if states[0] != step.want {
+			t.Fatalf("after %s: state = %v, want %v", step.state, states[0], step.want)
+		}
+	}
+}
+
+// An atNode span on a loop is open for every visit and closes on the way out.
+func TestAtNodeSpanOnALoopReopensOnTheNextVisit(t *testing.T) {
+	r := &Route{
+		Edges:      []string{"s0->s1", "s1->s1", "s1->done"},
+		NodeLeases: []NodeLease{{AtNode: "s1", Leases: []string{"build:global"}}},
+	}
+	states := []SpanState{SpanUnopened}
+	for _, state := range []string{"s0", "s1", "s1", "done"} {
+		r.AdvanceSpans(states, state)
+	}
+	if states[0] != SpanClosed {
+		t.Fatalf("after leaving the loop: state = %v, want closed", states[0])
+	}
+	r.AdvanceSpans(states, "s1")
+	if states[0] != SpanOpen {
+		t.Fatalf("a new visit did not open the span: %v", states[0])
 	}
 }

@@ -107,3 +107,47 @@ func TestReplayStillRefusesAStopThatDoesNotBelongToTheWalk(t *testing.T) {
 		t.Fatal("a stop under a state the walk had left was accepted")
 	}
 }
+
+// Replay records the states the walk actually entered, in order, so a resumed
+// run can reconstruct its lease-span schedule instead of starting empty.
+func TestReplayRecordsSpanStatesInOrder(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"s0":   {Agents: []string{"builder"}, Next: []machine.Edge{{To: "s1"}}},
+			"s1":   {Agents: []string{"tester"}, Next: []machine.Edge{{To: "done"}}},
+			"done": {Agents: []string{"merger"}, Next: []machine.Edge{}},
+		},
+	}
+	accepted := &route.Route{
+		Entry: "s0",
+		Steps: map[string]route.Step{
+			"s0":   {Agent: "builder", Objective: "build"},
+			"s1":   {Agent: "tester", Objective: "test"},
+			"done": {Agent: "merger", Objective: "merge"},
+		},
+		Edges:      []string{"s0->s1", "s1->done"},
+		NodeLeases: []route.NodeLease{{FromNode: "s0", ThroughNode: "s1", Leases: []string{"build:global"}}},
+	}
+	entries := []Entry{
+		{StepID: "s0-1", State: "s0", Outcome: "completed"},
+		{StepID: "s0-1", State: "s0", FromState: "s0", ToState: "s1", Outcome: "routed"},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if current != "s1" {
+		t.Fatalf("current = %q, want s1", current)
+	}
+	if len(position.visited) != 2 || position.visited[0] != "s0" || position.visited[1] != "s1" {
+		t.Fatalf("visited = %v, want [s0 s1]", position.visited)
+	}
+	schedule := newSpanSchedule(accepted)
+	for _, state := range position.visited {
+		schedule.advance(state)
+	}
+	if keys := accepted.NodeLeaseKeys(schedule.states); len(keys) != 1 || keys[0] != "build:global" {
+		t.Fatalf("resumed schedule keys = %v, want the span held at s1", keys)
+	}
+}

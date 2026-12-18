@@ -218,6 +218,22 @@ cancellation is a clean stop whose reason names the blocking key and holder. A
 write failure is logged and never fails the route; the reader then reports
 "not recorded" rather than a guessed value.
 
+A lease span is a **region of the walk**, not a pair of one-shot flags. It opens
+on entry to `fromNode`, stays open while the current state can still reach
+`throughNode`, and closes on the first transition to a state that cannot reach
+it. A loop that returns to `fromNode` therefore keeps the same lease across every
+pass; `onExhausted` needs no special case, because it is just a state that either
+can or cannot reach the span end. Conservative over-hold is deliberate: if the
+route could still reach the end, the lease stays held.
+
+A definitive exit ends that span epoch. A later entry to `fromNode` starts a new
+epoch: if the run still holds a lease for other spans, the holder atomically
+expands it for the new span's keys (Kudu `Expand`); if it holds none, it acquires
+a new lease. A resumed process reconstructs the open and closed spans from the
+journal's completed and routed rows before it acquires anything, so a resume
+inside a span does not run unprotected and a resume after the exit does not
+re-hold a finished span.
+
 ## The state machine
 
 A **machine** is the documented edge set: each state names the agents admitted to

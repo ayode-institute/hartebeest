@@ -8,13 +8,15 @@
 //
 // A route's locked segment is a contiguous run of steps, and the lease must be
 // taken once for it: a per-step lease would hand the resource to another route
-// in the gap it exists to prevent. The first locked step's key set is therefore
-// authoritative, and a later step that names a key outside it is a plan defect
-// rather than a silent widening — growing the set needs a second acquisition,
-// and a route holding two leases has no single id to hand a protected service.
+// in the gap it exists to prevent. A legacy segment keeps its first locked
+// step's key set authoritative. A span walk may definitively leave and later
+// re-enter a span; its re-entered keys are added to the existing lease with an
+// atomic Expand, so the grants of spans still open stay held. If a sibling holds
+// an added key the expansion is denied and the caller waits, rather than
+// releasing the keys the route still needs and racing a re-acquire.
 //
 // The token never leaves this package's process held in memory: callers publish
-// the lease id, and the token is used only for renew, shrink and release.
+// the lease id, and the token is used only for renew, shrink, expand and release.
 package lease
 
 import (
@@ -36,16 +38,18 @@ type Client interface {
 	Renew(ctx context.Context, req kudu.RenewRequest) (kudu.RenewResult, error)
 	Release(ctx context.Context, req kudu.ReleaseRequest) (kudu.ReleaseResult, error)
 	Shrink(ctx context.Context, req kudu.ShrinkRequest) (kudu.ShrinkResult, error)
+	Expand(ctx context.Context, req kudu.ExpandRequest) (kudu.ExpandResult, error)
 }
 
 var (
-	// ErrWidens reports a step naming a key outside the held segment. It is a
-	// plan defect: the segment's keys are declared by its first locked step.
-	ErrWidens = errors.New("lease: the step widens the segment's key set")
 	// ErrLost reports that the hold is gone — expired, released elsewhere, or
 	// refused by the store — so the route must stop rather than keep working
 	// under a lease it no longer has.
 	ErrLost = errors.New("lease: the hold was lost")
+	// ErrWidens reports a legacy locked step naming a key outside the segment's
+	// set. A span re-enters through EnsureExpanding; a legacy per-step segment
+	// keeps its first step's set authoritative.
+	ErrWidens = errors.New("lease: the step widens the segment's key set")
 	// ErrNoKeys reports a locked step that names no key.
 	ErrNoKeys = errors.New("lease: a locked step must name at least one key")
 )
@@ -187,8 +191,21 @@ func (h *Holder) Snapshot() Snapshot {
 }
 
 // Ensure acquires the segment's lease on first use and returns its id. The same
-// id is returned for every later step whose keys are within the held set.
+// id is returned for every later step whose keys are within the held set; a key
+// outside it is refused with ErrWidens. This is the legacy per-step lock
+// contract, where a segment's first locked step is authoritative.
 func (h *Holder) Ensure(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string) (string, error) {
+	return h.ensure(ctx, keys, holder, purpose, false)
+}
+
+// EnsureExpanding is Ensure for a lease-span walk. A span can be definitively
+// left and later re-entered; the re-entered keys are added to the existing lease
+// with an atomic Expand, so the grants of spans that are still open stay held.
+func (h *Holder) EnsureExpanding(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string) (string, error) {
+	return h.ensure(ctx, keys, holder, purpose, true)
+}
+
+func (h *Holder) ensure(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string, expand bool) (string, error) {
 	normalized, err := normalize(keys)
 	if err != nil {
 		return "", err
@@ -200,12 +217,31 @@ func (h *Holder) Ensure(ctx context.Context, keys []string, holder kudu.HolderIn
 		return "", lost
 	}
 	if h.id != "" {
-		id := h.id
+		id, token := h.id, h.token
 		missing := outside(normalized, h.keys)
 		h.mu.Unlock()
-		if len(missing) > 0 {
+		if len(missing) == 0 {
+			return id, nil
+		}
+		if !expand {
 			return "", fmt.Errorf("%w: %s not in the held set %v", ErrWidens, strings.Join(missing, ", "), h.keys)
 		}
+		// A span was re-entered after a definitive exit and needs a key the current
+		// lease does not hold. Expand under the same id; the existing grants stay
+		// held, so the spans still open do not lose their keys.
+		expanded, err := h.client.Expand(ctx, kudu.ExpandRequest{LeaseID: id, Token: token, Resources: missing})
+		if err != nil {
+			return "", fmt.Errorf("lease: expand %v: %w", missing, err)
+		}
+		h.mu.Lock()
+		if h.id == id {
+			h.keys = unionKeys(h.keys, grantNames(expanded.Lease.Resources))
+			if !expanded.Lease.ExpiresAt.IsZero() {
+				h.expiresAt = expanded.Lease.ExpiresAt
+			}
+		}
+		h.mu.Unlock()
+		h.notify()
 		return id, nil
 	}
 	h.mu.Unlock()
@@ -265,6 +301,21 @@ func (h *Holder) Shrink(ctx context.Context, keys []string) error {
 	result, err := h.client.Shrink(ctx, kudu.ShrinkRequest{LeaseID: id, Token: token, Resources: drop})
 	if err != nil {
 		return fmt.Errorf("lease: shrink %s: %w", id, err)
+	}
+	if result.Released {
+		h.mu.Lock()
+		stopRenew, renewDone := h.stopRenew, h.renewDone
+		h.stopRenew, h.renewDone = nil, nil
+		h.id, h.token, h.keys = "", "", nil
+		h.acquiredAt, h.expiresAt = time.Time{}, time.Time{}
+		h.mu.Unlock()
+		if stopRenew != nil {
+			close(stopRenew)
+			<-renewDone
+		}
+		h.logf("lease %s released by shrinking its last key", id)
+		h.notify()
+		return nil
 	}
 	h.mu.Lock()
 	h.keys = subtract(h.keys, drop)
@@ -355,6 +406,32 @@ func (h *Holder) renew(stop <-chan struct{}, done chan<- struct{}) {
 		h.logf("lease %s lost: %v", id, err)
 		return
 	}
+}
+
+// unionKeys returns the sorted union of two key sets.
+func unionKeys(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, key := range list {
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// grantNames returns the resource names of a lease grant set, sorted.
+func grantNames(grants []kudu.ResourceGrant) []string {
+	names := make([]string, 0, len(grants))
+	for _, grant := range grants {
+		names = append(names, grant.Resource)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // normalize trims, dedupes and sorts the keys a step declares.

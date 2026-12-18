@@ -242,8 +242,8 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 	// R11: a step that declares locks names real keys, and names each one once.
 	// The segment's key set is not checked here: which locked step runs first is
 	// a property of the walk, not of the declaration, so the runtime holder
-	// refuses a later step that names a key outside the set it acquired
-	// (internal/lease, ErrWidens).
+	// refuses a legacy later step that names a key outside the set it acquired
+	// (internal/lease, ErrWidens). A span walk re-enters through EnsureExpanding.
 	for _, name := range r.States() {
 		step := r.Steps[name]
 		if len(step.Locks) == 0 {

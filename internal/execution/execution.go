@@ -225,6 +225,11 @@ type walk struct {
 	handoff  *Handoff
 	visits   map[string]int
 	attempts map[string]int
+	// visited is the states the walk actually entered, in order. It is what a
+	// resumed run replays into its lease-span schedule: the ledger knows the
+	// transitions, so it can tell whether a span was open at the stop and
+	// whether a later start is a new epoch.
+	visited []string
 	// workAttempts counts the stops this state's own work caused. The retry
 	// budget is spent from here and from completions, never from an
 	// infrastructure failure: a provider that closed mid-stream is not a
@@ -250,6 +255,19 @@ func newWalk() *walk {
 	return &walk{visits: map[string]int{}, attempts: map[string]int{}, workAttempts: map[string]int{}}
 }
 
+// enteredState appends a state to the visit sequence. Consecutive duplicates
+// are the same entry: the journal writes both a completed row and a routed row
+// for one transition, and only the state change matters to a span.
+func (w *walk) enteredState(state string) {
+	if state == "" {
+		return
+	}
+	if len(w.visited) > 0 && w.visited[len(w.visited)-1] == state {
+		return
+	}
+	w.visited = append(w.visited, state)
+}
+
 // replay folds the journal into the walk's current position. A completed entry
 // re-selects its edge from its own recorded evidence, so the resume follows the
 // same branches the run took; a stopped entry leaves the walk parked on that
@@ -258,6 +276,7 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 	position := newWalk()
 	var replayed []StepResult
 	current := accepted.Entry
+	position.enteredState(current)
 	previous := ""
 	for index, entry := range entries {
 		switch entry.Outcome {
@@ -311,6 +330,7 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 					ErrExecution, index+1, entry.FromState, entry.ToState, previous)
 			}
 			current = entry.ToState
+			position.enteredState(current)
 			continue
 		default:
 			return nil, "", nil, fmt.Errorf("%w: journal entry %d has outcome %q", ErrExecution, index+1, entry.Outcome)
@@ -356,6 +376,11 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 		}
 		previous, current = entry.State, next
 	}
+	// A completed entry's re-selected edge is provisional: a following routed
+	// entry is authoritative because convergence can override it. Append only what
+	// the walk actually entered. When the journal ends without a routed row, the
+	// re-selected next state is the resumed current state.
+	position.enteredState(current)
 	return position, current, replayed, nil
 }
 
@@ -447,6 +472,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	position, current, replayed, err := replay(machineDocument, accepted, journal.Entries())
 	if err != nil {
 		return outcome, err
+	}
+	// A resumed process has no in-memory span state. Replay the states the walk
+	// actually visited, in order, so a step inside an open span acquires for the
+	// current epoch and a step after a definitive exit does not.
+	for _, state := range position.visited {
+		schedule.advance(state)
 	}
 	outcome.Steps = replayed
 	// A resume or a new run is the operator acting on the issue: the previous
@@ -568,8 +599,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		// A step that declares locks runs under the route's lease. The first locked
 		// step of the segment acquires it; every later one reuses the same id, and a
-		// step that names a key outside the acquired set is refused by the holder
-		// rather than silently widened.
+		// step that needs a key outside the held set expands the lease atomically
+		// rather than releasing the grants it still needs.
 		stepEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
 		stepEnv = append(stepEnv, leaseEnvironment(planning.SassabyRoot)...)
 		stepEnv = append(stepEnv, attributionEnvironment(issueRef, planning.RunID)...)
@@ -586,7 +617,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		purpose := "route segment " + current
 		if spanMode {
 			schedule.advance(current)
-			stepKeys = accepted.NodeLeaseKeys(schedule.entered, schedule.exited, current)
+			stepKeys = accepted.NodeLeaseKeys(schedule.states)
 			ensureKeys = schedule.acquisition(accepted, current, stepKeys)
 			purpose = "route lease, first span open at " + current
 		}
@@ -606,6 +637,29 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				warnState("lease record: %v", recordErr)
 			}
 			leaseRecordStarted = true
+		}
+		// A span that is definitively exited is over for its epoch. Hand its keys
+		// back even when the next step needs no lease at all: a later re-entry
+		// starts a new acquisition. When another span still needs keys, shrink only
+		// the ones the walk has left; the held set stays continuous.
+		if spanMode && holder != nil && len(schedule.held) > 0 {
+			stale := subtract(schedule.held, ensureKeys)
+			if len(stale) > 0 {
+				if lost := holder.Lost(); lost != nil {
+					if recordErr := writeLeaseRecord(planning, LeaseRecord{State: LeaseStateNone, Step: current, Instance: id}, now); recordErr != nil {
+						warnState("lease record: %v", recordErr)
+					}
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
+				}
+				if len(ensureKeys) == 0 {
+					if releaseErr := holder.Release(ctx); releaseErr != nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(releaseErr))
+					}
+					schedule.held = nil
+				} else if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
+				}
+			}
 		}
 		if len(ensureKeys) > 0 {
 			if holder == nil {
@@ -639,18 +693,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
 			}
-			if spanMode && len(schedule.held) > 0 {
-				// Hand back the spans this walk can no longer open. Shrinking keeps the
-				// keys still held (a release-and-re-acquire would race a sibling for the
-				// keys the run still needs), and the keep set is the openable set rather
-				// than the open set, so a key a later span needs is never dropped.
-				stale := subtract(schedule.held, ensureKeys)
-				if len(stale) > 0 {
-					if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
-						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
-					}
-				}
-			}
 			retryInterval := options.LeaseRetryInterval
 			if retryInterval <= 0 {
 				retryInterval = DefaultLeaseRetryInterval
@@ -659,11 +701,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if pendingTimeout == 0 {
 				pendingTimeout = DefaultLeasePendingTimeout
 			}
+			ensure := holder.Ensure
+			if spanMode {
+				ensure = holder.EnsureExpanding
+			}
 			var pendingSince time.Time
 			attempt := 0
 			leaseID := ""
 			for {
-				acquired, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
+				acquired, leaseErr := ensure(ctx, ensureKeys, kudu.HolderInput{
 					Producer: "hartebeest",
 					Subject:  issueRef,
 					Run:      planning.RunID,
