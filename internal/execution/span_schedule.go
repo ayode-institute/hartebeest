@@ -39,12 +39,6 @@ func (s *spanSchedule) advance(state string) {
 	s.last = state
 }
 
-// acquisition is the key set to take when the walk is at state now and the open
-// spans require open. A state before the first span opens takes nothing: a lease
-// minted there would hold a later span's key through steps that do not need it.
-// Once a span is open the run takes every span this walk can still open, because
-// a later new epoch expands the same lease rather than racing a release-and-
-// re-acquire.
 // subtract returns the keys in held that are absent from keep.
 func subtract(held, keep []string) []string {
 	keepSet := make(map[string]bool, len(keep))
@@ -60,9 +54,13 @@ func subtract(held, keep []string) []string {
 	return out
 }
 
-func (s *spanSchedule) acquisition(r *route.Route, now string, open []string) []string {
+// acquisition is the key set to take at the current state: exactly the spans
+// that are open now. A future span is not reserved just because the walk can
+// still reach it; when the walk enters it, the holder expands the lease or
+// acquires a new one. A state before the first span opens takes nothing.
+func (s *spanSchedule) acquisition(open []string) []string {
 	if len(open) == 0 {
 		return nil
 	}
-	return r.OpenableLeaseKeys(s.states, now)
+	return open
 }

@@ -7,10 +7,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/execution"
 	"github.com/ayode-institute/hartebeest/internal/registry"
@@ -138,5 +142,27 @@ func TestResolvePlanningLeaf(t *testing.T) {
 		if _, _, err := resolvePlanningLeaf(root, raw); err == nil {
 			t.Fatalf("planning issue %q was accepted", raw)
 		}
+	}
+}
+
+// The run context treats both SIGINT and SIGTERM as a stop. Execution is entered
+// under this context, so its deferred release runs before the process exits.
+func TestRunContextStopsOnInterruptAndTerminate(t *testing.T) {
+	for _, signal := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(signal.String(), func(t *testing.T) {
+			ctx, stop := runContext()
+			defer stop()
+			if err := syscall.Kill(os.Getpid(), signal); err != nil {
+				t.Fatalf("send %s: %v", signal, err)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not cancel the run context", signal)
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("%s context error = %v, want canceled", signal, ctx.Err())
+			}
+		})
 	}
 }

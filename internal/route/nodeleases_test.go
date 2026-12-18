@@ -114,45 +114,6 @@ func TestAllowListPrefixAdmitsStackKeys(t *testing.T) {
 	}
 }
 
-// A run takes one lease at its first opening and cannot widen it, so the set is
-// every span the walk can still open — and nothing it has left behind. At a fork
-// both arms are still live; once the walk commits to one arm, the other arm's
-// spans are released, because a sibling route may need them.
-func TestOpenableLeaseKeysShrinksToTheArmTheWalkTakes(t *testing.T) {
-	r := &Route{
-		Edges: []string{"build->left", "build->right", "left->merge", "right->merge"},
-		NodeLeases: []NodeLease{
-			{FromNode: "build", ThroughNode: "left", Leases: []string{"build:global"}},
-			{AtNode: "left", Leases: []string{"stack:sil/x/blue"}},
-			{AtNode: "right", Leases: []string{"stack:sil/y/green"}},
-			{AtNode: "merge", Leases: []string{"merge:development"}},
-		},
-	}
-
-	states := make([]SpanState, len(r.NodeLeases))
-	r.AdvanceSpans(states, "build")
-	fork := r.OpenableLeaseKeys(states, "build")
-	if len(fork) != 4 {
-		t.Fatalf("at the fork = %v, want all four spans: the walk can still take either arm", fork)
-	}
-
-	r.AdvanceSpans(states, "right")
-	right := r.OpenableLeaseKeys(states, "right")
-	if len(right) != 2 || right[0] != "stack:sil/y/green" || right[1] != "merge:development" {
-		t.Fatalf("at right = %v, want the right arm and the merge, and nothing from the left arm", right)
-	}
-
-	// Open and openable differ: at `left` the build span is open (its end is
-	// `left` itself), while the merge span is merely openable.
-	leftStates := make([]SpanState, len(r.NodeLeases))
-	r.AdvanceSpans(leftStates, "build")
-	r.AdvanceSpans(leftStates, "left")
-	open := r.NodeLeaseKeys(leftStates)
-	if len(open) != 2 || open[0] != "build:global" || open[1] != "stack:sil/x/blue" {
-		t.Fatalf("at left = %v, want the build span and the left arm", open)
-	}
-}
-
 // A configuration was supplied but declares no lease for any agent: every span
 // requirement must be refused. This is distinct from a caller that supplied no
 // configuration at all.

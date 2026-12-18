@@ -245,3 +245,27 @@ func heldLeaseRecord(snapshot lease.Snapshot, step, instance string) LeaseRecord
 	}
 	return record
 }
+
+// appendLeaseRelease records the outcome of giving a lease back. A release is
+// evidence about the hold, not a step of the walk: it is journaled with the id
+// and keys so a reader can tell a confirmed release from a hold left to expire.
+func appendLeaseRelease(journal *Journal, planning planningRecord, step, instance, leaseID string, keys []string, releaseErr error) {
+	if journal == nil || leaseID == "" {
+		return
+	}
+	suffix := ""
+	if len(keys) > 0 {
+		suffix = " keys=" + strings.Join(keys, ",")
+	}
+	reason := "released " + leaseID + suffix
+	if releaseErr != nil {
+		reason = fmt.Sprintf("release %s failed%s: %v", leaseID, suffix, releaseErr)
+	}
+	entry := Entry{
+		RunID: planning.RunID, StepID: instance, State: step,
+		Outcome: "lease-release", Reason: reason,
+	}
+	if err := journal.Append(entry); err != nil {
+		fmt.Fprintf(os.Stderr, "hartebeest: journal lease release: %v\n", err)
+	}
+}
