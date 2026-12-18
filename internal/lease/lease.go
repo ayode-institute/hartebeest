@@ -8,11 +8,12 @@
 //
 // A route's locked segment is a contiguous run of steps, and the lease must be
 // taken once for it: a per-step lease would hand the resource to another route
-// in the gap it exists to prevent. The first locked step's key set is therefore
-// authoritative, and a later step that needs a key outside it expands the same
-// lease atomically. The existing grants stay held; if a sibling holds an added
-// key the expansion is denied and the caller waits, rather than releasing the
-// keys the route still needs and racing a re-acquire.
+// in the gap it exists to prevent. A legacy segment keeps its first locked
+// step's key set authoritative. A span walk may definitively leave and later
+// re-enter a span; its re-entered keys are added to the existing lease with an
+// atomic Expand, so the grants of spans still open stay held. If a sibling holds
+// an added key the expansion is denied and the caller waits, rather than
+// releasing the keys the route still needs and racing a re-acquire.
 //
 // The token never leaves this package's process held in memory: callers publish
 // the lease id, and the token is used only for renew, shrink, expand and release.
@@ -45,6 +46,10 @@ var (
 	// refused by the store — so the route must stop rather than keep working
 	// under a lease it no longer has.
 	ErrLost = errors.New("lease: the hold was lost")
+	// ErrWidens reports a legacy locked step naming a key outside the segment's
+	// set. A span re-enters through EnsureExpanding; a legacy per-step segment
+	// keeps its first step's set authoritative.
+	ErrWidens = errors.New("lease: the step widens the segment's key set")
 	// ErrNoKeys reports a locked step that names no key.
 	ErrNoKeys = errors.New("lease: a locked step must name at least one key")
 )
@@ -186,9 +191,21 @@ func (h *Holder) Snapshot() Snapshot {
 }
 
 // Ensure acquires the segment's lease on first use and returns its id. The same
-// id is returned for every later step whose keys are within the held set; keys
-// outside it are added with an atomic Expand, keeping the existing grants.
+// id is returned for every later step whose keys are within the held set; a key
+// outside it is refused with ErrWidens. This is the legacy per-step lock
+// contract, where a segment's first locked step is authoritative.
 func (h *Holder) Ensure(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string) (string, error) {
+	return h.ensure(ctx, keys, holder, purpose, false)
+}
+
+// EnsureExpanding is Ensure for a lease-span walk. A span can be definitively
+// left and later re-entered; the re-entered keys are added to the existing lease
+// with an atomic Expand, so the grants of spans that are still open stay held.
+func (h *Holder) EnsureExpanding(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string) (string, error) {
+	return h.ensure(ctx, keys, holder, purpose, true)
+}
+
+func (h *Holder) ensure(ctx context.Context, keys []string, holder kudu.HolderInput, purpose string, expand bool) (string, error) {
 	normalized, err := normalize(keys)
 	if err != nil {
 		return "", err
@@ -206,9 +223,12 @@ func (h *Holder) Ensure(ctx context.Context, keys []string, holder kudu.HolderIn
 		if len(missing) == 0 {
 			return id, nil
 		}
-		// A step now needs a key the segment did not hold. Expand under the same
-		// lease id; the existing grants stay held, so a loop that re-enters a span
-		// does not release the keys of spans that are still open.
+		if !expand {
+			return "", fmt.Errorf("%w: %s not in the held set %v", ErrWidens, strings.Join(missing, ", "), h.keys)
+		}
+		// A span was re-entered after a definitive exit and needs a key the current
+		// lease does not hold. Expand under the same id; the existing grants stay
+		// held, so the spans still open do not lose their keys.
 		expanded, err := h.client.Expand(ctx, kudu.ExpandRequest{LeaseID: id, Token: token, Resources: missing})
 		if err != nil {
 			return "", fmt.Errorf("lease: expand %v: %w", missing, err)

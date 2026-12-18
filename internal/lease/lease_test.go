@@ -171,7 +171,7 @@ func TestEnsureExpandsTheSegment(t *testing.T) {
 	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
-	id, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	id, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
 	if err != nil {
 		t.Fatalf("expanding Ensure() error = %v", err)
 	}
@@ -273,8 +273,11 @@ func TestShrinkDropsAKey(t *testing.T) {
 	if err := holder.Shrink(context.Background(), []string{"build:global"}); err == nil {
 		t.Fatal("shrinking a key that is not held was accepted")
 	}
-	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
-		t.Fatalf("Ensure() of a shrunk key = %v, want an expansion", err)
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); !errors.Is(err, ErrWidens) {
+		t.Fatalf("legacy Ensure() of a shrunk key = %v, want ErrWidens", err)
+	}
+	if _, err := holder.EnsureExpanding(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("EnsureExpanding() of a shrunk key = %v, want an expansion", err)
 	}
 	if got := client.expandCount(); got != 1 {
 		t.Fatalf("expands = %d, want the dropped key re-added", got)
@@ -298,8 +301,8 @@ func TestShrinkToEmptyEndsTheLeaseForANewAcquisition(t *testing.T) {
 	if id := holder.ID(); id != "" {
 		t.Fatalf("id after release = %q, want empty", id)
 	}
-	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
-		t.Fatalf("Ensure() after release = %v", err)
+	if _, err := holder.EnsureExpanding(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("EnsureExpanding() after release = %v", err)
 	}
 	if acquire, _, _, _ := client.counts(); acquire != 2 {
 		t.Fatalf("acquires = %d, want a new acquisition after the release", acquire)
@@ -343,11 +346,28 @@ func TestEnsureExpansionDenialLeavesTheHoldIntact(t *testing.T) {
 		Resource: "stack:dev/api/green", LeaseID: "lse_other",
 		ExpiresAt: time.Now().Add(time.Hour),
 	}}}
-	_, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	_, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
 	if !errors.Is(err, kudu.ErrDenied) {
 		t.Fatalf("error = %v, want the denied expansion", err)
 	}
 	if got := holder.Keys(); len(got) != 1 || got[0] != "build:global" {
 		t.Fatalf("keys after a denied expansion = %v, want the existing hold", got)
+	}
+}
+
+// A legacy per-step segment still keeps its first locked step's key set: only a
+// span walk uses EnsureExpanding.
+func TestEnsureRefusesLegacyWidening(t *testing.T) {
+	client := &fakeClient{}
+	holder := New(client, WithTTL(time.Hour))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	_, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	if !errors.Is(err, ErrWidens) {
+		t.Fatalf("error = %v, want ErrWidens", err)
+	}
+	if got := client.expandCount(); got != 0 {
+		t.Fatalf("expands = %d, want none for a legacy segment", got)
 	}
 }

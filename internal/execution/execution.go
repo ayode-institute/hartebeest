@@ -697,11 +697,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if pendingTimeout == 0 {
 				pendingTimeout = DefaultLeasePendingTimeout
 			}
+			ensure := holder.Ensure
+			if spanMode {
+				ensure = holder.EnsureExpanding
+			}
 			var pendingSince time.Time
 			attempt := 0
 			leaseID := ""
 			for {
-				acquired, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
+				acquired, leaseErr := ensure(ctx, ensureKeys, kudu.HolderInput{
 					Producer: "hartebeest",
 					Subject:  issueRef,
 					Run:      planning.RunID,
