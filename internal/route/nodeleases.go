@@ -203,11 +203,16 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 			seenKey[key] = true
 			// The allow-list binds what the agent that OPENS the span may require.
 			// A missing entry means "may require none": an undeclared requirement is
-			// the thing this check exists to prevent. An empty map skips the check, for
-			// a caller that supplies no configuration at all.
+			// the thing this check exists to prevent. A nil map is a caller that
+			// supplied no configuration at all; a non-nil map, even an empty one, is a
+			// configuration that declares what agents may require, so it fails closed.
 			agent := r.Steps[from].Agent
-			if len(allow) > 0 && !allowsKey(allow[agent], key) {
-				return refuse("R14: agent %q may not require %q (allowed: %s)", agent, key, strings.Join(allow[agent], ", "))
+			if allow != nil && !allowsKey(allow[agent], key) {
+				allowed := strings.Join(allow[agent], ", ")
+				if allowed == "" {
+					allowed = "none"
+				}
+				return refuse("R14: agent %q may not require %q (allowed: %s)", agent, key, allowed)
 			}
 			// Two spans on one key are fine only when nested; a gap would release
 			// and re-acquire the key mid-walk, and a re-acquire can fail.
