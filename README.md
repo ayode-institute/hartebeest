@@ -257,21 +257,32 @@ snapshot. This is separate from the route machine and from the liveness verdict:
 | `queued` | admitted by Eland, not started |
 | `active` | executing, including fixing a failed gate |
 | `waiting-for-lease` | waiting on a named Kudu lease held elsewhere |
+| `waiting-for-dependency` | parked until another issue or route reaches a declared terminal state |
 | `needs-human` | parked for an authorized decision |
 | `failed` | the runner/environment could not proceed; resumable after repair |
 | `completed` | positive terminal |
 | `abandoned` | negative terminal with an authorized decision |
 
 Attributes such as `gate`, `gateResult`, `lastError`, `retryCount`,
-`pendingLease`, `heldBy`, `expiresAt`, `question`, `finding`, `abandonedBy`,
-`abandonReason` and `decidedAt` travel with the state; they are never states
-themselves. A gate failure is `gateResult=failed` on `active` or `needs-human`,
-never `gate-failed`.
+`pendingLease`, `heldBy`, `expiresAt`, `dependsOn`, `wakeWhen`, `parkedAt`,
+`question`, `finding`, `abandonedBy`, `abandonReason` and `decidedAt` travel
+with the state; they are never states themselves. A gate failure is
+`gateResult=failed` on `active` or `needs-human`, never `gate-failed`.
 
 A lease denial records `waiting-for-lease` with the pending keys, holder, expiry
 and retry count. A deadline expiry records `failed` with `lastError`; a
-decision-required stop records `needs-human` with a question. The negative
-terminal is written as `abandoned` only when `--abandoned-by` and
+decision-required stop records `needs-human` with a question. A launch declared
+with `--depends-on REF` checks that dependency's workflow record before the
+first visit: it proceeds when the dependency has reached `--wake-when`
+(`completed` by default), records `needs-human` when the dependency was
+abandoned or completed short of the declared wake state, records `failed` when
+the dependency failed, and otherwise records `waiting-for-dependency` with
+`dependsOn`, `wakeWhen` and `parkedAt` and parks the run. The wait is journaled
+as `dependency-wait`, which replay ignores: it is not a visit and spends none of
+the entry state's budget. A dependency with no recorded workflow state is
+unrecorded, never assumed.
+
+The negative terminal is written as `abandoned` only when `--abandoned-by` and
 `--abandon-reason` name an authorized `human:` or `policy:` actor and carry a
 `decidedAt`; otherwise the writer records `needs-human` and asks for the
 decision. Readers accept the legacy `lease-pending` and queue tokens for one

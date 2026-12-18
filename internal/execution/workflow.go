@@ -14,37 +14,46 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/registry"
+	"github.com/ayode-institute/hartebeest/internal/storage"
 )
 
 // Canonical workflow states. These are the only values a writer emits; the
 // route machine's states and the liveness verdicts are different vocabularies.
 const (
-	WorkflowQueued          = "queued"
-	WorkflowActive          = "active"
-	WorkflowWaitingForLease = "waiting-for-lease"
-	WorkflowNeedsHuman      = "needs-human"
-	WorkflowFailed          = "failed"
-	WorkflowCompleted       = "completed"
-	WorkflowAbandoned       = "abandoned"
+	WorkflowQueued               = "queued"
+	WorkflowActive               = "active"
+	WorkflowWaitingForLease      = "waiting-for-lease"
+	WorkflowWaitingForDependency = "waiting-for-dependency"
+	WorkflowNeedsHuman           = "needs-human"
+	WorkflowFailed               = "failed"
+	WorkflowCompleted            = "completed"
+	WorkflowAbandoned            = "abandoned"
 )
 
 // WorkflowAttrs are the attributes a workflow record may carry. They are not
 // states: a gate failure is gateResult on active or needs-human, and a lease
 // wait names the held resource without becoming a failure.
 type WorkflowAttrs struct {
-	Phase         string   `json:"phase,omitempty"`
-	Gate          string   `json:"gate,omitempty"`
-	GateResult    string   `json:"gateResult,omitempty"`
-	LastError     string   `json:"lastError,omitempty"`
-	RetryCount    int      `json:"retryCount,omitempty"`
-	PendingLease  []string `json:"pendingLease,omitempty"`
-	HeldBy        string   `json:"heldBy,omitempty"`
-	ExpiresAt     string   `json:"expiresAt,omitempty"`
-	Question      string   `json:"question,omitempty"`
-	Finding       string   `json:"finding,omitempty"`
-	AbandonedBy   string   `json:"abandonedBy,omitempty"`
-	AbandonReason string   `json:"abandonReason,omitempty"`
-	DecidedAt     string   `json:"decidedAt,omitempty"`
+	Phase        string   `json:"phase,omitempty"`
+	Gate         string   `json:"gate,omitempty"`
+	GateResult   string   `json:"gateResult,omitempty"`
+	LastError    string   `json:"lastError,omitempty"`
+	RetryCount   int      `json:"retryCount,omitempty"`
+	PendingLease []string `json:"pendingLease,omitempty"`
+	HeldBy       string   `json:"heldBy,omitempty"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	// DependsOn, WakeWhen and ParkedAt describe a dependency wait. They are
+	// attributes, never states.
+	DependsOn     string `json:"dependsOn,omitempty"`
+	WakeWhen      string `json:"wakeWhen,omitempty"`
+	ParkedAt      string `json:"parkedAt,omitempty"`
+	Question      string `json:"question,omitempty"`
+	Finding       string `json:"finding,omitempty"`
+	AbandonedBy   string `json:"abandonedBy,omitempty"`
+	AbandonReason string `json:"abandonReason,omitempty"`
+	DecidedAt     string `json:"decidedAt,omitempty"`
 }
 
 // WorkflowRecord is the durable writer snapshot at <stateDir>/workflow.json.
@@ -70,7 +79,8 @@ func CanonicalWorkflowState(raw string) (state string, legacy bool, err error) {
 	value := strings.TrimSpace(raw)
 	switch value {
 	case WorkflowQueued, WorkflowActive, WorkflowWaitingForLease,
-		WorkflowNeedsHuman, WorkflowFailed, WorkflowCompleted, WorkflowAbandoned:
+		WorkflowWaitingForDependency, WorkflowNeedsHuman, WorkflowFailed,
+		WorkflowCompleted, WorkflowAbandoned:
 		return value, false, nil
 	case "pending":
 		return WorkflowQueued, true, nil
@@ -89,7 +99,7 @@ func CanonicalWorkflowState(raw string) (state string, legacy bool, err error) {
 	case "suspended":
 		return "", false, fmt.Errorf("suspended is ambiguous; classify by the recorded reason")
 	case "blocked":
-		return "", false, fmt.Errorf("blocked is ambiguous; classify a review/dependency block as needs-human or a lease hold as waiting-for-lease")
+		return "", false, fmt.Errorf("blocked is ambiguous; classify a review/external block as needs-human, another issue/route wait as waiting-for-dependency, and a lease hold as waiting-for-lease")
 	case "working", "stalled", "dead", "unmeasured":
 		return "", false, fmt.Errorf("%s is a liveness verdict, not a workflow state", value)
 	}
@@ -121,11 +131,16 @@ func WorkflowTransitionAllowed(from, to string) bool {
 			WorkflowActive: true, WorkflowFailed: true, WorkflowAbandoned: true,
 		},
 		WorkflowActive: {
-			WorkflowWaitingForLease: true, WorkflowNeedsHuman: true,
-			WorkflowFailed: true, WorkflowCompleted: true, WorkflowAbandoned: true,
+			WorkflowWaitingForLease: true, WorkflowWaitingForDependency: true,
+			WorkflowNeedsHuman: true, WorkflowFailed: true, WorkflowCompleted: true,
+			WorkflowAbandoned: true,
 		},
 		WorkflowWaitingForLease: {
 			WorkflowActive: true, WorkflowFailed: true, WorkflowNeedsHuman: true,
+		},
+		WorkflowWaitingForDependency: {
+			WorkflowQueued: true, WorkflowActive: true,
+			WorkflowNeedsHuman: true, WorkflowFailed: true,
 		},
 		WorkflowFailed: {
 			WorkflowQueued: true, WorkflowActive: true, WorkflowNeedsHuman: true,
@@ -197,6 +212,16 @@ func writeWorkflowRecord(planning planningRecord, step, instance, state string, 
 		if err := ValidateAbandonment(attrs.AbandonedBy, attrs.AbandonReason, attrs.DecidedAt); err != nil {
 			return err
 		}
+	}
+	if canonical == WorkflowWaitingForDependency {
+		dependsOn, wakeWhen, err := ValidateDependency(attrs.DependsOn, attrs.WakeWhen)
+		if err != nil {
+			return err
+		}
+		if dependsOn == "" {
+			return fmt.Errorf("waiting-for-dependency needs dependsOn")
+		}
+		attrs.DependsOn, attrs.WakeWhen = dependsOn, wakeWhen
 	}
 	path := workflowRecordPath(planning)
 	if path == "" {
@@ -378,4 +403,143 @@ func terminalWorkflow(state string, options Options) (string, WorkflowAttrs) {
 		return WorkflowNeedsHuman, attrs
 	}
 	return WorkflowCompleted, WorkflowAttrs{}
+}
+
+// ValidateDependency is the write-time shape of a declared dependency wait.
+// The dependency names another issue or route; wakeWhen is the terminal state it
+// must reach, normally completed.
+func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
+	dependsOn = strings.TrimSpace(dependsOn)
+	wakeWhen = strings.TrimSpace(wakeWhen)
+	if dependsOn == "" {
+		if wakeWhen != "" {
+			return "", "", fmt.Errorf("wakeWhen %q needs dependsOn", wakeWhen)
+		}
+		return "", "", nil
+	}
+	if wakeWhen == "" {
+		wakeWhen = WorkflowCompleted
+	}
+	if wakeWhen != WorkflowCompleted && wakeWhen != WorkflowAbandoned {
+		return "", "", fmt.Errorf("wakeWhen %q is not a terminal state (completed or abandoned)", wakeWhen)
+	}
+	return dependsOn, wakeWhen, nil
+}
+
+// dependencyWorkflowState reads the declared dependency's recorded workflow
+// state. A canonical issue reference resolves through the storage geometry; an
+// absolute path resolves the run or route directory's state dir. A missing or
+// unreadable record is unrecorded, never a guessed state.
+func dependencyWorkflowState(planning planningRecord, ref string) (string, bool) {
+	stateDir := ""
+	if strings.HasPrefix(ref, "/") {
+		directory := ref
+		if info, err := os.Stat(ref); err == nil && info.Mode().IsRegular() {
+			directory = filepath.Dir(ref)
+		}
+		var record struct {
+			StateDir string `json:"stateDir"`
+		}
+		if body, err := os.ReadFile(filepath.Join(directory, "planning.json")); err == nil {
+			if json.Unmarshal(body, &record) == nil && strings.TrimSpace(record.StateDir) != "" {
+				stateDir = record.StateDir
+			}
+		}
+		if stateDir == "" {
+			stateDir = filepath.Join(directory, "state")
+		}
+	} else {
+		if strings.TrimSpace(planning.StorageRoot) == "" {
+			return "", false
+		}
+		repository, number, err := registry.ParseRef(ref)
+		if err != nil {
+			return "", false
+		}
+		layout, err := storage.Derive(planning.StorageRoot, repository, number)
+		if err != nil {
+			return "", false
+		}
+		stateDir = layout.StateDir
+	}
+	body, err := os.ReadFile(filepath.Join(stateDir, "workflow.json"))
+	if err != nil {
+		return "", false
+	}
+	record, err := DecodeWorkflowRecord(body)
+	if err != nil {
+		return "", false
+	}
+	return record.State, true
+}
+
+// dependencyDecision is what a declared dependency requires from the writer. An
+// empty state means the dependency is satisfied and the walk may proceed.
+type dependencyDecision struct {
+	state  string
+	attrs  WorkflowAttrs
+	reason string
+}
+
+// evaluateDependency decides the workflow state for a declared dependency. The
+// dependency's terminal decides: its wake state lets the walk proceed, an
+// abandoned one asks for a decision, a failed one fails the run, and an
+// unrecorded or non-terminal one parks the run without inferring anything.
+func evaluateDependency(planning planningRecord, dependsOn, wakeWhen string, now func() time.Time) (dependencyDecision, error) {
+	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
+	if err != nil {
+		return dependencyDecision{}, err
+	}
+	if dependsOn == "" {
+		return dependencyDecision{}, nil
+	}
+	attrs := WorkflowAttrs{DependsOn: dependsOn, WakeWhen: wakeWhen}
+	state, recorded := dependencyWorkflowState(planning, dependsOn)
+	switch {
+	case recorded && state == wakeWhen:
+		return dependencyDecision{}, nil
+	case recorded && state == WorkflowAbandoned:
+		attrs.Question = fmt.Sprintf("The dependency %s was abandoned; continue, revise, or abandon?", dependsOn)
+		attrs.Finding = fmt.Sprintf("dependency %s was abandoned and cannot satisfy the wait for %s", dependsOn, wakeWhen)
+		return dependencyDecision{state: WorkflowNeedsHuman, attrs: attrs, reason: attrs.Finding}, nil
+	case recorded && state == WorkflowFailed:
+		attrs.LastError = fmt.Sprintf("dependency %s failed", dependsOn)
+		return dependencyDecision{state: WorkflowFailed, attrs: attrs, reason: attrs.LastError}, nil
+	case recorded && state == WorkflowCompleted:
+		attrs.Question = fmt.Sprintf("The dependency %s completed but the wait requires %s; continue, revise, or abandon?", dependsOn, wakeWhen)
+		attrs.Finding = fmt.Sprintf("dependency %s completed but the wait requires %s", dependsOn, wakeWhen)
+		return dependencyDecision{state: WorkflowNeedsHuman, attrs: attrs, reason: attrs.Finding}, nil
+	default:
+		if now == nil {
+			now = time.Now
+		}
+		attrs.ParkedAt = now().UTC().Format(time.RFC3339Nano)
+		attrs.Finding = fmt.Sprintf("waiting for dependency %s to reach %s", dependsOn, wakeWhen)
+		return dependencyDecision{state: WorkflowWaitingForDependency, attrs: attrs, reason: attrs.Finding}, nil
+	}
+}
+
+// holdForDependency records a declared dependency wait and parks the run. The
+// journal row is not a visit: replay ignores it, so a resume after the
+// dependency completes starts where the run left off and the wait spends none
+// of the state's budget. It returns held=false when the dependency is satisfied.
+func holdForDependency(planning planningRecord, options Options, journal *Journal, runDir string, now func() time.Time) (string, bool, error) {
+	decision, err := evaluateDependency(planning, options.DependsOn, options.WakeWhen, now)
+	if err != nil {
+		return "", false, err
+	}
+	if decision.state == "" {
+		return "", false, nil
+	}
+	if err := journal.Append(Entry{
+		RunID: planning.RunID, Outcome: "dependency-wait",
+		Reason: decision.reason, At: now().UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		return "", false, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	recordWorkflow(planning, "", "", decision.state, decision.attrs, now)
+	if leaf, _, leafErr := resolveLeaf(planning, runDir, ""); leafErr == nil && leaf != "" {
+		markSuspended(planning, leaf)
+	}
+	return decision.reason, true, nil
 }
