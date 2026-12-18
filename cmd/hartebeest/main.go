@@ -616,6 +616,10 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		"how long a blocked lease acquisition waits before retrying (backs off exponentially)")
 	leasePendingTimeout := set.Duration("lease-pending-timeout", execution.DefaultLeasePendingTimeout,
 		"how long a route may wait for a held lease before stopping (negative disables the deadline)")
+	abandonedBy := set.String("abandoned-by", "",
+		"authorized actor for an abandoned terminal (human:<identity> or policy:<name>)")
+	abandonReason := set.String("abandon-reason", "", "the authorized reason for an abandoned terminal")
+	decidedAt := set.String("decided-at", "", "RFC3339 decision time for an abandoned terminal (defaults to now)")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -624,6 +628,17 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	if *accept != "evidence" {
 		return fmt.Errorf("%w: --accept evidence is required", errUsage)
+	}
+	if *abandonedBy != "" || *abandonReason != "" {
+		if *abandonedBy == "" || *abandonReason == "" {
+			return fmt.Errorf("%w: --abandoned-by and --abandon-reason are required together", errUsage)
+		}
+		if *decidedAt == "" {
+			*decidedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+		if err := execution.ValidateAbandonment(*abandonedBy, *abandonReason, *decidedAt); err != nil {
+			return fmt.Errorf("%w: %v", errUsage, err)
+		}
 	}
 	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
 		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
@@ -659,6 +674,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
+		AbandonedBy: *abandonedBy, AbandonReason: *abandonReason, DecidedAt: *decidedAt,
 		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 		HookProgram: *hookProgram, HookTimeout: *hookTimeout,
 	}

@@ -143,6 +143,15 @@ func TestAHeldLeaseIsRecordedAndRetriedWithoutStopping(t *testing.T) {
 		if len(record.Pending.Blockers) != 1 || record.Pending.Blockers[0].Resource != "build:global" {
 			t.Fatalf("pending blockers = %+v", record.Pending.Blockers)
 		}
+		workflow, err := readWorkflowRecord(planning)
+		if err != nil || workflow == nil {
+			t.Fatalf("workflow pending: %+v %v", workflow, err)
+		}
+		if workflow.State != WorkflowWaitingForLease || workflow.RetryCount != 1 ||
+			len(workflow.PendingLease) != 1 || workflow.PendingLease[0] != "build:global" ||
+			!strings.Contains(workflow.HeldBy, "other/project#9") || workflow.ExpiresAt == "" {
+			t.Fatalf("workflow wait = %+v", workflow)
+		}
 	}
 	client.onRelease = func() {
 		// The deferred release runs while the hold is still published.
@@ -280,6 +289,13 @@ func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
 	if record.State != LeaseStateNone {
 		t.Fatalf("state = %q, want none after the stop", record.State)
 	}
+	workflow, workflowErr := readWorkflowRecord(planning)
+	if workflowErr != nil || workflow == nil || workflow.State != WorkflowFailed {
+		t.Fatalf("workflow = %+v %v, want failed", workflow, workflowErr)
+	}
+	if !strings.Contains(workflow.LastError, "deadline expired") {
+		t.Fatalf("workflow lastError = %q", workflow.LastError)
+	}
 	if got := client.attempts(); got < 2 {
 		t.Fatalf("acquisitions = %d, want at least two attempts", got)
 	}
@@ -294,7 +310,7 @@ func TestLeasePendingCancellationStopsWithTheBlocker(t *testing.T) {
 	}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	client.onAttempt = func(int) { cancel() }
-	_, _, options := blockedFixture(t, client, time.Hour, time.Hour)
+	_, planning, options := blockedFixture(t, client, time.Hour, time.Hour)
 	_, err := Run(ctx, options)
 	if err == nil {
 		t.Fatal("Run() error = nil, want cancellation to stop")
@@ -303,6 +319,10 @@ func TestLeasePendingCancellationStopsWithTheBlocker(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q must contain %q", err, want)
 		}
+	}
+	workflow, workflowErr := readWorkflowRecord(planning)
+	if workflowErr != nil || workflow == nil || workflow.State != WorkflowNeedsHuman || workflow.Question == "" {
+		t.Fatalf("workflow = %+v %v, want needs-human with a question", workflow, workflowErr)
 	}
 }
 

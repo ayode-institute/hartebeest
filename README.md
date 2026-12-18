@@ -155,7 +155,8 @@ Storage v2 puts one issue's whole record under its leaf project and number:
     ├── plans/<run-id>/             # accepted route, planning record, reply
     ├── evidence/<run-id>/          # verdict and per-step evidence copies
     └── state/                      # ready/launch/config, liveness.json,
-                                    # supervision.json, lease.json, opencode.db
+                                    # supervision.json, lease.json,
+                                    # workflow.json, opencode.db
 ```
 
 `<leaf-project>` is the registry address's project (dots become hyphens, for
@@ -245,6 +246,36 @@ path, the deferred release returns the lease, and the journal records a
 `lease-release` row with the lease id and keys (or the release error). SIGKILL
 cannot run that path; the lease then survives until its TTL, and Eland reports
 the stop as a bypassed release.
+
+### `state/workflow.json`
+
+The writer also publishes the canonical workflow state beside the lease
+snapshot. This is separate from the route machine and from the liveness verdict:
+
+| State | Meaning |
+|---|---|
+| `queued` | admitted by Eland, not started |
+| `active` | executing, including fixing a failed gate |
+| `waiting-for-lease` | waiting on a named Kudu lease held elsewhere |
+| `needs-human` | parked for an authorized decision |
+| `failed` | the runner/environment could not proceed; resumable after repair |
+| `completed` | positive terminal |
+| `abandoned` | negative terminal with an authorized decision |
+
+Attributes such as `gate`, `gateResult`, `lastError`, `retryCount`,
+`pendingLease`, `heldBy`, `expiresAt`, `question`, `finding`, `abandonedBy`,
+`abandonReason` and `decidedAt` travel with the state; they are never states
+themselves. A gate failure is `gateResult=failed` on `active` or `needs-human`,
+never `gate-failed`.
+
+A lease denial records `waiting-for-lease` with the pending keys, holder, expiry
+and retry count. A deadline expiry records `failed` with `lastError`; a
+decision-required stop records `needs-human` with a question. The negative
+terminal is written as `abandoned` only when `--abandoned-by` and
+`--abandon-reason` name an authorized `human:` or `policy:` actor and carry a
+`decidedAt`; otherwise the writer records `needs-human` and asks for the
+decision. Readers accept the legacy `lease-pending` and queue tokens for one
+release, but writers emit only the canonical values.
 
 ## The state machine
 

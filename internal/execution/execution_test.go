@@ -28,6 +28,7 @@ import (
 
 func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json"), evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"), evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json")})
+	freezeWorkflowStateDir(t, fixture)
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +50,9 @@ func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 	}
 	if len(journal.Entries()) != 5 {
 		t.Fatalf("journal should record each routing decision too: %d entries", len(journal.Entries()))
+	}
+	if workflow, err := readWorkflowRecord(planningFromFixture(t, fixture)); err != nil || workflow == nil || workflow.State != WorkflowCompleted {
+		t.Fatalf("workflow = %+v %v, want completed", workflow, err)
 	}
 	// The writer lock is held for the process's lifetime, so a test that reads the
 	// journal through the writer path must release it before resuming: otherwise
@@ -142,6 +146,7 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	freezeWorkflowStateDir(t, fixture)
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -156,6 +161,14 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 	want := []string{"selected-1->implemented", "implemented-1->selected", "selected-2->abandoned", "abandoned-1->"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("walk = %v; want %v", got, want)
+	}
+	planning, err := loadPlanning(outcome.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow, err := readWorkflowRecord(planning)
+	if err != nil || workflow == nil || workflow.State != WorkflowNeedsHuman || workflow.Question == "" {
+		t.Fatalf("unauthorized abandon workflow = %+v %v, want needs-human", workflow, err)
 	}
 	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
 	if err != nil {
@@ -856,6 +869,33 @@ func routeDocumentWith(t *testing.T, machinePath string, locks map[string][]stri
 
 // completedEntries counts the journal's step completions, ignoring the routing
 // records that document each decision.
+func freezeWorkflowStateDir(t *testing.T, fixture *runFixture) planningRecord {
+	t.Helper()
+	runDir := filepath.Dir(fixture.planning)
+	planning, err := loadPlanning(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planning.StateDir = t.TempDir()
+	encoded, err := json.Marshal(planning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return planning
+}
+
+func planningFromFixture(t *testing.T, fixture *runFixture) planningRecord {
+	t.Helper()
+	planning, err := loadPlanning(filepath.Dir(fixture.planning))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return planning
+}
+
 func completedEntries(entries []Entry) int {
 	count := 0
 	for _, entry := range entries {
@@ -1217,5 +1257,43 @@ func TestRunMarksTheLeafLiveWhileItsStepRuns(t *testing.T) {
 	}
 	if _, liveErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(liveErr) {
 		t.Fatalf("the live link survived the stop: %v", liveErr)
+	}
+}
+
+// A negative terminal is abandoned only when the operator's authorized decision
+// is present. Without it the writer parks the workflow at needs-human.
+func TestRunRecordsAnAuthorizedAbandonedTerminal(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("selected-2", "work.selected", "artifact-selected-2.json"),
+		evidenceReply("abandoned-1", "work.abandoned", "artifact-abandoned.json"),
+	})
+	for name, body := range map[string]string{
+		"artifact-selected.json":    `{"outcome":"selected"}`,
+		"artifact-implemented.json": `{"outcome":"retry"}`,
+		"artifact-selected-2.json":  `{"outcome":"rejected"}`,
+		"artifact-abandoned.json":   `{"outcome":"abandoned"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freezeWorkflowStateDir(t, fixture)
+	options := fixture.options(fixture.planning)
+	options.AbandonedBy = "human:operator"
+	options.AbandonReason = "scope withdrawn"
+	options.DecidedAt = "2026-12-18T20:00:00Z"
+	outcome, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Terminal != "abandoned" {
+		t.Fatalf("terminal = %q, want abandoned", outcome.Terminal)
+	}
+	workflow, err := readWorkflowRecord(planningFromFixture(t, fixture))
+	if err != nil || workflow == nil || workflow.State != WorkflowAbandoned ||
+		workflow.AbandonedBy != "human:operator" || workflow.AbandonReason != "scope withdrawn" {
+		t.Fatalf("workflow = %+v %v", workflow, err)
 	}
 }
