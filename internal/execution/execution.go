@@ -375,8 +375,12 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			return nil, "", nil, fmt.Errorf("%w: replaying %s: %v", ErrExecution, entry.StepID, err)
 		}
 		previous, current = entry.State, next
-		position.enteredState(current)
 	}
+	// A completed entry's re-selected edge is provisional: a following routed
+	// entry is authoritative because convergence can override it. Append only what
+	// the walk actually entered. When the journal ends without a routed row, the
+	// re-selected next state is the resumed current state.
+	position.enteredState(current)
 	return position, current, replayed, nil
 }
 
