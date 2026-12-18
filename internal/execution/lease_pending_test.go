@@ -70,6 +70,14 @@ func (d *deniedLease) Shrink(_ context.Context, _ kudu.ShrinkRequest) (kudu.Shri
 	return kudu.ShrinkResult{}, nil
 }
 
+func (d *deniedLease) Expand(_ context.Context, req kudu.ExpandRequest) (kudu.ExpandResult, error) {
+	grants := make([]kudu.ResourceGrant, 0, len(req.Resources))
+	for _, resource := range req.Resources {
+		grants = append(grants, kudu.ResourceGrant{Resource: resource, Fence: 1})
+	}
+	return kudu.ExpandResult{Lease: kudu.Lease{ID: req.LeaseID, Resources: grants}}, nil
+}
+
 func (d *deniedLease) attempts() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -311,6 +319,9 @@ func (f failingLease) Release(context.Context, kudu.ReleaseRequest) (kudu.Releas
 }
 func (f failingLease) Shrink(context.Context, kudu.ShrinkRequest) (kudu.ShrinkResult, error) {
 	return kudu.ShrinkResult{}, nil
+}
+func (f failingLease) Expand(context.Context, kudu.ExpandRequest) (kudu.ExpandResult, error) {
+	return kudu.ExpandResult{}, f.err
 }
 
 // A real infrastructure error is not contention: it stops as before and is not

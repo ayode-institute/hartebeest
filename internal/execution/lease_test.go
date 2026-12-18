@@ -48,6 +48,14 @@ func (r *recordingLease) Shrink(_ context.Context, _ kudu.ShrinkRequest) (kudu.S
 	return kudu.ShrinkResult{}, nil
 }
 
+func (r *recordingLease) Expand(_ context.Context, req kudu.ExpandRequest) (kudu.ExpandResult, error) {
+	grants := make([]kudu.ResourceGrant, 0, len(req.Resources))
+	for _, resource := range req.Resources {
+		grants = append(grants, kudu.ResourceGrant{Resource: resource, Fence: 1})
+	}
+	return kudu.ExpandResult{Lease: kudu.Lease{ID: req.LeaseID, Resources: grants}}, nil
+}
+
 // readyLeaseID reads the lease id the fixture's Klipspringer was launched with.
 func readyLeaseID(t *testing.T, runDir, step string) string {
 	t.Helper()
