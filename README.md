@@ -155,7 +155,7 @@ Storage v2 puts one issue's whole record under its leaf project and number:
     ├── plans/<run-id>/             # accepted route, planning record, reply
     ├── evidence/<run-id>/          # verdict and per-step evidence copies
     └── state/                      # ready/launch/config, liveness.json,
-                                    # supervision.json, opencode.db
+                                    # supervision.json, lease.json, opencode.db
 ```
 
 `<leaf-project>` is the registry address's project (dots become hyphens, for
@@ -194,6 +194,29 @@ next integer in the leaf and a row is deduplicated by run, step and outcome, so
 a replay cannot duplicate a transition. If the registry append fails, Hartebeest
 logs it and continues; `status` and `resume` read the authoritative
 `journal.jsonl` and append any missing rows.
+
+### `state/lease.json`
+
+A live route also publishes a local lease snapshot beside `liveness.json` and
+`supervision.json`. It is replaced atomically and is not part of the route
+journal: a lease wait is not a route transition.
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `issue`, `run`, `step`, `instance` | row version, writing instant, and the route and visit the row describes |
+| `state` | `none`, `lease-pending`, or `held` |
+| `leaseId`, `keys`, `acquiredAt`, `expiresAt` | present when `held`; `expiresAt` moves with each renewal |
+| `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `attempt`, `since` and `deadline` |
+
+The writer records `none` from the first step onward, so a reader can
+distinguish "no lease held" from a missing record ("not recorded"). A route
+waiting for a held resource stays live and retries with bounded backoff; it
+records `lease-pending` rather than stopping, and the leaf is not marked
+suspended. The retry interval and pending deadline are launch parameters
+(`--lease-retry-interval`, `--lease-pending-timeout`). A deadline expiry or
+cancellation is a clean stop whose reason names the blocking key and holder. A
+write failure is logged and never fails the route; the reader then reports
+"not recorded" rather than a guessed value.
 
 ## The state machine
 

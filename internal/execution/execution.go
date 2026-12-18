@@ -89,6 +89,13 @@ type Options struct {
 	LeaseClient lease.Client
 	// LeaseTTL overrides the lease lifetime. Zero takes the package default.
 	LeaseTTL time.Duration
+	// LeaseRetryInterval is how long a blocked acquisition waits before the next
+	// attempt. Zero takes DefaultLeaseRetryInterval; the delay backs off
+	// exponentially up to a bounded maximum.
+	LeaseRetryInterval time.Duration
+	// LeasePendingTimeout bounds how long a route may wait for a held lease. Zero
+	// takes DefaultLeasePendingTimeout; a negative value disables the deadline.
+	LeasePendingTimeout time.Duration
 
 	// HookProgram, when set, is run after every routed transition with the
 	// transition envelope on stdin. It is a side effect: a failure is recorded
@@ -167,6 +174,10 @@ type Report struct {
 	// State is the last @state row: the current route state/result. It is nil
 	// when the run has not selected an issue or has no row yet.
 	State *StateRow
+	// Lease is the writer's local lease snapshot, when one was recorded. A nil
+	// value with LeaseError empty means the writer recorded nothing.
+	Lease      *LeaseRecord
+	LeaseError string
 }
 
 type planningRecord struct {
@@ -396,6 +407,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// a stop, an abandoned step or a cancelled context. The release is deferred
 	// here, before any step can take one, so no path can skip it.
 	var holder *lease.Holder
+	// leaseStep and leaseInstance are what the holder's observer publishes with
+	// the snapshot; they follow the route as it advances.
+	leaseStep, leaseInstance := "", ""
+	leaseRecordStarted := false
 	schedule := newSpanSchedule(accepted)
 	defer func() {
 		if holder == nil {
@@ -575,6 +590,23 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			ensureKeys = schedule.acquisition(accepted, current, stepKeys)
 			purpose = "route lease, first span open at " + current
 		}
+		leaseStep, leaseInstance = current, id
+		// The run writer owns the board's live link: the leaf is live from the
+		// moment its step begins until the step ends. The link is published before
+		// the lease block, so a route waiting for a held lease is still visible: a
+		// wait is not a stop and must not read as one.
+		markLive(planning, leaf)
+		if !leaseRecordStarted {
+			// Every live route records "no lease held" before its first span opens.
+			// That is different from a missing record, which a reader must report as
+			// "not recorded" rather than infer.
+			if recordErr := writeLeaseRecord(planning, LeaseRecord{
+				State: LeaseStateNone, Step: current, Instance: id,
+			}, now); recordErr != nil {
+				warnState("lease record: %v", recordErr)
+			}
+			leaseRecordStarted = true
+		}
 		if len(ensureKeys) > 0 {
 			if holder == nil {
 				client := options.LeaseClient
@@ -591,9 +623,20 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				if options.LeaseTTL > 0 {
 					holderOptions = append(holderOptions, lease.WithTTL(options.LeaseTTL))
 				}
+				// The observer publishes the hold and its live expiry. It runs from
+				// the renewer as well as the run loop, so a renewal moves expiresAt
+				// without a reader computing it.
+				holderOptions = append(holderOptions, lease.WithObserver(func(snapshot lease.Snapshot) {
+					if recordErr := writeLeaseRecord(planning, heldLeaseRecord(snapshot, leaseStep, leaseInstance), now); recordErr != nil {
+						warnState("lease record: %v", recordErr)
+					}
+				}))
 				holder = lease.New(client, holderOptions...)
 			}
 			if lost := holder.Lost(); lost != nil {
+				if recordErr := writeLeaseRecord(planning, LeaseRecord{State: LeaseStateNone, Step: current, Instance: id}, now); recordErr != nil {
+					warnState("lease record: %v", recordErr)
+				}
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
 			}
 			if spanMode && len(schedule.held) > 0 {
@@ -608,14 +651,73 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					}
 				}
 			}
-			leaseID, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
-				Producer: "hartebeest",
-				Subject:  issueRef,
-				Run:      planning.RunID,
-				Instance: id,
-			}, purpose)
-			if leaseErr != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+			retryInterval := options.LeaseRetryInterval
+			if retryInterval <= 0 {
+				retryInterval = DefaultLeaseRetryInterval
+			}
+			pendingTimeout := options.LeasePendingTimeout
+			if pendingTimeout == 0 {
+				pendingTimeout = DefaultLeasePendingTimeout
+			}
+			var pendingSince time.Time
+			attempt := 0
+			leaseID := ""
+			for {
+				acquired, leaseErr := holder.Ensure(ctx, ensureKeys, kudu.HolderInput{
+					Producer: "hartebeest",
+					Subject:  issueRef,
+					Run:      planning.RunID,
+					Instance: id,
+				}, purpose)
+				if leaseErr == nil {
+					leaseID = acquired
+					break
+				}
+				var denied *kudu.DeniedError
+				if !errors.As(leaseErr, &denied) {
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+				}
+				attempt++
+				if pendingSince.IsZero() {
+					pendingSince = now()
+				}
+				blockers := leaseBlockers(denied.Blockers)
+				var deadline time.Time
+				if pendingTimeout > 0 {
+					deadline = pendingSince.Add(pendingTimeout)
+				}
+				pending := &LeasePending{
+					Keys:     append([]string(nil), ensureKeys...),
+					Blockers: blockers,
+					Attempt:  attempt,
+					Since:    pendingSince.UTC().Format(time.RFC3339Nano),
+				}
+				if !deadline.IsZero() {
+					pending.Deadline = deadline.UTC().Format(time.RFC3339Nano)
+				}
+				if recordErr := writeLeaseRecord(planning, LeaseRecord{
+					State: LeaseStatePending, Step: current, Instance: id, Pending: pending,
+				}, now); recordErr != nil {
+					warnState("lease record: %v", recordErr)
+				}
+				if !deadline.IsZero() && !now().Before(deadline) {
+					if recordErr := writeLeaseRecord(planning, LeaseRecord{State: LeaseStateNone, Step: current, Instance: id}, now); recordErr != nil {
+						warnState("lease record: %v", recordErr)
+					}
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+						infrastructure(fmt.Errorf("lease pending deadline expired after %s: %s", pendingTimeout, leaseBlockerSummary(blockers))))
+				}
+				timer := time.NewTimer(leaseRetryDelay(retryInterval, attempt))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					if recordErr := writeLeaseRecord(planning, LeaseRecord{State: LeaseStateNone, Step: current, Instance: id}, now); recordErr != nil {
+						warnState("lease record: %v", recordErr)
+					}
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+						infrastructure(fmt.Errorf("lease pending canceled: %s", leaseBlockerSummary(blockers))))
+				case <-timer.C:
+				}
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
 			if spanMode {
@@ -671,10 +773,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			InstanceRunDir: instanceDir,
 		})
-		// The run writer owns the board's live link: the leaf is live from the
-		// moment its step is launched until the step ends. The agent log's own
-		// claim is an internal lock and cannot overwrite this.
-		markLive(planning, leaf)
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
 			stopWatch()
@@ -1067,6 +1165,18 @@ func Status(runDir string, storageRoot ...string) (*Report, error) {
 		} else {
 			report.State = row
 		}
+	}
+	// A legacy run may have been resumed against an explicit storage root, so the
+	// state directory resolved for this read wins over the receipt's empty one.
+	leasePlanning := planning
+	if store.enabled() {
+		leasePlanning.StateDir = store.paths.StateDir
+	}
+	leaseRecord, leaseErr := readLeaseRecord(leasePlanning)
+	if leaseErr != nil {
+		report.LeaseError = leaseErr.Error()
+	} else {
+		report.Lease = leaseRecord
 	}
 	return report, nil
 }

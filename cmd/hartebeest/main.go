@@ -603,6 +603,10 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for each launch's ready file")
 	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
 	maxDuration := set.Duration("max-duration", 0, "optional total cap per step (0 = none)")
+	leaseRetryInterval := set.Duration("lease-retry-interval", execution.DefaultLeaseRetryInterval,
+		"how long a blocked lease acquisition waits before retrying (backs off exponentially)")
+	leasePendingTimeout := set.Duration("lease-pending-timeout", execution.DefaultLeasePendingTimeout,
+		"how long a route may wait for a held lease before stopping (negative disables the deadline)")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -645,6 +649,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
 		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 		HookProgram: *hookProgram, HookTimeout: *hookTimeout,
 	}
@@ -858,6 +863,31 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 	if report.State != nil {
 		fmt.Fprintf(stdout, "state %d %s -> %s %s terminal=%t\n",
 			report.State.Seq, report.State.From, report.State.To, report.State.Outcome, report.State.Terminal)
+	}
+	switch {
+	case report.LeaseError != "":
+		fmt.Fprintf(stdout, "lease unreadable: %s\n", report.LeaseError)
+	case report.Lease == nil:
+		fmt.Fprintf(stdout, "lease not recorded\n")
+	default:
+		record := report.Lease
+		fmt.Fprintf(stdout, "lease %s", record.State)
+		if record.LeaseID != "" {
+			fmt.Fprintf(stdout, " id=%s", record.LeaseID)
+		}
+		if len(record.Keys) > 0 {
+			fmt.Fprintf(stdout, " keys=%s", strings.Join(record.Keys, ","))
+		}
+		if record.ExpiresAt != "" {
+			fmt.Fprintf(stdout, " expires=%s", record.ExpiresAt)
+		}
+		if record.Pending != nil {
+			fmt.Fprintf(stdout, " attempt=%d", record.Pending.Attempt)
+			if record.Pending.Deadline != "" {
+				fmt.Fprintf(stdout, " deadline=%s", record.Pending.Deadline)
+			}
+		}
+		fmt.Fprintln(stdout)
 	}
 	return nil
 }

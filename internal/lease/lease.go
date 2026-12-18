@@ -54,18 +54,30 @@ var (
 // of it, so two missed renewals still leave a third of the TTL as margin.
 const DefaultTTL = 15 * time.Minute
 
+// Snapshot is what a holder currently holds, as a reader may publish it. The
+// token never appears: callers publish the lease id, the keys and the timing.
+type Snapshot struct {
+	ID         string
+	Keys       []string
+	AcquiredAt time.Time
+	ExpiresAt  time.Time
+}
+
 // Holder acquires one lease for one segment and keeps it alive.
 type Holder struct {
-	client Client
-	ttl    time.Duration
-	now    func() time.Time
-	logf   func(format string, args ...any)
+	client   Client
+	ttl      time.Duration
+	now      func() time.Time
+	logf     func(format string, args ...any)
+	observer func(Snapshot)
 
-	mu    sync.Mutex
-	id    string
-	token string
-	keys  []string
-	lost  error
+	mu         sync.Mutex
+	id         string
+	token      string
+	keys       []string
+	acquiredAt time.Time
+	expiresAt  time.Time
+	lost       error
 
 	stopRenew chan struct{}
 	renewDone chan struct{}
@@ -102,6 +114,35 @@ func WithLogger(logf func(format string, args ...any)) Option {
 	}
 }
 
+// WithObserver is called with the holder's snapshot whenever the hold changes:
+// acquired, shrunk, renewed or released. It runs outside the holder's lock, so
+// the observer may do I/O; a slow observer delays the operation that published
+// the snapshot (and the renewer), never the holder's own lock.
+func WithObserver(observer func(Snapshot)) Option {
+	return func(h *Holder) {
+		if observer != nil {
+			h.observer = observer
+		}
+	}
+}
+
+// notify publishes the current snapshot. It copies under the lock and calls the
+// observer after releasing it.
+func (h *Holder) notify() {
+	h.mu.Lock()
+	snapshot := Snapshot{
+		ID:         h.id,
+		Keys:       append([]string(nil), h.keys...),
+		AcquiredAt: h.acquiredAt,
+		ExpiresAt:  h.expiresAt,
+	}
+	observer := h.observer
+	h.mu.Unlock()
+	if observer != nil {
+		observer(snapshot)
+	}
+}
+
 // New returns a holder that has not yet acquired anything.
 func New(client Client, options ...Option) *Holder {
 	holder := &Holder{client: client, ttl: DefaultTTL, now: time.Now, logf: func(string, ...any) {}}
@@ -130,6 +171,19 @@ func (h *Holder) Lost() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.lost
+}
+
+// Snapshot returns what the holder currently holds. A released or unacquired
+// holder returns an empty snapshot.
+func (h *Holder) Snapshot() Snapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return Snapshot{
+		ID:         h.id,
+		Keys:       append([]string(nil), h.keys...),
+		AcquiredAt: h.acquiredAt,
+		ExpiresAt:  h.expiresAt,
+	}
 }
 
 // Ensure acquires the segment's lease on first use and returns its id. The same
@@ -171,12 +225,18 @@ func (h *Holder) Ensure(ctx context.Context, keys []string, holder kudu.HolderIn
 	h.id = grant.Lease.ID
 	h.token = grant.Token
 	h.keys = normalized
+	h.acquiredAt = grant.Lease.AcquiredAt
+	if h.acquiredAt.IsZero() {
+		h.acquiredAt = h.now().UTC()
+	}
+	h.expiresAt = grant.Lease.ExpiresAt
 	h.stopRenew = make(chan struct{})
 	h.renewDone = make(chan struct{})
 	stopRenew, renewDone := h.stopRenew, h.renewDone
 	h.mu.Unlock()
 
 	h.logf("lease %s held for %v, ttl %s", grant.Lease.ID, normalized, h.ttl)
+	h.notify()
 	go h.renew(stopRenew, renewDone)
 	return grant.Lease.ID, nil
 }
@@ -202,14 +262,19 @@ func (h *Holder) Shrink(ctx context.Context, keys []string) error {
 	if missing := outside(drop, held); len(missing) > 0 {
 		return fmt.Errorf("lease: cannot shrink %s: not held", strings.Join(missing, ", "))
 	}
-	if _, err := h.client.Shrink(ctx, kudu.ShrinkRequest{LeaseID: id, Token: token, Resources: drop}); err != nil {
+	result, err := h.client.Shrink(ctx, kudu.ShrinkRequest{LeaseID: id, Token: token, Resources: drop})
+	if err != nil {
 		return fmt.Errorf("lease: shrink %s: %w", id, err)
 	}
 	h.mu.Lock()
 	h.keys = subtract(h.keys, drop)
+	if result.Lease != nil {
+		h.expiresAt = result.Lease.ExpiresAt
+	}
 	remaining := append([]string(nil), h.keys...)
 	h.mu.Unlock()
 	h.logf("lease %s shrank by %v, holding %v", id, drop, remaining)
+	h.notify()
 	return nil
 }
 
@@ -218,7 +283,6 @@ func (h *Holder) Shrink(ctx context.Context, keys []string) error {
 func (h *Holder) Release(ctx context.Context) error {
 	h.mu.Lock()
 	id, token := h.id, h.token
-	h.id, h.token, h.keys = "", "", nil
 	stopRenew, renewDone := h.stopRenew, h.renewDone
 	h.stopRenew, h.renewDone = nil, nil
 	h.mu.Unlock()
@@ -227,11 +291,21 @@ func (h *Holder) Release(ctx context.Context) error {
 		<-renewDone
 	}
 	if id == "" {
+		h.notify()
 		return nil
 	}
+	// The hold is still published until the store confirms the release: a reader
+	// must not show "none" while the lease still prevents a sibling. The renewer
+	// has stopped, so a failed release is a hold that will expire rather than one
+	// that is still kept alive.
 	if _, err := h.client.Release(ctx, kudu.ReleaseRequest{LeaseID: id, Token: token}); err != nil && !errors.Is(err, kudu.ErrLeaseNotFound) && !errors.Is(err, kudu.ErrLeaseExpired) {
 		return fmt.Errorf("lease: release %s: %w", id, err)
 	}
+	h.mu.Lock()
+	h.id, h.token, h.keys = "", "", nil
+	h.acquiredAt, h.expiresAt = time.Time{}, time.Time{}
+	h.mu.Unlock()
+	h.notify()
 	h.logf("lease %s released", id)
 	return nil
 }
@@ -260,9 +334,17 @@ func (h *Holder) renew(stop <-chan struct{}, done chan<- struct{}) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), interval)
-		_, err := h.client.Renew(ctx, kudu.RenewRequest{LeaseID: id, Token: token, TTL: h.ttl})
+		result, err := h.client.Renew(ctx, kudu.RenewRequest{LeaseID: id, Token: token, TTL: h.ttl})
 		cancel()
 		if err == nil {
+			if !result.Lease.ExpiresAt.IsZero() {
+				h.mu.Lock()
+				if h.id == id {
+					h.expiresAt = result.Lease.ExpiresAt
+				}
+				h.mu.Unlock()
+				h.notify()
+			}
 			continue
 		}
 		h.mu.Lock()

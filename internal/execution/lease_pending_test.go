@@ -1,0 +1,343 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/lease"
+	"github.com/ayode-institute/hartebeest/internal/registry"
+	"github.com/ayode-institute/kudu"
+)
+
+// deniedLease answers a fixed number of acquisitions with the store's refusal,
+// then grants. The callbacks let a test observe the snapshot while the run is
+// waiting and while it holds the lease.
+type deniedLease struct {
+	mu        sync.Mutex
+	denies    int
+	acquires  int
+	blockers  []kudu.Blocker
+	grant     kudu.Grant
+	onAttempt func(attempt int)
+	onRelease func()
+	released  int
+}
+
+func (d *deniedLease) Acquire(_ context.Context, _ kudu.AcquireRequest) (kudu.Grant, error) {
+	d.mu.Lock()
+	d.acquires++
+	attempt := d.acquires
+	onAttempt := d.onAttempt
+	d.mu.Unlock()
+	if onAttempt != nil {
+		onAttempt(attempt)
+	}
+	if attempt <= d.denies {
+		return kudu.Grant{}, &kudu.DeniedError{Blockers: d.blockers}
+	}
+	return d.grant, nil
+}
+
+func (d *deniedLease) Renew(_ context.Context, _ kudu.RenewRequest) (kudu.RenewResult, error) {
+	return kudu.RenewResult{}, nil
+}
+
+func (d *deniedLease) Release(_ context.Context, _ kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	d.mu.Lock()
+	d.released++
+	onRelease := d.onRelease
+	d.mu.Unlock()
+	if onRelease != nil {
+		onRelease()
+	}
+	return kudu.ReleaseResult{}, nil
+}
+
+func (d *deniedLease) Shrink(_ context.Context, _ kudu.ShrinkRequest) (kudu.ShrinkResult, error) {
+	return kudu.ShrinkResult{}, nil
+}
+
+func (d *deniedLease) attempts() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.acquires
+}
+
+func blockedFixture(t *testing.T, client lease.Client, retry, timeout time.Duration) (*runFixture, planningRecord, Options) {
+	t.Helper()
+	fixture := newFixtureWithLocks(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+	}, map[string][]string{"implemented": {"build:global"}})
+	runDir := filepath.Dir(fixture.planning)
+	planning, err := loadPlanning(runDir)
+	if err != nil {
+		t.Fatalf("loadPlanning: %v", err)
+	}
+	// The lease snapshot lives in the storage-v2 state directory, but the fixture
+	// does not need a full storage root to exercise it: freeze the directory the
+	// writer would have been given.
+	planning.StateDir = t.TempDir()
+	encoded, err := json.Marshal(planning)
+	if err != nil {
+		t.Fatalf("encode planning: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatalf("write planning: %v", err)
+	}
+	if leaseRecordPath(planning) == "" {
+		t.Fatal("the fixture must freeze a state directory for the lease snapshot")
+	}
+	options := fixture.options(fixture.planning)
+	options.LeaseClient = client
+	options.LeaseRetryInterval = retry
+	options.LeasePendingTimeout = timeout
+	return fixture, planning, options
+}
+
+// A held resource is normal serialization: the route records the pending key
+// and holder, waits, then proceeds on the grant without a stopped transition.
+func TestAHeldLeaseIsRecordedAndRetriedWithoutStopping(t *testing.T) {
+	client := &deniedLease{denies: 2}
+	var planning planningRecord
+	client.onAttempt = func(attempt int) {
+		if attempt != 2 {
+			return
+		}
+		// The first denial has been recorded; the second attempt is about to run.
+		record, err := readLeaseRecord(planning)
+		if err != nil || record == nil {
+			t.Fatalf("pending record: %+v %v", record, err)
+		}
+		if record.State != LeaseStatePending {
+			t.Fatalf("state = %q, want %q", record.State, LeaseStatePending)
+		}
+		if record.Pending == nil || record.Pending.Attempt != 1 {
+			t.Fatalf("pending = %+v, want attempt 1", record.Pending)
+		}
+		if len(record.Pending.Keys) != 1 || record.Pending.Keys[0] != "build:global" {
+			t.Fatalf("pending keys = %v", record.Pending.Keys)
+		}
+		if len(record.Pending.Blockers) != 1 || record.Pending.Blockers[0].Resource != "build:global" {
+			t.Fatalf("pending blockers = %+v", record.Pending.Blockers)
+		}
+	}
+	client.onRelease = func() {
+		// The deferred release runs while the hold is still published.
+		record, err := readLeaseRecord(planning)
+		if err != nil || record == nil {
+			t.Fatalf("held record: %+v %v", record, err)
+		}
+		if record.State != LeaseStateHeld || record.LeaseID != "lse_ours" {
+			t.Fatalf("record = %+v, want the held lease", record)
+		}
+		if len(record.Keys) != 1 || record.Keys[0] != "build:global" {
+			t.Fatalf("held keys = %v", record.Keys)
+		}
+		if record.ExpiresAt == "" {
+			t.Fatal("held record must carry the expiry the holder knows")
+		}
+	}
+	client.blockers = []kudu.Blocker{{
+		Resource: "build:global", LeaseID: "lse_other",
+		Holder:    kudu.Holder{Producer: "hartebeest", Subject: "other/project#9", Run: "run-other"},
+		ExpiresAt: time.Date(2026, 12, 18, 5, 52, 52, 0, time.UTC),
+		Fence:     20,
+	}}
+	client.grant = kudu.Grant{
+		Lease: kudu.Lease{ID: "lse_ours", ExpiresAt: time.Now().Add(time.Hour)},
+		Token: "tok",
+	}
+	_, loaded, options := blockedFixture(t, client, time.Millisecond, time.Second)
+	planning = loaded
+
+	outcome, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Stopped != "" {
+		t.Fatalf("run stopped at %s, want it to proceed on the grant", outcome.Stopped)
+	}
+	if got := client.attempts(); got != 3 {
+		t.Fatalf("acquisitions = %d, want two denials and one grant", got)
+	}
+	record, err := readLeaseRecord(planning)
+	if err != nil || record == nil {
+		t.Fatalf("final record: %+v %v", record, err)
+	}
+	if record.State != LeaseStateNone {
+		t.Fatalf("final state = %q, want %q after release", record.State, LeaseStateNone)
+	}
+}
+
+// The leaf is live while the route waits: a wait is not a stop, and a reader
+// must have an instance to show.
+func TestLeaseWaitKeepsTheLeafLive(t *testing.T) {
+	client := &deniedLease{denies: 2}
+	var liveSeen int
+	liveKey := ""
+	client.onAttempt = func(attempt int) {
+		if attempt > 2 || liveKey == "" {
+			return
+		}
+		if _, err := os.Lstat(filepath.Join(registryRootForTest, "_live", liveKey)); err == nil {
+			liveSeen++
+		}
+	}
+	client.blockers = []kudu.Blocker{{
+		Resource: "build:global", LeaseID: "lse_other",
+		Holder:    kudu.Holder{Producer: "hartebeest", Run: "run-other"},
+		ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	client.grant = kudu.Grant{Lease: kudu.Lease{ID: "lse_ours", ExpiresAt: time.Now().Add(time.Hour)}, Token: "tok"}
+	_, planning, options := blockedFixture(t, client, time.Millisecond, time.Second)
+	registryRootForTest = t.TempDir()
+	planning.RegistryRoot = registryRootForTest
+	planning.Project = "project"
+	planning.Issue = 1
+	leaf, err := registry.Leaf(registryRootForTest, planning.Project, planning.Issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planning.RegistryLeaf = leaf
+	liveKey = filepath.Base(leaf)
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rewritePlanning(t, filepath.Dir(options.RoutePath), planning)
+	outcome, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Stopped != "" {
+		t.Fatalf("run stopped: %s", outcome.Stopped)
+	}
+	if liveSeen != 2 {
+		t.Fatalf("the leaf was live on %d of 2 waiting attempts, want both", liveSeen)
+	}
+}
+
+// registryRootForTest is the root the live-link assertion reads. Only one
+// lease-wait test uses it.
+var registryRootForTest string
+
+// rewritePlanning persists a planning record the test altered.
+func rewritePlanning(t *testing.T, runDir string, planning planningRecord) {
+	t.Helper()
+	encoded, err := json.Marshal(planning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A pending deadline stops cleanly and names the blocking key and holder.
+func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
+	client := &deniedLease{denies: 100, blockers: []kudu.Blocker{{
+		Resource: "build:global", LeaseID: "lse_other",
+		Holder:    kudu.Holder{Producer: "hartebeest", Run: "run-other"},
+		ExpiresAt: time.Date(2026, 12, 18, 5, 52, 52, 0, time.UTC),
+		Fence:     20,
+	}}}
+	_, planning, options := blockedFixture(t, client, time.Millisecond, 20*time.Millisecond)
+	_, err := Run(context.Background(), options)
+	if err == nil {
+		t.Fatal("Run() error = nil, want the pending deadline to stop")
+	}
+	for _, want := range []string{"deadline expired", "build:global", "hartebeest"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must contain %q", err, want)
+		}
+	}
+	record, readErr := readLeaseRecord(planning)
+	if readErr != nil || record == nil {
+		t.Fatalf("record: %+v %v", record, readErr)
+	}
+	if record.State != LeaseStateNone {
+		t.Fatalf("state = %q, want none after the stop", record.State)
+	}
+	if got := client.attempts(); got < 2 {
+		t.Fatalf("acquisitions = %d, want at least two attempts", got)
+	}
+}
+
+// Cancellation during the wait is a clean stop that names the blocker.
+func TestLeasePendingCancellationStopsWithTheBlocker(t *testing.T) {
+	client := &deniedLease{denies: 100, blockers: []kudu.Blocker{{
+		Resource: "build:global", LeaseID: "lse_other",
+		Holder:    kudu.Holder{Producer: "hartebeest", Run: "run-other"},
+		ExpiresAt: time.Date(2026, 12, 18, 5, 52, 52, 0, time.UTC),
+	}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	client.onAttempt = func(int) { cancel() }
+	_, _, options := blockedFixture(t, client, time.Hour, time.Hour)
+	_, err := Run(ctx, options)
+	if err == nil {
+		t.Fatal("Run() error = nil, want cancellation to stop")
+	}
+	for _, want := range []string{"canceled", "build:global", "hartebeest"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must contain %q", err, want)
+		}
+	}
+}
+
+type failingLease struct{ err error }
+
+func (f failingLease) Acquire(context.Context, kudu.AcquireRequest) (kudu.Grant, error) {
+	return kudu.Grant{}, f.err
+}
+func (f failingLease) Renew(context.Context, kudu.RenewRequest) (kudu.RenewResult, error) {
+	return kudu.RenewResult{}, nil
+}
+func (f failingLease) Release(context.Context, kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	return kudu.ReleaseResult{}, nil
+}
+func (f failingLease) Shrink(context.Context, kudu.ShrinkRequest) (kudu.ShrinkResult, error) {
+	return kudu.ShrinkResult{}, nil
+}
+
+// A real infrastructure error is not contention: it stops as before and is not
+// retried.
+func TestLeaseInfrastructureErrorStillStops(t *testing.T) {
+	_, planning, options := blockedFixture(t, failingLease{err: errors.New("store broken")}, time.Millisecond, time.Second)
+	_, err := Run(context.Background(), options)
+	if err == nil || !strings.Contains(err.Error(), "store broken") {
+		t.Fatalf("error = %v, want the infrastructure cause", err)
+	}
+	record, readErr := readLeaseRecord(planning)
+	if readErr != nil || record == nil {
+		t.Fatalf("record: %+v %v", record, readErr)
+	}
+	if record.State != LeaseStateNone {
+		t.Fatalf("state = %q, want none", record.State)
+	}
+}
+
+func TestLeaseRetryDelayBacksOffAndIsBounded(t *testing.T) {
+	if got := leaseRetryDelay(time.Second, 1); got != time.Second {
+		t.Fatalf("attempt 1 = %s, want the base interval", got)
+	}
+	if got := leaseRetryDelay(time.Second, 3); got != 4*time.Second {
+		t.Fatalf("attempt 3 = %s, want 4s", got)
+	}
+	if got := leaseRetryDelay(time.Second, 100); got != maxLeaseRetryInterval {
+		t.Fatalf("a long wait = %s, want the bounded maximum", got)
+	}
+}
