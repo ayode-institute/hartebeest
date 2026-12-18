@@ -25,6 +25,7 @@ type fakeClient struct {
 	shrinks    []kudu.ShrinkRequest
 	acquireErr error
 	renewErr   error
+	grant      kudu.Grant
 }
 
 func (f *fakeClient) Acquire(_ context.Context, req kudu.AcquireRequest) (kudu.Grant, error) {
@@ -33,6 +34,9 @@ func (f *fakeClient) Acquire(_ context.Context, req kudu.AcquireRequest) (kudu.G
 	f.acquires = append(f.acquires, req)
 	if f.acquireErr != nil {
 		return kudu.Grant{}, f.acquireErr
+	}
+	if f.grant.Lease.ID != "" {
+		return f.grant, nil
 	}
 	return kudu.Grant{Lease: kudu.Lease{ID: "lse_1"}, Token: "tok"}, nil
 }
@@ -65,6 +69,44 @@ func (f *fakeClient) counts() (acquire, renew, release, shrink int) {
 }
 
 var holderInput = kudu.HolderInput{Producer: "hartebeest", Run: "run-1"}
+
+// TestObserverSeesTheHoldAndItsRelease pins the snapshot a reader publishes: the
+// id, keys and expiry appear on acquisition, the keys shrink with the hold, and
+// release reports an empty snapshot. The token never appears.
+func TestObserverSeesTheHoldAndItsRelease(t *testing.T) {
+	acquired := time.Date(2026, 12, 18, 5, 22, 52, 0, time.UTC)
+	expires := acquired.Add(time.Hour)
+	client := &fakeClient{}
+	client.grant = kudu.Grant{
+		Lease: kudu.Lease{ID: "lse_9", AcquiredAt: acquired, ExpiresAt: expires},
+		Token: "tok",
+	}
+	var snapshots []Snapshot
+	holder := New(client, WithTTL(time.Hour), WithObserver(func(snapshot Snapshot) {
+		snapshots = append(snapshots, snapshot)
+	}))
+	if _, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if len(snapshots) != 1 {
+		t.Fatalf("snapshots = %d, want one on acquisition", len(snapshots))
+	}
+	if got := snapshots[0]; got.ID != "lse_9" || len(got.Keys) != 2 || !got.ExpiresAt.Equal(expires) || !got.AcquiredAt.Equal(acquired) {
+		t.Fatalf("acquisition snapshot = %+v", got)
+	}
+	if err := holder.Shrink(context.Background(), []string{"build:global"}); err != nil {
+		t.Fatalf("Shrink() error = %v", err)
+	}
+	if len(snapshots) != 2 || len(snapshots[1].Keys) != 1 || snapshots[1].Keys[0] != "stack:dev/api/blue" {
+		t.Fatalf("shrink snapshot = %+v", snapshots)
+	}
+	if err := holder.Release(context.Background()); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+	if len(snapshots) != 3 || snapshots[2].ID != "" {
+		t.Fatalf("release snapshot = %+v, want an empty hold", snapshots)
+	}
+}
 
 // TestEnsureAcquiresOnceForTheSegment is the rule the design rests on: the first
 // locked step's keys are the segment's, and every later step reuses that lease.
