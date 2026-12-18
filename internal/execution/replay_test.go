@@ -151,3 +151,34 @@ func TestReplayRecordsSpanStatesInOrder(t *testing.T) {
 		t.Fatalf("resumed schedule keys = %v, want the span held at s1", keys)
 	}
 }
+
+// The release row is the other half of the lease record. It is evidence about
+// the hold, not a step, so a resume reads it and continues.
+func TestReplayReadsALeaseReleaseRowAndContinues(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"triaged": {Agents: []string{"dispatcher"}, Next: []machine.Edge{{To: "planned"}}},
+			"planned": {Agents: []string{"planner"}, Next: []machine.Edge{{To: "triaged"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "triaged", Steps: map[string]route.Step{
+		"triaged": {Agent: "dispatcher", Objective: "select"},
+		"planned": {Agent: "planner", Objective: "plan"},
+	}}
+	entries := []Entry{
+		{StepID: "triaged-1", State: "triaged", Outcome: "completed"},
+		{StepID: "triaged-1", State: "triaged", Outcome: "routed", FromState: "triaged", ToState: "planned"},
+		{StepID: "planned-1", State: "planned", Outcome: "lease-release", Reason: "released lse_15 keys=build:global"},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("a journal holding a lease-release row was refused: %v", err)
+	}
+	if current != "planned" {
+		t.Fatalf("current = %q, want planned", current)
+	}
+	if position.attempts["planned"] != 0 {
+		t.Fatalf("release row counted as an attempt: %+v", position.attempts)
+	}
+}

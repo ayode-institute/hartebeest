@@ -198,8 +198,9 @@ logs it and continues; `status` and `resume` read the authoritative
 ### `state/lease.json`
 
 A live route also publishes a local lease snapshot beside `liveness.json` and
-`supervision.json`. It is replaced atomically and is not part of the route
-journal: a lease wait is not a route transition.
+`supervision.json`. It is replaced atomically. The intermediate wait is not a
+route transition, so it stays out of the journal; the final release is recorded
+there with its outcome.
 
 | Field | Meaning |
 |---|---|
@@ -218,13 +219,18 @@ cancellation is a clean stop whose reason names the blocking key and holder. A
 write failure is logged and never fails the route; the reader then reports
 "not recorded" rather than a guessed value.
 
-A lease span is a **region of the walk**, not a pair of one-shot flags. It opens
-on entry to `fromNode`, stays open while the current state can still reach
-`throughNode`, and closes on the first transition to a state that cannot reach
-it. A loop that returns to `fromNode` therefore keeps the same lease across every
-pass; `onExhausted` needs no special case, because it is just a state that either
-can or cannot reach the span end. Conservative over-hold is deliberate: if the
-route could still reach the end, the lease stays held.
+A lease span is a **region of the walk**, not a pair of one-shot flags. A
+`fromNode`..`throughNode` span opens on entry to `fromNode`, stays open while the
+current state can still reach `throughNode`, and closes on the first transition
+to a state that cannot reach it. A loop that returns to `fromNode` therefore
+keeps the same lease across every pass; `onExhausted` needs no special case,
+because it is just a state that either can or cannot reach the span end.
+
+An `atNode` span is active only at that exact state. The next transition closes
+it, even when the route can loop back later, because the state that needed the
+resource is no longer running. A later re-entry opens a new epoch. A future span
+is not acquired merely because the walk can still reach it: when the walk enters
+the span, the holder expands the lease it already holds or acquires a new one.
 
 A definitive exit ends that span epoch. A later entry to `fromNode` starts a new
 epoch: if the run still holds a lease for other spans, the holder atomically
@@ -233,6 +239,12 @@ a new lease. A resumed process reconstructs the open and closed spans from the
 journal's completed and routed rows before it acquires anything, so a resume
 inside a span does not run unprotected and a resume after the exit does not
 re-hold a finished span.
+
+SIGINT and SIGTERM are stops, not aborts. Execution returns through its cleanup
+path, the deferred release returns the lease, and the journal records a
+`lease-release` row with the lease id and keys (or the release error). SIGKILL
+cannot run that path; the lease then survives until its TTL, and Eland reports
+the stop as a bypassed release.
 
 ## The state machine
 

@@ -17,9 +17,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/catalog"
@@ -584,6 +586,13 @@ func withRecorded(flags launchSelection, provided map[string]bool, recorded exec
 	return flags
 }
 
+// runContext is the signal-aware context a run executes under. SIGINT and
+// SIGTERM are stops, not aborts: execution returns through its cleanup path and
+// the deferred release gives the lease back before the process exits.
+func runContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	set := flag.NewFlagSet("run", flag.ContinueOnError)
 	set.SetOutput(stderr)
@@ -653,13 +662,19 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
 		HookProgram: *hookProgram, HookTimeout: *hookTimeout,
 	}
+	// A stop by signal is a normal route stop, not a process abort: execution
+	// returns through its cleanup path, and the deferred release gives the lease
+	// back before this command exits. SIGKILL cannot run a handler; the lease
+	// then survives until its TTL, which Eland reports.
+	ctx, stop := runContext()
+	defer stop()
 	// One relaunch is the fallback for a refusal whose steer never reached a live
 	// session. The wait in reply.NextAssistantAnswer keeps the normal race out of
 	// this path; a session that is already gone gets one fresh instance, and the
 	// second stop stands.
 	var outcome *execution.Outcome
 	for attempt := 0; ; attempt++ {
-		outcome, err = execution.Run(context.Background(), options)
+		outcome, err = execution.Run(ctx, options)
 		if err == nil || attempt > 0 || outcome == nil || !outcome.Retryable {
 			break
 		}

@@ -296,6 +296,11 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// Refusing the row made every leased route unresumable (#8123:
 			// "journal entry 62 has outcome \"lease\"").
 			continue
+		case "lease-release":
+			// The writer recorded the lease it gave back on the way out. Like the
+			// acquisition row it is evidence about the hold, not a step of the
+			// walk, so a resume ignores it.
+			continue
 		case "hook-failed":
 			// A state-transition hook that could not answer passes the transition — the
 			// answer already met the state's own checks — but the failure is recorded so
@@ -443,9 +448,19 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := holder.Release(releaseCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "hartebeest: release lease: %v\n", err)
+		leaseID := holder.ID()
+		keys := holder.Keys()
+		releaseErr := holder.Release(releaseCtx)
+		// A run that never took a lease has nothing to report. A failed release
+		// is journaled as a failure: the process is exiting, and the next reader
+		// must be able to tell a confirmed release from a hold left to expire.
+		if leaseID == "" {
+			return
 		}
+		if releaseErr != nil {
+			fmt.Fprintf(os.Stderr, "hartebeest: release lease: %v\n", releaseErr)
+		}
+		appendLeaseRelease(journal, planning, leaseStep, leaseInstance, leaseID, keys, releaseErr)
 	}()
 	// A steer delivered while the run was stopped — or left beside the journal by a run
 	// that could not adopt it — is folded in before the walk is replayed, so the record
@@ -618,7 +633,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if spanMode {
 			schedule.advance(current)
 			stepKeys = accepted.NodeLeaseKeys(schedule.states)
-			ensureKeys = schedule.acquisition(accepted, current, stepKeys)
+			ensureKeys = schedule.acquisition(stepKeys)
 			purpose = "route lease, first span open at " + current
 		}
 		leaseStep, leaseInstance = current, id
@@ -652,12 +667,21 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(lost))
 				}
 				if len(ensureKeys) == 0 {
+					leaseID, keys := holder.ID(), holder.Keys()
 					if releaseErr := holder.Release(ctx); releaseErr != nil {
+						appendLeaseRelease(journal, planning, current, id, leaseID, keys, releaseErr)
 						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(releaseErr))
 					}
+					appendLeaseRelease(journal, planning, current, id, leaseID, keys, nil)
 					schedule.held = nil
-				} else if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
-					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
+				} else {
+					leaseID, keys := holder.ID(), holder.Keys()
+					if shrinkErr := holder.Shrink(ctx, stale); shrinkErr != nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(shrinkErr))
+					}
+					if holder.ID() == "" {
+						appendLeaseRelease(journal, planning, current, id, leaseID, keys, nil)
+					}
 				}
 			}
 		}
