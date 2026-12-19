@@ -85,6 +85,35 @@ func TestProjectionDropsRoleDescriptions(t *testing.T) {
 	}
 }
 
+// The per-agent exit schema is Hartebeest's step contract, not the gateway's
+// policy. Blesbok's policy document declares only selection and choices, so the
+// projection must drop it.
+func TestProjectionDropsAgentExitSchema(t *testing.T) {
+	document := []byte(`{"providers":{"p":{"api":"chat-completions"}},` +
+		`"agents":{"a":{"selection":"price","choices":[],` +
+		`"exitSchema":{"version":1,"artifacts":[{"name":"plan.accepted"}]}}}}`)
+	projected, err := (&Config{raw: document}).Projection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(projected, []byte("exitSchema")) || bytes.Contains(projected, []byte("plan.accepted")) {
+		t.Fatalf("projection carries the Hartebeest exit schema: %s", projected)
+	}
+	var decoded struct {
+		Agents map[string]map[string]json.RawMessage `json:"agents"`
+	}
+	if err := json.Unmarshal(projected, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	fields := decoded.Agents["a"]
+	if _, ok := fields["selection"]; !ok {
+		t.Fatalf("projection lost selection: %s", projected)
+	}
+	if _, ok := fields["choices"]; !ok {
+		t.Fatalf("projection lost choices: %s", projected)
+	}
+}
+
 // The MCP servers and each role's permitted subset are Hartebeest's: Blesbok
 // strict-decodes its policy document and refuses an unknown node or agent field,
 // so the projection must drop both.
@@ -125,5 +154,33 @@ func TestProjectionDropsTheLeaseAllowList(t *testing.T) {
 	}
 	if bytes.Contains(projected, []byte("leases")) {
 		t.Fatalf("the projection leaks the lease allow-list: %s", projected)
+	}
+}
+
+// The allow-list is the defence: a field added to the configuration after this
+// test was written must not reach the gateway merely because nobody remembered
+// to delete it. entrySchema is the case that motivated the list.
+func TestProjectionDropsAnyFieldTheGatewayDoesNotDeclare(t *testing.T) {
+	document := []byte(`{"providers":{"p":{"api":"chat-completions"}},` +
+		`"agents":{"a":{"selection":"price","choices":[],` +
+		`"entrySchema":"schemas/entry.json","exitSchema":"schemas/exit.json",` +
+		`"leases":["build:global"],"someFutureKnob":true}}}`)
+	projected, err := (&Config{raw: document}).Projection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"entrySchema", "exitSchema", "leases", "someFutureKnob"} {
+		if bytes.Contains(projected, []byte(forbidden)) {
+			t.Fatalf("projection carried %q: %s", forbidden, projected)
+		}
+	}
+	var decoded struct {
+		Agents map[string]map[string]json.RawMessage `json:"agents"`
+	}
+	if err := json.Unmarshal(projected, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded.Agents["a"]["selection"]; !ok {
+		t.Fatalf("projection lost selection: %s", projected)
 	}
 }

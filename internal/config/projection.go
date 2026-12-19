@@ -35,7 +35,7 @@ func (c *Config) Projection() ([]byte, error) {
 			return nil, refuse("projection: %s is missing", required)
 		}
 	}
-	filtered, err := withoutDescriptions(document["agents"])
+	filtered, err := projectAgents(document["agents"])
 	if err != nil {
 		return nil, refuse("projection: %v", err)
 	}
@@ -47,24 +47,35 @@ func (c *Config) Projection() ([]byte, error) {
 	return projected, nil
 }
 
-// withoutDescriptions removes the reader-facing `description` from every agent
-// entry, leaving the fields the policy document declares. A malformed agents
-// node is refused here rather than handed to Blesbok to discover.
-func withoutDescriptions(raw json.RawMessage) (json.RawMessage, error) {
+// gatewayAgentFields are the only agent-entry fields Blesbok's policy document
+// declares. Everything else on an entry belongs to Hartebeest -- the reader-facing
+// description, the permitted MCP subset, the lease allow-list, and the step's
+// entry and exit schemas -- and is dropped here. Blesbok strict-decodes its
+// policy, so an extra field is a refused launch.
+//
+// This is an allow-list on purpose. Its predecessor deleted a named set, and the
+// step-contract work added `exitSchema` to the configuration without adding it to
+// that set, so every step handed the gateway a field it refuses. A new field now
+// has to be named here before it can reach the gateway.
+var gatewayAgentFields = []string{"selection", "choices"}
+
+// projectAgents renders the agents node the gateway may see, keeping only the
+// fields the policy document declares. A malformed agents node is refused here
+// rather than handed to Blesbok to discover.
+func projectAgents(raw json.RawMessage) (json.RawMessage, error) {
 	var agents map[string]map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &agents); err != nil {
 		return nil, err
 	}
-	for _, fields := range agents {
-		// Blesbok's policy document declares only selection and choices; a role's
-		// permitted MCP subset is Hartebeest's, not the gateway's.
-		delete(fields, "description")
-		delete(fields, "mcp")
-		// The lease allow-list is Hartebeest's too: a sibling project's policy
-		// document declares selection and choices, and an unknown field there is a
-		// refused launch ("run configuration refused" — the diagnostic printed the
-		// child stderr that said exactly that).
-		delete(fields, "leases")
+	projected := make(map[string]map[string]json.RawMessage, len(agents))
+	for name, fields := range agents {
+		kept := make(map[string]json.RawMessage, len(gatewayAgentFields))
+		for _, key := range gatewayAgentFields {
+			if value, ok := fields[key]; ok {
+				kept[key] = value
+			}
+		}
+		projected[name] = kept
 	}
-	return json.Marshal(agents)
+	return json.Marshal(projected)
 }
