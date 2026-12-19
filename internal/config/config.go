@@ -42,7 +42,28 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/catalog"
 	"github.com/ayode-institute/hartebeest/internal/packet"
+	"github.com/ayode-institute/hartebeest/internal/schema"
 )
+
+// AgentSchema is one agent's declared step contract: what the step may be
+// handed on entry, and what it must produce before its exit is accepted. Both
+// halves are optional; an agent that declares neither keeps the behaviour it
+// had before the node existed.
+type AgentSchema struct {
+	Entry     *schema.Schema
+	Exit      *schema.Schema
+	EntryPath string
+	ExitPath  string
+}
+
+// Declared reports whether either half of the contract exists.
+func (s AgentSchema) Declared() bool { return s.Entry != nil || s.Exit != nil }
+
+// agentSchemaRef is the pointer pair as the document writes it.
+type agentSchemaRef struct {
+	Entry string
+	Exit  string
+}
 
 // ErrConfig classifies every document Hartebeest refuses, so a caller can
 // report a load failure without inspecting the message.
@@ -113,6 +134,10 @@ type Config struct {
 	mcp             MCP
 	leases          map[string][]string
 
+	// Declared per agent by the document; resolved and parsed by Load.
+	schemaRefs   map[string]agentSchemaRef
+	agentSchemas map[string]AgentSchema
+
 	packets map[string]*packet.Packet
 	catalog *catalog.Catalog
 }
@@ -171,6 +196,10 @@ func Parse(raw []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	schemas, err := parseAgentSchemas(doc.Agents)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		raw:             append([]byte(nil), raw...),
 		agents:          sortedKeys(doc.Agents),
@@ -179,6 +208,7 @@ func Parse(raw []byte) (*Config, error) {
 		catalogPath:     catalogPath,
 		mcp:             mcp,
 		leases:          leases,
+		schemaRefs:      schemas,
 	}, nil
 }
 
@@ -260,6 +290,26 @@ func (c *Config) resolve(base string) error {
 			contracts[agent] = contract
 		}
 	}
+	c.agentSchemas = make(map[string]AgentSchema, len(c.schemaRefs))
+	for _, agent := range sortedKeys(c.schemaRefs) {
+		ref := c.schemaRefs[agent]
+		var resolved AgentSchema
+		if ref.Entry != "" {
+			parsed, path, err := loadAgentSchema(base, agent, "entrySchema", ref.Entry)
+			if err != nil {
+				return err
+			}
+			resolved.Entry, resolved.EntryPath = parsed, path
+		}
+		if ref.Exit != "" {
+			parsed, path, err := loadAgentSchema(base, agent, "exitSchema", ref.Exit)
+			if err != nil {
+				return err
+			}
+			resolved.Exit, resolved.ExitPath = parsed, path
+		}
+		c.agentSchemas[agent] = resolved
+	}
 	cat, err := catalog.Load(resolvePath(base, c.catalogPath))
 	if err != nil {
 		return fmt.Errorf("%w: capabilities: %w", ErrConfig, err)
@@ -280,6 +330,22 @@ func resolvePath(base, path string) string {
 		return filepath.Clean(path)
 	}
 	return filepath.Join(base, path)
+}
+
+// loadAgentSchema reads and parses one declared step contract. A missing,
+// unreadable or unenforceable schema is a refusal: the document pointed at it,
+// so a silent no-op would leave the contract declared and unchecked.
+func loadAgentSchema(base, agent, node, path string) (*schema.Schema, string, error) {
+	resolved := resolvePath(base, path)
+	raw, err := os.ReadFile(resolved)
+	if err != nil {
+		return nil, "", refuse("agents.%s.%s %q: %v", agent, node, path, err)
+	}
+	parsed, err := schema.Parse(resolved, raw)
+	if err != nil {
+		return nil, "", refuse("agents.%s.%s: %v", agent, node, err)
+	}
+	return parsed, resolved, nil
 }
 
 func parseSpecialAgents(raw map[string]json.RawMessage, agents map[string]json.RawMessage) (map[string]SpecialAgent, error) {
@@ -440,6 +506,65 @@ func parseMCP(raw json.RawMessage, agents map[string]json.RawMessage) (MCP, erro
 // what matters here is that every requirement a plan can express is declared by
 // the agent that will require it, so an undeclared requirement cannot appear at
 // runtime.
+// allowedAgentKeys is the closed set of keys one agent entry may carry. Any
+// other key is refused rather than dropped: a configuration that carries a node
+// the runtime does not read is a contract that looks landed and is inert, which
+// is the failure this check exists to prevent.
+var allowedAgentKeys = map[string]bool{
+	"selection":   true,
+	"choices":     true,
+	"description": true,
+	"mcp":         true,
+	"leases":      true,
+	"entrySchema": true,
+	"exitSchema":  true,
+}
+
+// parseAgentSchemas reads each agent's optional step contract pointers, and
+// refuses an agent entry that carries a key outside the closed set.
+func parseAgentSchemas(agents map[string]json.RawMessage) (map[string]agentSchemaRef, error) {
+	refs := map[string]agentSchemaRef{}
+	for _, agent := range sortedKeys(agents) {
+		body := agents[agent]
+		if len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return nil, refuse("agents.%s is not a valid document: %v", agent, err)
+		}
+		for key := range fields {
+			if !allowedAgentKeys[key] {
+				return nil, refuse("agents.%s declares unknown key %q; an agent entry may carry only %s",
+					agent, key, strings.Join(sortedKeys(allowedAgentKeys), ", "))
+			}
+		}
+		var ref agentSchemaRef
+		for key, target := range map[string]*string{"entrySchema": &ref.Entry, "exitSchema": &ref.Exit} {
+			raw, ok := fields[key]
+			if !ok {
+				continue
+			}
+			var path string
+			if err := json.Unmarshal(raw, &path); err != nil {
+				return nil, refuse("agents.%s.%s must be a path string: %v", agent, key, err)
+			}
+			if strings.TrimSpace(path) == "" {
+				return nil, refuse("agents.%s.%s must name a file; an empty path declares nothing", agent, key)
+			}
+			*target = path
+		}
+		if ref.Entry != "" || ref.Exit != "" {
+			refs[agent] = ref
+		}
+	}
+	return refs, nil
+}
+
+// AgentSchemas reports one agent's declared entry and exit contracts. An agent
+// that declares neither reports a zero value whose Declared is false.
+func (c *Config) AgentSchemas(agent string) AgentSchema { return c.agentSchemas[agent] }
+
 func parseLeases(agents map[string]json.RawMessage) (map[string][]string, error) {
 	permitted := map[string][]string{}
 	for agent, body := range agents {

@@ -1,0 +1,166 @@
+{
+  "$id": "https://ayode.institute/schemas/klipspringer/run-config/v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The document accepted by `klipspringer run --run-config`. Generated from the flag table Parse enforces; do not edit by hand.",
+  "properties": {
+    "options": {
+      "additionalProperties": false,
+      "properties": {
+        "agent-observer": {
+          "type": "boolean"
+        },
+        "attribution-entry-point": {
+          "type": "string"
+        },
+        "attribution-issue": {
+          "type": "integer"
+        },
+        "attribution-run-id": {
+          "type": "string"
+        },
+        "attribution-work-path": {
+          "type": "string"
+        },
+        "blesbok": {
+          "type": "string"
+        },
+        "capture-root": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "child-environment": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "config": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "entry-schema": {
+          "type": "string"
+        },
+        "exit-artifacts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exit-schema": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "issue-ref": {
+          "type": "string"
+        },
+        "live-links": {
+          "type": "boolean"
+        },
+        "log-dir": {
+          "type": "string"
+        },
+        "mcp-config": {
+          "type": "string"
+        },
+        "mcp-worktree": {
+          "type": "string"
+        },
+        "offline-test": {
+          "type": "boolean"
+        },
+        "opencode": {
+          "type": "string"
+        },
+        "parent-pid": {
+          "type": "integer"
+        },
+        "permissions": {
+          "type": "string"
+        },
+        "projectDirectory": {
+          "type": "string"
+        },
+        "prompt-file": {
+          "type": "string"
+        },
+        "provider-id": {
+          "enum": [
+            "blesbok",
+            "modelrouter"
+          ],
+          "type": "string"
+        },
+        "ready-file": {
+          "type": "string"
+        },
+        "redact-env": {
+          "type": "string"
+        },
+        "registry-leaf": {
+          "type": "string"
+        },
+        "report": {
+          "type": "string"
+        },
+        "review-id": {
+          "type": "string"
+        },
+        "review-segment-id": {
+          "type": "string"
+        },
+        "sassaby-root": {
+          "type": "string"
+        },
+        "state-dir": {
+          "type": "string"
+        },
+        "state-root": {
+          "type": "string"
+        },
+        "step": {
+          "type": "string"
+        },
+        "storage-root": {
+          "type": "string"
+        },
+        "tmpdir": {
+          "type": "string"
+        },
+        "tmpdir-root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "config",
+        "instructions",
+        "sassaby-root",
+        "state-root"
+      ],
+      "type": "object"
+    },
+    "parameters": {
+      "type": "object"
+    },
+    "version": {
+      "const": 1
+    }
+  },
+  "required": [
+    "version",
+    "options",
+    "parameters"
+  ],
+  "title": "klipspringer run-config v1",
+  "type": "object"
+}

@@ -36,6 +36,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
+	"github.com/ayode-institute/hartebeest/internal/schema"
 	"github.com/ayode-institute/kudu"
 )
 
@@ -845,6 +846,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, entryErr)
 			}
 		}
+		// The step declaration is the artifact that authorises what this step may
+		// require, so it is what an entry contract describes. Refuse before the
+		// agent starts rather than after it has produced work.
+		stepContract := configuration.AgentSchemas(step.Agent)
+		if err := validateStepEntry(stepContract.Entry, stepContract.EntryPath, current, step); err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
 			ConfigPath:       frozenPath(runDir, "agents.projection.json"),
@@ -963,6 +971,49 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// The agent has produced its answer; the instance is no longer live even
 		// while the harness drains it, so the live link cannot outlive the stop
 		// row the agent log writes on its way out.
+		// The exit contract is corrected HERE, while the session that can still take
+		// the correction is alive. Everything the check needs — the answer, the
+		// artifacts, the steer channel — exists before this point; after the stop it
+		// exists only as a diagnostic nobody can act on.
+		if contract := configuration.AgentSchemas(step.Agent); contract.Exit != nil {
+			since := answer.ID
+			corrected, correctionErr := correctEvidence(contract.Exit, contract.ExitPath, raw, correctionChannel{
+				parse: func(raw []byte) ([]EvidenceRecord, error) {
+					object, objectErr := reply.ExtractObject(raw)
+					if objectErr != nil {
+						return nil, objectErr
+					}
+					records, _, evidenceErr := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)
+					return records, evidenceErr
+				},
+				steer: func(text string) error {
+					_, steerErr := (sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password}).steer(ctx, text)
+					return steerErr
+				},
+				read: func() ([]byte, error) {
+					// Wait for a turn NEWER than the one just refused. Reading the
+					// newest turn again returns the same refused sentence, consumes
+					// every correction and stops a session that was about to answer.
+					next, nextErr := source.NextAssistantAnswer(ctx, since)
+					if nextErr != nil {
+						return nil, nextErr
+					}
+					since = next.ID
+					return []byte(next.Text), nil
+				},
+				onCorrection: func(attempt int, failure *schema.Failure) error {
+					return journal.Append(Entry{
+						RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+						InstanceRunDir: instanceDir, Outcome: "contract.correction",
+						Reason: fmt.Sprintf("attempt %d (%s): %s", attempt, contract.ExitPath, failure),
+					})
+				},
+			})
+			if correctionErr != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, correctionErr)
+			}
+			raw = corrected
+		}
 		clearLive(planning, leaf)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := session.Stop(stopCtx)
@@ -993,6 +1044,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			// artifact's declared shape HERE, in the step, so an agent can correct
 			// its reply instead of the route stopping at routing with the work done.
 			err = validateEvidenceShape(id, state.Evidence, records)
+		}
+		if err == nil {
+			// The agent's own exit contract, when it declares one, is checked at
+			// the same seam. The artifact names are the machine's; the document
+			// shape is the agent's.
+			contract := configuration.AgentSchemas(step.Agent)
+			err = validateEvidenceSchemas(contract.Exit, contract.ExitPath, id, records)
 		}
 		if err == nil && step.Spec != nil {
 			// A frozen api-check selection is a promise about what RAN. The
