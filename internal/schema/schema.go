@@ -18,7 +18,16 @@
 //
 // Supported constraints: type, enum, const, required, properties,
 // additionalProperties, items, pattern, minLength, maxLength, minimum, maximum,
-// minItems, maxItems.
+// minItems, maxItems, anyOf, oneOf.
+//
+// anyOf and oneOf are the one deliberate exception to the "one keyword, one
+// check" shape: they compose SUBSCHEMAS, each parsed by this same bounded
+// subset, so a nested unsupported keyword is still refused at parse time. They
+// exist because a contract sometimes describes a document that is one of several
+// alternatives -- a role-level envelope that carries route.archived or
+// work.abandoned, never both -- and the alternative (declare every property,
+// require none) accepts an empty document, which is the same false pass this
+// bound exists to prevent.
 package schema
 
 import (
@@ -55,6 +64,7 @@ var constraints = map[string]bool{
 	"minLength": true, "maxLength": true,
 	"minimum": true, "maximum": true,
 	"minItems": true, "maxItems": true,
+	"anyOf": true, "oneOf": true,
 }
 
 // Failure is one reason a document did not conform.
@@ -99,6 +109,9 @@ type Schema struct {
 	maximum   *float64
 	minItems  *int
 	maxItems  *int
+
+	anyOf []*Schema
+	oneOf []*Schema
 }
 
 // Parse reads one schema document. It refuses malformed JSON, an unsupported
@@ -238,6 +251,27 @@ func (s *Schema) apply(source, keyword string, raw json.RawMessage, path string)
 		case "maxItems":
 			s.maxItems = &value
 		}
+	case "anyOf", "oneOf":
+		var branches []json.RawMessage
+		if err := json.Unmarshal(raw, &branches); err != nil {
+			return refuse(source, "%s.%s must be an array of schemas: %v", path, keyword, err)
+		}
+		if len(branches) == 0 {
+			return refuse(source, "%s.%s must not be empty; a union with no alternative accepts nothing", path, keyword)
+		}
+		parsed := make([]*Schema, 0, len(branches))
+		for index, branchRaw := range branches {
+			child, err := parseNode(source, branchRaw, fmt.Sprintf("%s.%s[%d]", path, keyword, index))
+			if err != nil {
+				return err
+			}
+			parsed = append(parsed, child)
+		}
+		if keyword == "anyOf" {
+			s.anyOf = parsed
+		} else {
+			s.oneOf = parsed
+		}
 	case "minimum", "maximum":
 		value, err := parseNumber(source, raw, path+"."+keyword)
 		if err != nil {
@@ -278,6 +312,28 @@ func (s *Schema) validate(document any, path string) *Failure {
 	}
 	if len(s.types) > 0 && !s.matchesAnyType(document) {
 		return &Failure{Path: path, Found: render(document), Expected: "a JSON " + strings.Join(s.types, " or ")}
+	}
+	if len(s.anyOf) > 0 {
+		matched := 0
+		for _, branch := range s.anyOf {
+			if branch.validate(document, path) == nil {
+				matched++
+			}
+		}
+		if matched == 0 {
+			return &Failure{Path: path, Found: render(document), Expected: fmt.Sprintf("a document matching at least one of the %d anyOf alternatives", len(s.anyOf))}
+		}
+	}
+	if len(s.oneOf) > 0 {
+		matched := 0
+		for _, branch := range s.oneOf {
+			if branch.validate(document, path) == nil {
+				matched++
+			}
+		}
+		if matched != 1 {
+			return &Failure{Path: path, Found: render(document), Expected: fmt.Sprintf("a document matching exactly one of the %d oneOf alternatives, not %d", len(s.oneOf), matched)}
+		}
 	}
 	switch value := document.(type) {
 	case map[string]any:

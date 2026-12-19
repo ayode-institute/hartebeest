@@ -152,7 +152,7 @@ func TestLoadRefusesUnenforceableSchema(t *testing.T) {
 	}
 	// A constraint this validator does not implement must be refused, never
 	// ignored: ignoring it would pass a document that was never checked.
-	if err := os.WriteFile(filepath.Join(contracts, "exit.json"), []byte(`{"oneOf":[{"type":"object"}]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(contracts, "exit.json"), []byte(`{"patternProperties":{"^x":{"type":"string"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	agents := `{
@@ -164,7 +164,37 @@ func TestLoadRefusesUnenforceableSchema(t *testing.T) {
 	writeConfigFile(t, path, documentWithAgentContracts(agents))
 
 	_, err := Load(path)
-	assertRefused(t, err, "agents.implementer.exitSchema", "unsupported schema keyword", "oneOf")
+	assertRefused(t, err, "agents.implementer.exitSchema", "unsupported schema keyword", "patternProperties")
+}
+
+func TestLoadAcceptsAUnionExitContract(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "orchestrator", "implementer")
+	contracts := filepath.Join(dir, "contracts")
+	if err := os.MkdirAll(contracts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	union := `{"anyOf":[
+      {"type":"object","required":["route.archived"],"properties":{"route.archived":{"type":"object"}},"additionalProperties":false},
+      {"type":"object","required":["work.abandoned"],"properties":{"work.abandoned":{"type":"object"}},"additionalProperties":false}]}`
+	if err := os.WriteFile(filepath.Join(contracts, "exit.json"), []byte(union), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agents := `{
+    "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
+    "implementer": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}],
+      "exitSchema": "contracts/exit.json"}
+  }`
+	path := filepath.Join(dir, "agents.json")
+	writeConfigFile(t, path, documentWithAgentContracts(agents))
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load refused a union exit contract: %v", err)
+	}
+	if cfg.agentSchemas["implementer"].ExitPath == "" {
+		t.Fatal("implementer carries no resolved exit contract")
+	}
 }
 
 func TestDocumentWithoutContractsIsUnchanged(t *testing.T) {
