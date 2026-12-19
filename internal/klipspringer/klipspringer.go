@@ -212,6 +212,12 @@ func Encode(options Options) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrLaunch, err)
 	}
+	// The last moment before the child is told what to do: check the document
+	// against the contract the child enforces, rather than relying on the child
+	// to refuse it after a process has started.
+	if err := validateEnvelope(encoded); err != nil {
+		return nil, err
+	}
 	return append(encoded, '\n'), nil
 }
 
