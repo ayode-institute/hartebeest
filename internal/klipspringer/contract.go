@@ -80,3 +80,12 @@ func decodeDocument(raw []byte) (any, error) {
 	}
 	return document, nil
 }
+
+// ValidateVendoredContract reports whether this build can enforce the vendored
+// Klipspringer contract. Launchers check it once at startup so a malformed
+// vendor fails immediately and by name, rather than at the first Encode after a
+// route has already begun.
+func ValidateVendoredContract() error {
+	_, err := runConfigContract()
+	return err
+}

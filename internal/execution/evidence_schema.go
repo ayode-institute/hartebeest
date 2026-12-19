@@ -37,7 +37,7 @@ func validateStepEntry(entry *schema.Schema, entryPath, state string, step route
 	if entry == nil {
 		return nil
 	}
-	raw, err := json.Marshal(step)
+	raw, err := json.Marshal(stepEntryDocument(step))
 	if err != nil {
 		return fmt.Errorf("%w: state %s: step declaration cannot be rendered for its entry contract: %v", ErrExecution, state, err)
 	}
@@ -52,26 +52,69 @@ func validateStepEntry(entry *schema.Schema, entryPath, state string, step route
 	return nil
 }
 
-// validateEvidenceSchemas checks every artifact the step produced against its
-// agent's exit contract.
+// exitEnvelope assembles the step's exit document: evidence name -> the
+// artifact's own document.
+//
+// The contract describes this envelope, not one file. That is what lets it
+// require segments together and close the set, which a per-file check cannot
+// express: it can only say "each artifact conforms on its own".
+func exitEnvelope(records []EvidenceRecord) (map[string]any, *schema.Failure) {
+	envelope := make(map[string]any, len(records))
+	for _, record := range records {
+		if _, seen := envelope[record.Name]; seen {
+			return nil, &schema.Failure{
+				Path:     record.Name,
+				Found:    "two artifacts claiming the same evidence name",
+				Expected: "one artifact per evidence name",
+			}
+		}
+		body, err := os.ReadFile(record.Artifact)
+		if err != nil {
+			return nil, &schema.Failure{Path: record.Name, Found: "no readable artifact", Expected: "a JSON object for this segment"}
+		}
+		document, err := decodeContractDocument(body)
+		if err != nil {
+			return nil, &schema.Failure{Path: record.Name, Found: "not a JSON object", Expected: "a JSON object for this segment"}
+		}
+		envelope[record.Name] = document
+	}
+	return envelope, nil
+}
+
+// stepEntryDocument renders the step declaration as the document an entry
+// contract describes.
+//
+// It is built explicitly rather than by marshalling route.Step, because that
+// type marks mcp, locks and spec omitempty: an absent key is not the same
+// statement as an empty one, and a contract requiring mcp could never be
+// satisfied by a step that legitimately declares none.
+func stepEntryDocument(step route.Step) map[string]any {
+	document := map[string]any{
+		"agent":     step.Agent,
+		"objective": step.Objective,
+		"mcp":       append([]string{}, step.MCP...),
+		"locks":     append([]string{}, step.Locks...),
+		"spec":      nil,
+	}
+	if step.Spec != nil {
+		document["spec"] = step.Spec
+	}
+	return document
+}
+
+// validateEvidenceSchemas checks the step's assembled exit against its agent's
+// exit contract: one call, one failure at a precise nested path.
 func validateEvidenceSchemas(exit *schema.Schema, exitPath, stepID string, records []EvidenceRecord) error {
 	if exit == nil {
 		return nil
 	}
-	for _, record := range records {
-		body, err := os.ReadFile(record.Artifact)
-		if err != nil {
-			return fmt.Errorf("%w: step %s evidence %q: %v", ErrExecution, stepID, record.Name, err)
-		}
-		document, err := decodeContractDocument(body)
-		if err != nil {
-			return fmt.Errorf("%w: step %s evidence %q is not a JSON object, so it cannot satisfy its exit contract %s: %v",
-				ErrExecution, stepID, record.Name, exitPath, err)
-		}
-		if failure := exit.Validate(document); failure != nil {
-			return fmt.Errorf("%w: step %s evidence %q (%s) does not satisfy its exit contract %s: %s; correct the artifact and submit again",
-				ErrExecution, stepID, record.Name, record.Artifact, exitPath, failure)
-		}
+	envelope, failure := exitEnvelope(records)
+	if failure == nil {
+		failure = exit.Validate(envelope)
+	}
+	if failure != nil {
+		return fmt.Errorf("%w: step %s: the step's exit does not satisfy its exit contract %s: %s; correct the artifact and submit again",
+			ErrExecution, stepID, exitPath, failure)
 	}
 	return nil
 }
@@ -91,26 +134,17 @@ func decodeContractDocument(raw []byte) (any, error) {
 	return document, nil
 }
 
-// exitContractFailure reports the first artifact that does not satisfy the exit
-// contract, or nil when every artifact does.
+// exitContractFailure reports why the step's assembled exit does not satisfy the
+// contract, or nil when it does.
 func exitContractFailure(exit *schema.Schema, records []EvidenceRecord) *schema.Failure {
 	if exit == nil {
 		return nil
 	}
-	for _, record := range records {
-		body, err := os.ReadFile(record.Artifact)
-		if err != nil {
-			return &schema.Failure{Path: record.Artifact, Found: "no readable artifact", Expected: "the artifact the exit contract describes"}
-		}
-		document, err := decodeContractDocument(body)
-		if err != nil {
-			return &schema.Failure{Path: record.Artifact, Found: "not a JSON object", Expected: "a JSON object matching the exit contract"}
-		}
-		if failure := exit.Validate(document); failure != nil {
-			return failure
-		}
+	envelope, failure := exitEnvelope(records)
+	if failure != nil {
+		return failure
 	}
-	return nil
+	return exit.Validate(envelope)
 }
 
 // maxContractCorrections bounds the in-session correction. A step gets one pass

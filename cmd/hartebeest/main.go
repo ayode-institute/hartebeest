@@ -27,6 +27,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/catalog"
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/execution"
+	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/planner"
 	"github.com/ayode-institute/hartebeest/internal/registry"
@@ -104,6 +105,13 @@ the accepted shape and the refusals Hartebeest applies.
 `
 
 func main() {
+	// A vendored contract this build cannot enforce would otherwise fail at the
+	// first launch, after a route has begun. Fail here, by name, before anything
+	// starts.
+	if err := klipspringer.ValidateVendoredContract(); err != nil {
+		fmt.Fprintf(os.Stderr, "hartebeest: %v\n", err)
+		os.Exit(1)
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "hartebeest: %v\n", err)
 		if errors.Is(err, errUsage) {

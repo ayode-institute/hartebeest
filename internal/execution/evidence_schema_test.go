@@ -32,7 +32,18 @@ func artifact(t *testing.T, dir, name, body string) EvidenceRecord {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return EvidenceRecord{Name: strings.TrimSuffix(name, ".json"), Artifact: path}
+	return EvidenceRecord{Name: strings.TrimSuffix(name, ".json"), Artifact: path, Bytes: int64(len(body))}
+}
+
+// segment builds one evidence record under a chosen evidence name, which is what
+// the exit contract keys its envelope by.
+func segment(t *testing.T, dir, evidence, file, body string) EvidenceRecord {
+	t.Helper()
+	path := filepath.Join(dir, file)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return EvidenceRecord{Name: evidence, Artifact: path, Bytes: int64(len(body))}
 }
 
 // An agent that declares no contract must behave exactly as it did before the
@@ -53,7 +64,9 @@ func TestEntryContractRefusesNonConformingDeclaration(t *testing.T) {
 		"properties":{
 			"agent":{"type":"string"},
 			"objective":{"type":"string","minLength":1},
-			"locks":{"type":"array","maxItems":0}
+			"mcp":{"type":"array"},
+			"locks":{"type":"array","maxItems":0},
+			"spec":{"type":["object","null"]}
 		},
 		"additionalProperties":false
 	}`)
@@ -77,46 +90,57 @@ func TestEntryContractRefusesNonConformingDeclaration(t *testing.T) {
 	}
 }
 
+// exitContract describes the step's WHOLE exit: one envelope keyed by evidence
+// name, so it can require segments together and close the set.
+const exitContract = `{
+	"type":"object",
+	"required":["change.checkpointed"],
+	"properties":{
+		"change.checkpointed":{
+			"type":"object",
+			"required":["delivery","checkpoint"],
+			"properties":{
+				"delivery":{"type":"string","enum":["code","none"]},
+				"checkpoint":{"type":"string","pattern":"^[0-9a-f]{40}$"}
+			},
+			"additionalProperties":false
+		}
+	},
+	"additionalProperties":false
+}`
+
 func TestExitContractRefusesNonConformingArtifact(t *testing.T) {
-	exit := contractSchema(t, `{
-		"type":"object",
-		"required":["delivery","checkpoint"],
-		"properties":{
-			"delivery":{"type":"string","enum":["code","none"]},
-			"checkpoint":{"type":"string","pattern":"^[0-9a-f]{40}$"}
-		},
-		"additionalProperties":false
-	}`)
+	exit := contractSchema(t, exitContract)
 	dir := t.TempDir()
 
-	conforming := artifact(t, dir, "good.json", `{"delivery":"code","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
+	conforming := segment(t, dir, "change.checkpointed", "good.json", `{"delivery":"code","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
 	if err := validateEvidenceSchemas(exit, "contracts/implementer.exit.schema.json", "implemented-1", []EvidenceRecord{conforming}); err != nil {
 		t.Fatalf("a conforming artifact was refused: %v", err)
 	}
 
 	// The measured failure: the required field written under a literal dotted
 	// key, which is exactly what four runs of one route did.
-	wrongShape := artifact(t, dir, "dotted.json", `{"change.checkpointed.delivery":"code"}`)
+	wrongShape := segment(t, dir, "change.checkpointed", "dotted.json", `{"change.checkpointed.delivery":"code"}`)
 	err := validateEvidenceSchemas(exit, "contracts/implementer.exit.schema.json", "implemented-1", []EvidenceRecord{wrongShape})
 	if err == nil {
 		t.Fatal("an artifact with the required property under a literal dotted key was accepted")
 	}
-	for _, want := range []string{"implemented-1", "dotted", "$.change.checkpointed.delivery", "no such property", "contracts/implementer.exit.schema.json"} {
+	for _, want := range []string{"implemented-1", "change.checkpointed.delivery", "no such property", "contracts/implementer.exit.schema.json"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("diagnostic %q does not name %q", err.Error(), want)
 		}
 	}
 
-	badValue := artifact(t, dir, "badenum.json", `{"delivery":"probable","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
+	badValue := segment(t, dir, "change.checkpointed", "badenum.json", `{"delivery":"probable","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
 	if err := validateEvidenceSchemas(exit, "contracts/implementer.exit.schema.json", "implemented-1", []EvidenceRecord{badValue}); err == nil {
 		t.Fatal("an out-of-enum value was accepted")
 	}
 }
 
 func TestExitContractRefusesNonObjectArtifact(t *testing.T) {
-	exit := contractSchema(t, `{"type":"object"}`)
+	exit := contractSchema(t, exitContract)
 	dir := t.TempDir()
-	list := artifact(t, dir, "list.json", `[1,2,3]`)
+	list := segment(t, dir, "change.checkpointed", "list.json", `[1,2,3]`)
 	err := validateEvidenceSchemas(exit, "contracts/x.exit.schema.json", "step-1", []EvidenceRecord{list})
 	if err == nil {
 		t.Fatal("a non-object artifact was accepted")
@@ -126,40 +150,70 @@ func TestExitContractRefusesNonObjectArtifact(t *testing.T) {
 	}
 }
 
-func TestExitContractChecksEveryRecord(t *testing.T) {
-	exit := contractSchema(t, `{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}`)
+// The envelope must describe every segment the step produced. A later record is
+// not skipped because an earlier one conformed.
+func TestExitContractChecksEverySegment(t *testing.T) {
+	exit := contractSchema(t, `{
+		"type":"object",
+		"required":["first","second"],
+		"properties":{
+			"first":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}},
+			"second":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}
+		},
+		"additionalProperties":false
+	}`)
 	dir := t.TempDir()
-	first := artifact(t, dir, "first.json", `{"ok":true}`)
-	second := artifact(t, dir, "second.json", `{"ok":"yes"}`)
+	first := segment(t, dir, "first", "first.json", `{"ok":true}`)
+	second := segment(t, dir, "second", "second.json", `{"ok":"yes"}`)
 	err := validateEvidenceSchemas(exit, "contracts/x.exit.schema.json", "step-1", []EvidenceRecord{first, second})
 	if err == nil {
-		t.Fatal("a later non-conforming record was not checked")
+		t.Fatal("a later non-conforming segment was not checked")
 	}
 	if !strings.Contains(err.Error(), "second") {
-		t.Fatalf("diagnostic does not name the failing artifact: %v", err)
+		t.Fatalf("diagnostic does not name the failing segment: %v", err)
+	}
+}
+
+// Two records claiming one evidence name would silently collapse into one
+// envelope member, so the assembly refuses it instead.
+func TestExitContractRefusesDuplicateEvidenceName(t *testing.T) {
+	exit := contractSchema(t, exitContract)
+	dir := t.TempDir()
+	one := segment(t, dir, "change.checkpointed", "one.json", `{"delivery":"code","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
+	two := segment(t, dir, "change.checkpointed", "two.json", `{"delivery":"code","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`)
+	err := validateEvidenceSchemas(exit, "contracts/x.exit.schema.json", "step-1", []EvidenceRecord{one, two})
+	if err == nil {
+		t.Fatal("two artifacts claiming one evidence name were accepted")
+	}
+	if !strings.Contains(err.Error(), "one artifact per evidence name") {
+		t.Fatalf("diagnostic does not say what is wrong: %v", err)
+	}
+}
+
+// A required segment the step never produced is a failure of the envelope, not
+// an empty pass.
+func TestExitContractRefusesMissingRequiredSegment(t *testing.T) {
+	exit := contractSchema(t, exitContract)
+	if err := validateEvidenceSchemas(exit, "contracts/x.exit.schema.json", "step-1", nil); err == nil {
+		t.Fatal("an empty exit was accepted against a contract that requires a segment")
+	} else if !strings.Contains(err.Error(), `"change.checkpointed"`) {
+		t.Fatalf("diagnostic does not name the missing segment: %v", err)
 	}
 }
 
 // The measured failure end to end: the artifact does not conform, the agent is
 // corrected in the live session, and the corrected artifact is accepted.
 func TestCorrectEvidenceCorrectsInSession(t *testing.T) {
-	exit := contractSchema(t, `{
-		"type":"object",
-		"required":["delivery"],
-		"properties":{"delivery":{"type":"string","enum":["code","none"]}},
-		"additionalProperties":false
-	}`)
+	exit := contractSchema(t, exitContract)
 	dir := t.TempDir()
 
-	// The first answer produces the dotted-key artifact; the second produces a
-	// conforming one. Each "turn" writes the artifact before it is validated.
 	turns := []string{"first", "second"}
 	writeTurn := func(kind string) EvidenceRecord {
 		body := `{"change.checkpointed.delivery":"code"}`
 		if kind == "second" {
-			body = `{"delivery":"code"}`
+			body = `{"delivery":"code","checkpoint":"0123456789abcdef0123456789abcdef01234567"}`
 		}
-		return artifact(t, dir, kind+".json", body)
+		return segment(t, dir, "change.checkpointed", kind+".json", body)
 	}
 	current := 0
 	steers := []string{}
@@ -202,12 +256,12 @@ func TestCorrectEvidenceCorrectsInSession(t *testing.T) {
 
 // The loop is bounded and names the contract when it gives up.
 func TestCorrectEvidenceStopsAfterTheBound(t *testing.T) {
-	exit := contractSchema(t, `{"type":"object","required":["delivery"]}`)
+	exit := contractSchema(t, exitContract)
 	dir := t.TempDir()
 	steers := 0
 	_, err := correctEvidence(exit, "contracts/exit.json", []byte("first"), correctionChannel{
 		parse: func([]byte) ([]EvidenceRecord, error) {
-			return []EvidenceRecord{artifact(t, dir, "bad.json", `{}`)}, nil
+			return []EvidenceRecord{segment(t, dir, "change.checkpointed", "bad.json", `{}`)}, nil
 		},
 		steer: func(string) error { steers++; return nil },
 		read:  func() ([]byte, error) { return []byte("again"), nil },
@@ -234,5 +288,32 @@ func TestCorrectEvidenceWithoutAContractDoesNothing(t *testing.T) {
 	})
 	if err != nil || string(corrected) != "as-is" || called {
 		t.Fatalf("an absent contract ran the loop: corrected=%q err=%v called=%v", corrected, err, called)
+	}
+}
+
+// An empty collection is present and empty, not absent. A contract that requires
+// mcp or locks must be satisfiable by a step that legitimately declares none.
+func TestEntryContractSeesEmptyCollections(t *testing.T) {
+	entry := contractSchema(t, `{
+		"type":"object",
+		"required":["agent","objective","mcp","locks","spec"],
+		"properties":{
+			"agent":{"type":"string"},
+			"objective":{"type":"string"},
+			"mcp":{"type":"array","maxItems":0},
+			"locks":{"type":"array","maxItems":0},
+			"spec":{"type":["object","null"]}
+		},
+		"additionalProperties":false
+	}`)
+	step := route.Step{Agent: "implementer", Objective: "implement the plan"}
+	if err := validateStepEntry(entry, "contracts/entry.json", "implemented", step); err != nil {
+		t.Fatalf("empty collections were omitted instead of present: %v", err)
+	}
+	// The same contract still refuses a step that does declare a lock.
+	if err := validateStepEntry(entry, "contracts/entry.json", "implemented", route.Step{
+		Agent: "implementer", Objective: "x", Locks: []string{"build:global"},
+	}); err == nil {
+		t.Fatal("a declared lock was accepted by a contract that forbids it")
 	}
 }
