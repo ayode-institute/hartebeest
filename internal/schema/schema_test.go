@@ -38,9 +38,7 @@ func TestRefusesAConstraintItCannotEnforce(t *testing.T) {
 	// must never be ignored, because ignoring it reports success for a document
 	// that was never checked.
 	for _, body := range []string{
-		`{"oneOf":[{"type":"string"}]}`,
 		`{"$ref":"#/definitions/x"}`,
-		`{"anyOf":[{"type":"string"}]}`,
 		`{"not":{"type":"string"}}`,
 		`{"patternProperties":{"^x":{"type":"string"}}}`,
 		`{"uniqueItems":true}`,
@@ -57,6 +55,58 @@ func TestRefusesAConstraintItCannotEnforce(t *testing.T) {
 		if !strings.Contains(err.Error(), "unsupported schema keyword") {
 			t.Fatalf("Parse(%s) error does not name the keyword: %v", body, err)
 		}
+	}
+}
+
+func TestAnyOfAcceptsExactlyOneAlternative(t *testing.T) {
+	// A role-level envelope carries one of several artifacts and never two. Each
+	// branch closes its own property set, so two artifacts match NO branch -- the
+	// union is closed without a counting rule.
+	body := `{"anyOf":[
+		{"type":"object","required":["route.archived"],"properties":{"route.archived":{"type":"object"}},"additionalProperties":false},
+		{"type":"object","required":["work.abandoned"],"properties":{"work.abandoned":{"type":"object"}},"additionalProperties":false}]}`
+	parsed := parse(t, body)
+	for _, document := range []string{`{"route.archived":{"delivered":true}}`, `{"work.abandoned":{"reason":"x"}}`} {
+		if failure := validateJSON(t, parsed, document); failure != nil {
+			t.Fatalf("anyOf refused %s: %v", document, failure)
+		}
+	}
+	for _, document := range []string{`{}`, `{"route.archived":{},"work.abandoned":{}}`, `{"other":1}`} {
+		if failure := validateJSON(t, parsed, document); failure == nil {
+			t.Fatalf("anyOf accepted %s, which matches no single alternative", document)
+		}
+	}
+}
+
+func TestOneOfRefusesATwoWayMatch(t *testing.T) {
+	parsed := parse(t, `{"oneOf":[{"type":"object"},{"required":["a"]}]}`)
+	if failure := validateJSON(t, parsed, `{"a":1}`); failure == nil {
+		t.Fatal("oneOf accepted a document matching two alternatives")
+	}
+	if failure := validateJSON(t, parsed, `{"b":1}`); failure != nil {
+		t.Fatalf("oneOf refused a document matching one alternative: %v", failure)
+	}
+}
+
+func TestUnionRefusesAnEmptyOrUnenforceableAlternative(t *testing.T) {
+	for _, body := range []string{
+		`{"anyOf":[]}`,
+		`{"oneOf":[]}`,
+		`{"anyOf":[{"$ref":"#/x"}]}`,
+		`{"anyOf":[{"patternProperties":{"^x":{"type":"string"}}}]}`,
+	} {
+		if _, err := Parse("test.schema.json", []byte(body)); err == nil {
+			t.Fatalf("Parse(%s) accepted an unusable union", body)
+		}
+	}
+}
+
+func TestBothUnionsComposeWithEachOther(t *testing.T) {
+	// JSON Schema applies keywords conjunctively, so a node may carry both and a
+	// document must satisfy both.
+	parsed := parse(t, `{"anyOf":[{"type":"object"}],"oneOf":[{"type":"object"}]}`)
+	if failure := validateJSON(t, parsed, `{}`); failure != nil {
+		t.Fatalf("anyOf+oneOf refused an object satisfying both: %v", failure)
 	}
 }
 
