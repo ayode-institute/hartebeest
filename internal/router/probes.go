@@ -75,7 +75,7 @@ func probePlanApproved(_ context.Context, env Env) error {
 	if err != nil {
 		return fmt.Errorf("plan-review.verdict: %v", err)
 	}
-	value, err := lookup(document, "verdict")
+	value, err := lookup(document, "routing")
 	if err != nil {
 		return fmt.Errorf("plan-review.verdict: %v", err)
 	}
