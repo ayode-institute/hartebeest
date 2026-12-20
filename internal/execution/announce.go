@@ -89,14 +89,12 @@ func announce(a *announcement.Announcement, runDir, run, visit, edge, from, to, 
 		"at": at.Format(time.RFC3339Nano), "visit": visit, "edge": edge,
 		"provider": provider, "locator": locator, "program": program, "envelope": envelope,
 	}
-	if a != nil {
-		record["programSha256"] = a.ProgramSHA256
-		if err := a.Verify(); err != nil {
-			record["error"] = err.Error()
-			writeHookRecord(runDir, visit, record)
-			fmt.Fprintf(os.Stderr, "hartebeest: transition hook for %s refused: %v\n", edge, err)
-			return
-		}
+	record["programSha256"] = a.ProgramSHA256
+	if err := a.Verify(); err != nil {
+		record["error"] = err.Error()
+		writeHookRecord(runDir, visit, record)
+		fmt.Fprintf(os.Stderr, "hartebeest: transition hook for %s refused: %v\n", edge, err)
+		return
 	}
 	body, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
