@@ -296,6 +296,25 @@ func writeScript(t *testing.T, body string) string {
 	return path
 }
 
+// A launch refusal carries the child's captured stderr into the error the route
+// journals. A refused live claim is one line on stderr; an error that reports
+// only the exit status discards the only fact the operator needs.
+func TestLaunchRefusalCarriesTheChildStderr(t *testing.T) {
+	dir := t.TempDir()
+	binary := writeScript(t, "echo 'blesbok: agent-log: live claim refused: leaf is held by a live instance' >&2\nexit 1\n")
+	envelope := filepath.Join(dir, "run-config.json")
+	if err := os.WriteFile(envelope, []byte(`{"version":1,"options":{},"parameters":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Launch(context.Background(), fixtureOptions(dir, binary), envelope)
+	if err == nil || !strings.Contains(err.Error(), "live claim refused") {
+		t.Fatalf("the launch refusal discarded the child's stderr: %v", err)
+	}
+	if !strings.Contains(err.Error(), "log: ") {
+		t.Fatalf("the launch refusal does not name the log: %v", err)
+	}
+}
+
 func TestMergeEnvironmentKeepsOneValuePerName(t *testing.T) {
 	merged := mergeEnvironment([]string{"A=1", "B=2"}, []string{"B=3", "C=4"})
 	joined := strings.Join(merged, ",")
