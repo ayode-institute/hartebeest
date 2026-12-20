@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"github.com/ayode-institute/hartebeest/internal/catalog"
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/execution"
@@ -69,6 +70,7 @@ usage:
             --machine PATH --cwd DIR --state-root DIR --sassaby-root DIR [--registry-root DIR]
             [--storage-root DIR] (absolute; the fleet uses ~/eland)
             --planning-issue PROJECT#N (the issue whose leaf receives the planner's logs)
+            [--tracker-locator LOCATOR] (defaults to --planning-issue for github)
             --prompt TEXT [--context PATH] [--surface-manifest PATH]
             [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
@@ -467,6 +469,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
 	registryRoot := set.String("registry-root", "", "the per-issue record registry this run writes into (default $XDG_STATE_HOME/registry)")
 	planningIssue := set.String("planning-issue", "", "the issue whose leaf receives the planner's agent log: owner/repository#number (required)")
+	trackerLocator := set.String("tracker-locator", "", "the issue locator for the tracker announcement (defaults to --planning-issue for github)")
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
 	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
 	surfaceManifest := set.String("surface-manifest", "", "the harness's surface corpus and selector proposal; frozen into the plan for R12 (issue #8474)")
@@ -543,6 +546,17 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	locator := strings.TrimSpace(*trackerLocator)
+	if locator == "" {
+		locator = planningIssueRef
+	}
+	announcementConfig, err := announcement.Load(*cwd, locator)
+	if err != nil {
+		return err
+	}
+	if announcementConfig != nil && announcementConfig.Provider != "github" && strings.TrimSpace(*trackerLocator) == "" {
+		return fmt.Errorf("%w: provider %q needs --tracker-locator; the planning issue address is a github locator", errUsage, announcementConfig.Provider)
+	}
 	tmpRoot, childEnv, policyErr := runtimePolicy()
 	if policyErr != nil {
 		return policyErr
@@ -551,7 +565,8 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
 		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, StorageRoot: *storageRoot,
 		RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
-		Prompt: *prompt, Context: contextText, Surface: surface,
+		Announcement: announcementConfig,
+		Prompt:       *prompt, Context: contextText, Surface: surface,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		TmpRoot: tmpRoot, ChildEnvironment: childEnv,

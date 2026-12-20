@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/request"
@@ -71,6 +72,39 @@ func TestPlanAcceptsAValidRoute(t *testing.T) {
 	}
 	if planning.RunID == "" || planning.SessionID != "ses_fixture" || len(planning.RouteSHA256) != 64 || len(planning.ReplySHA256) != 64 {
 		t.Fatalf("planning record: %+v", planning)
+	}
+}
+
+func TestPlanFreezesPerIssueAnnouncement(t *testing.T) {
+	document := routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")
+	options := fixture(t, string(document))
+	options.Announcement = &announcement.Announcement{
+		Provider: "gitlab", Locator: "group/project!14",
+		Program:       "/repo/.agents/board/enqueue-transition.sh",
+		ProgramSHA256: "abc", TimeoutSeconds: 45,
+	}
+	outcome, err := Plan(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Route == nil || outcome.Route.Announcement == nil {
+		t.Fatalf("route accepted no announcement: %+v", outcome)
+	}
+	if outcome.Route.Announcement.Provider != "gitlab" || outcome.Route.Announcement.Locator != "group/project!14" {
+		t.Fatalf("route announcement = %+v", outcome.Route.Announcement)
+	}
+	var planning struct {
+		Announcement *announcement.Announcement `json:"announcement"`
+	}
+	raw, err := os.ReadFile(filepath.Join(outcome.RunDir, "planning.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &planning); err != nil {
+		t.Fatal(err)
+	}
+	if planning.Announcement == nil || planning.Announcement.Provider != "gitlab" || planning.Announcement.TimeoutSeconds != 45 {
+		t.Fatalf("planning announcement = %+v", planning.Announcement)
 	}
 }
 

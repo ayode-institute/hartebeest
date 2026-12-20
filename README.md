@@ -68,6 +68,7 @@ bin/hartebeest plan --config examples/agents.json --machine examples/machine.jso
   --cwd /path/to/checkout --state-root ~/.local/state/hartebeest \
   --storage-root ~/eland \
   --sassaby-root /path/to/mount --planning-issue owner/project#42 \
+  [--tracker-locator group/project!42] \
   --prompt "Resolve issue #42 from repo"
 bin/hartebeest run --route <run>/route.accepted.json --accept evidence --storage-root ~/eland
 bin/hartebeest status --run <run> --storage-root ~/eland
@@ -86,7 +87,7 @@ bin/hartebeest resume --run <run> --accept evidence --storage-root ~/eland
 | `planning.prompt` | the exact prompt the planner was given |
 | `launch.json` | the Klipspringer run-configuration envelope |
 | `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer |
-| `route.accepted.json` | the accepted route, byte for byte as the planner returned it |
+| `route.accepted.json` | the accepted route, with the frozen per-issue announcement when the repository enables board automation |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
 
 A refusal is a first-class result: it exits non-zero, never starts a step, and
@@ -108,6 +109,30 @@ the owner is the one part of the issue the leaf cannot encode, and every
 has no issue address of its own, so `--planning-issue` names the single issue the
 plan serves or the umbrella that covers its issues. Its leaf receives the
 planner's rows; a planning launch without one is refused.
+
+### Per-issue announcement
+
+When `<cwd>/.agents/board/transition-map.json` exists with `enabled: true`, the
+plan freezes an `announcement` into `planning.json` and
+`route.accepted.json`:
+
+```json
+"announcement": {
+  "provider": "github",
+  "locator": "ayode-institute/oribi#14",
+  "program": ".agents/board/enqueue-transition.sh",
+  "programSha256": "…",
+  "timeoutSeconds": 30
+}
+```
+
+The provider and locator are opaque to Hartebeest; a GitLab or Jira locator is
+just a different string. `--tracker-locator` names the non-GitHub locator; for
+GitHub it defaults to `--planning-issue`. `run` verifies the hook digest and
+uses the frozen announcement for every transition and stop. A route with no
+announcement runs no hook. `--hook-program` and `HARTEBEEST_HOOK_PROGRAM` are a
+deprecated fallback for routes planned before the announcement existed; they
+are never consulted for a route that carries one.
 
 ## Execution
 

@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
@@ -105,6 +106,9 @@ type Options struct {
 	// (issue #8474): the corpus a step's frozen selection must exist inside,
 	// and the selector's proposal the plan may widen but never narrow.
 	Surface *route.SurfaceManifest
+	// Announcement is the per-issue tracker side effect this plan freezes.
+	// Nil means the repository has not enabled board automation.
+	Announcement *announcement.Announcement
 
 	Klipspringer string
 	OpenCode     string
@@ -149,40 +153,41 @@ type Refusal struct {
 }
 
 type planningRecord struct {
-	Version             int    `json:"version"`
-	RunID               string `json:"runId"`
-	StartedAt           string `json:"startedAt"`
-	CompletedAt         string `json:"completedAt"`
-	Endpoint            string `json:"endpoint"`
-	SessionID           string `json:"sessionId"`
-	ConfigPath          string `json:"configPath"`
-	MachinePath         string `json:"machinePath"`
-	Cwd                 string `json:"cwd"`
-	StateRoot           string `json:"stateRoot"`
-	StorageRoot         string `json:"storageRoot,omitempty"`
-	IssueDir            string `json:"issueDir,omitempty"`
-	LogDir              string `json:"logDir,omitempty"`
-	PlanDir             string `json:"planDir,omitempty"`
-	EvidenceDir         string `json:"evidenceDir,omitempty"`
-	StateDir            string `json:"stateDir,omitempty"`
-	Project             string `json:"project,omitempty"`
-	Issue               int    `json:"issue,omitempty"`
-	Report              string `json:"report,omitempty"`
-	SassabyRoot         string `json:"sassabyRoot"`
-	RegistryRoot        string `json:"registryRoot,omitempty"`
-	RegistryLeaf        string `json:"registryLeaf,omitempty"`
-	IssueRef            string `json:"issueRef,omitempty"`
-	PlanningStep        string `json:"planningStep,omitempty"`
-	PlannerAgent        string `json:"plannerAgent"`
-	ConfigurationSHA256 string `json:"configurationSha256"`
-	ProjectionSHA256    string `json:"projectionSha256"`
-	CatalogSHA256       string `json:"catalogSha256"`
-	MachineSHA256       string `json:"machineSha256"`
-	PromptSHA256        string `json:"promptSha256"`
-	Context             string `json:"context,omitempty"`
-	ReplySHA256         string `json:"replySha256"`
-	RouteSHA256         string `json:"routeSha256"`
-	MaxDurationSeconds  int64  `json:"maxDurationSeconds,omitempty"`
+	Version             int                        `json:"version"`
+	RunID               string                     `json:"runId"`
+	StartedAt           string                     `json:"startedAt"`
+	CompletedAt         string                     `json:"completedAt"`
+	Endpoint            string                     `json:"endpoint"`
+	SessionID           string                     `json:"sessionId"`
+	ConfigPath          string                     `json:"configPath"`
+	MachinePath         string                     `json:"machinePath"`
+	Cwd                 string                     `json:"cwd"`
+	StateRoot           string                     `json:"stateRoot"`
+	StorageRoot         string                     `json:"storageRoot,omitempty"`
+	IssueDir            string                     `json:"issueDir,omitempty"`
+	LogDir              string                     `json:"logDir,omitempty"`
+	PlanDir             string                     `json:"planDir,omitempty"`
+	EvidenceDir         string                     `json:"evidenceDir,omitempty"`
+	StateDir            string                     `json:"stateDir,omitempty"`
+	Project             string                     `json:"project,omitempty"`
+	Issue               int                        `json:"issue,omitempty"`
+	Report              string                     `json:"report,omitempty"`
+	SassabyRoot         string                     `json:"sassabyRoot"`
+	RegistryRoot        string                     `json:"registryRoot,omitempty"`
+	RegistryLeaf        string                     `json:"registryLeaf,omitempty"`
+	IssueRef            string                     `json:"issueRef,omitempty"`
+	Announcement        *announcement.Announcement `json:"announcement,omitempty"`
+	PlanningStep        string                     `json:"planningStep,omitempty"`
+	PlannerAgent        string                     `json:"plannerAgent"`
+	ConfigurationSHA256 string                     `json:"configurationSha256"`
+	ProjectionSHA256    string                     `json:"projectionSha256"`
+	CatalogSHA256       string                     `json:"catalogSha256"`
+	MachineSHA256       string                     `json:"machineSha256"`
+	PromptSHA256        string                     `json:"promptSha256"`
+	Context             string                     `json:"context,omitempty"`
+	ReplySHA256         string                     `json:"replySha256"`
+	RouteSHA256         string                     `json:"routeSha256"`
+	MaxDurationSeconds  int64                      `json:"maxDurationSeconds,omitempty"`
 }
 
 // Plan executes one planning run. A route refusal is returned in Outcome with a
@@ -416,10 +421,27 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if reason, refused := plannerRefusal(object); refused {
 		return refusal(directory, paths, "planner-refused", "", "", reason, replyInput, now)
 	}
-	parsed, err := route.Parse(object, machineDocument, route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted(), Surface: options.Surface})
+	routeOptions := route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted(), Surface: options.Surface}
+	parsed, err := route.Parse(object, machineDocument, routeOptions)
 	if err != nil {
 		rule, step := refusalLocation(err.Error())
 		return refusal(directory, paths, "route-refused", rule, step, err.Error(), replyInput, now)
+	}
+	if options.Announcement != nil {
+		// The planner does not author the announcement: it is the repository's
+		// tracker binding, frozen beside the route. Re-record the route with the
+		// side effect it will run, then re-validate the exact bytes.
+		parsed.Announcement = options.Announcement
+		encoded, marshalErr := json.Marshal(parsed)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("%w: route with announcement: %v", ErrPlanner, marshalErr)
+		}
+		object = encoded
+		parsed, err = route.Parse(object, machineDocument, routeOptions)
+		if err != nil {
+			rule, step := refusalLocation(err.Error())
+			return refusal(directory, paths, "route-refused", rule, step, err.Error(), replyInput, now)
+		}
 	}
 	accepted, err := record("route.accepted.json", object)
 	if err != nil {
@@ -463,6 +485,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		RegistryRoot:        options.RegistryRoot,
 		RegistryLeaf:        options.RegistryLeaf,
 		IssueRef:            options.IssueRef,
+		Announcement:        options.Announcement,
 		PlanningStep:        planningStep,
 		PlannerAgent:        plannerAgent,
 		ConfigurationSHA256: authored.SHA256,

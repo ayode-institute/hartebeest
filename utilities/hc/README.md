@@ -41,7 +41,16 @@ go run ./utilities/hc compile --root .
 
 # Compile another repository, and replace a previous output.
 go run ./utilities/hc compile --root ~/projects/oribi --output /tmp/hc-oribi --force
+
+# Write only the Blesbok projection, for the model-validation report.
+go run ./utilities/hc create-projection --root . --output projection.json
 ```
+
+`create-projection` builds the same compiled configuration in a private
+temporary tree, loads it with Hartebeest's readers, and writes only the
+Blesbok-safe projection (`providers` and `agents`). Without `--output` it writes
+the projection to standard output. This is the input to the separate, live
+model-validation report; `hc` does not call a provider.
 
 `compile` writes:
 
@@ -52,9 +61,29 @@ go run ./utilities/hc compile --root ~/projects/oribi --output /tmp/hc-oribi --f
 ├── catalog.json      the capability catalog derived from roles/
 ├── projection.json   the Blesbok-safe view (providers and agents only)
 ├── context/          repository.md and workflow.md, copied for the route record
+├── board/            the project-owned board feature, when .agents/board exists
 └── packets/
     └── <agent>/      role.md, the contract triple, supporting files, manifest.json
 ```
+
+The optional `board/` directory carries the four project-owned files:
+
+```text
+.agents/board/
+├── transition-map.json       enabled flag, project, edge -> status map, stops
+├── transition-handlers.json  the Nyala handler declaration for this project
+├── transition-adaptor.py     applies one transition to the project board
+└── enqueue-transition.sh     the route hook; enqueues a Nyala job when enabled
+```
+
+`hc validate` checks the board files when the directory is present: the map must
+reference only machine-declared edges, a status must be a project option, every
+non-terminal machine edge must have a rule, the handler program must exist, and
+the two scripts must be executable. An absent `board/` is the normal disabled
+state. `enabled: false` keeps the hook a no-op; enabling the board is a
+per-project decision. The host must still pass `enqueue-transition.sh` as the
+route hook and compose the project's `transition-handlers.json` into the Nyala
+registry; the files alone do not register a worker.
 
 The compiled `agents.json` adds the three Hartebeest-owned nodes the source
 does not author:

@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/lease"
@@ -113,12 +114,15 @@ type Options struct {
 	DependsOn string
 	WakeWhen  string
 
-	// HookProgram, when set, is run after every routed transition with the
-	// transition envelope on stdin. It is a side effect: a failure is recorded
-	// and reported, never fatal, and the transition it announces has already been
-	// journaled.
+	// Announcement is the per-issue tracker binding frozen by the plan. When
+	// present it names the provider, locator, hook and digest; the legacy
+	// HookProgram below is used only for routes planned before it existed.
+	Announcement *announcement.Announcement
+
+	// HookProgram is the deprecated process-wide fallback for a route with no
+	// Announcement. New routes carry their own per-issue hook.
 	HookProgram string
-	// HookTimeout bounds one hook run. Zero takes 30 seconds.
+	// HookTimeout bounds one legacy hook run. Zero takes 30 seconds.
 	HookTimeout time.Duration
 
 	Now func() time.Time
@@ -140,13 +144,14 @@ type StepResult struct {
 type Outcome struct {
 	// IssueRef is the canonical issue this run addresses, carried so a hook can
 	// announce a stop without re-reading the registry.
-	IssueRef    string
-	RunDir      string
-	RoutePath   string
-	JournalPath string
-	Steps       []StepResult
-	Stopped     string
-	Terminal    string
+	IssueRef     string
+	Announcement *announcement.Announcement
+	RunDir       string
+	RoutePath    string
+	JournalPath  string
+	Steps        []StepResult
+	Stopped      string
+	Terminal     string
 	// Retryable reports a stop the harness caused where one relaunch of the
 	// same step is safe: a refusal whose steer never reached a live session.
 	// The caller may run the route once more; the second stop stands.
@@ -197,28 +202,29 @@ type Report struct {
 }
 
 type planningRecord struct {
-	Version            int    `json:"version"`
-	RunID              string `json:"runId"`
-	ConfigPath         string `json:"configPath"`
-	MachinePath        string `json:"machinePath"`
-	Cwd                string `json:"cwd"`
-	StateRoot          string `json:"stateRoot"`
-	StorageRoot        string `json:"storageRoot,omitempty"`
-	IssueDir           string `json:"issueDir,omitempty"`
-	LogDir             string `json:"logDir,omitempty"`
-	PlanDir            string `json:"planDir,omitempty"`
-	EvidenceDir        string `json:"evidenceDir,omitempty"`
-	StateDir           string `json:"stateDir,omitempty"`
-	Project            string `json:"project,omitempty"`
-	Issue              int    `json:"issue,omitempty"`
-	SassabyRoot        string `json:"sassabyRoot"`
-	Report             string `json:"report,omitempty"`
-	RegistryRoot       string `json:"registryRoot,omitempty"`
-	RegistryLeaf       string `json:"registryLeaf,omitempty"`
-	IssueRef           string `json:"issueRef,omitempty"`
-	PlannerAgent       string `json:"plannerAgent"`
-	Context            string `json:"context,omitempty"`
-	MaxDurationSeconds int64  `json:"maxDurationSeconds,omitempty"`
+	Version            int                        `json:"version"`
+	RunID              string                     `json:"runId"`
+	ConfigPath         string                     `json:"configPath"`
+	MachinePath        string                     `json:"machinePath"`
+	Cwd                string                     `json:"cwd"`
+	StateRoot          string                     `json:"stateRoot"`
+	StorageRoot        string                     `json:"storageRoot,omitempty"`
+	IssueDir           string                     `json:"issueDir,omitempty"`
+	LogDir             string                     `json:"logDir,omitempty"`
+	PlanDir            string                     `json:"planDir,omitempty"`
+	EvidenceDir        string                     `json:"evidenceDir,omitempty"`
+	StateDir           string                     `json:"stateDir,omitempty"`
+	Project            string                     `json:"project,omitempty"`
+	Issue              int                        `json:"issue,omitempty"`
+	SassabyRoot        string                     `json:"sassabyRoot"`
+	Report             string                     `json:"report,omitempty"`
+	RegistryRoot       string                     `json:"registryRoot,omitempty"`
+	RegistryLeaf       string                     `json:"registryLeaf,omitempty"`
+	IssueRef           string                     `json:"issueRef,omitempty"`
+	Announcement       *announcement.Announcement `json:"announcement,omitempty"`
+	PlannerAgent       string                     `json:"plannerAgent"`
+	Context            string                     `json:"context,omitempty"`
+	MaxDurationSeconds int64                      `json:"maxDurationSeconds,omitempty"`
 }
 
 type manifest struct {
@@ -449,6 +455,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The plan freezes the tracker side effect. A route with an announcement
+	// never falls back to the process-wide hook.
+	if planning.Announcement != nil {
+		options.Announcement = planning.Announcement
+	}
 	configuration, machineDocument, accepted, err := loadPlan(runDir, routePath, planning)
 	if err != nil {
 		return nil, err
@@ -501,7 +512,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	if now == nil {
 		now = time.Now
 	}
-	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path()}
+	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path(), Announcement: planning.Announcement}
 	store, err := resolveRunStorage(planning, runDir, options.StorageRoot)
 	if err != nil {
 		return outcome, err
@@ -541,7 +552,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// transition (triaged -> planned), which already announces.
 		resumedState := current
 		if resumedState != "" && len(replayed) > 0 {
-			announce(options.HookProgram, options.HookTimeout, runDir, outcome.IssueRef,
+			announce(options.Announcement, options.HookProgram, options.HookTimeout, runDir, outcome.IssueRef,
 				planning.RunID, filepath.Base(runDir), resumedState+"->"+resumedState, resumedState, resumedState,
 				"resumed", now)
 		}
@@ -1221,7 +1232,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
 		}
-		announce(options.HookProgram, options.HookTimeout, runDir, issueRef, planning.RunID,
+		announce(options.Announcement, options.HookProgram, options.HookTimeout, runDir, issueRef, planning.RunID,
 			id, current+"->"+next, current, next, "completed", now)
 		detail := stateReason(decision, reason)
 		if next != decision.To {

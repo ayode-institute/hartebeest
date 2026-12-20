@@ -297,6 +297,200 @@ func TestCompileWritesLoadableConfiguration(t *testing.T) {
 	}
 }
 
+func boardEdges() map[string]any {
+	return map[string]any{
+		"planned->plan-reviewed":     map[string]any{"status": "Sprint Selected", "entrained": "add"},
+		"plan-reviewed->planned":     map[string]any{"status": "Sprint Selected"},
+		"plan-reviewed->implemented": map[string]any{"status": "Development"},
+		"implemented->reviewed":      map[string]any{"status": "Ready for Code Review"},
+		"implemented->planned":       map[string]any{"status": "Sprint Selected"},
+		"reviewed->merged":           map[string]any{"status": "Ready for Development Deployment"},
+		"reviewed->implemented":      map[string]any{"status": "Development"},
+		"merged->succeeded":          map[string]any{},
+	}
+}
+
+func writeBoard(t *testing.T, root string, enabled bool, edges map[string]any) string {
+	t.Helper()
+	dir := filepath.Join(root, agentsDirectory, "board")
+	if edges == nil {
+		edges = boardEdges()
+	}
+	document := map[string]any{
+		"version":  1,
+		"enabled":  enabled,
+		"provider": "github",
+		"hook": map[string]any{
+			"program":        ".agents/board/enqueue-transition.sh",
+			"timeoutSeconds": 30,
+		},
+		"project": map[string]any{
+			"owner":         "ayode-institute",
+			"number":        8,
+			"id":            "project-id",
+			"statusFieldId": "status-field-id",
+			"statusOptions": map[string]any{
+				"Sprint Selected":                  "sprint",
+				"Development":                      "development",
+				"Ready for Code Review":            "review",
+				"Ready for Development Deployment": "ready",
+			},
+		},
+		"entrainedLabel": "proc-Entrained",
+		"edges":          edges,
+		"stops": map[string]any{
+			"removeEntrainedLabel": true,
+			"terminalStates":       []any{"needs-human"},
+		},
+	}
+	writeJSONFile(t, filepath.Join(dir, "transition-map.json"), document)
+	writeFile(t, filepath.Join(dir, "transition-handlers.json"), `[{"kind":"board-transition-test","program":".agents/board/transition-adaptor.py","ttlSeconds":120,"maxAttempts":5}]`)
+	for _, name := range []string{"transition-adaptor.py", "enqueue-transition.sh"} {
+		path := filepath.Join(dir, name)
+		writeFile(t, path, "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestBoardValidateAndCompile(t *testing.T) {
+	root := fixture(t)
+	writeBoard(t, root, false, nil)
+	if code, _, stderr := runHC(t, "validate", "--root", root); code != 0 {
+		t.Fatalf("validate: %s", stderr)
+	}
+	out := filepath.Join(t.TempDir(), "compiled")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out); code != 0 {
+		t.Fatalf("compile: %s", stderr)
+	}
+	for _, name := range []string{"transition-map.json", "transition-handlers.json", "transition-adaptor.py", "enqueue-transition.sh"} {
+		if _, err := os.Stat(filepath.Join(out, "board", name)); err != nil {
+			t.Fatalf("compiled board is missing %s: %v", name, err)
+		}
+	}
+	info, err := os.Stat(filepath.Join(out, "board", "enqueue-transition.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatal("compiled hook lost its executable bit")
+	}
+}
+
+func TestBoardEnabledAcceptsCompleteMap(t *testing.T) {
+	root := fixture(t)
+	writeBoard(t, root, true, nil)
+	if code, _, stderr := runHC(t, "validate", "--root", root); code != 0 {
+		t.Fatalf("validate: %s", stderr)
+	}
+}
+
+func TestBoardEnabledRequiresEveryMachineEdge(t *testing.T) {
+	root := fixture(t)
+	edges := boardEdges()
+	delete(edges, "implemented->reviewed")
+	writeBoard(t, root, true, edges)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("an enabled board missing a machine edge was accepted")
+	}
+	if !strings.Contains(stderr, "implemented->reviewed") {
+		t.Fatalf("error does not name the missing edge: %s", stderr)
+	}
+}
+
+func TestBoardRejectsUnknownEdge(t *testing.T) {
+	root := fixture(t)
+	edges := boardEdges()
+	edges["planned->ghost"] = map[string]any{}
+	writeBoard(t, root, true, edges)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a board edge absent from the machine was accepted")
+	}
+	if !strings.Contains(stderr, "planned->ghost") {
+		t.Fatalf("error does not name the unknown edge: %s", stderr)
+	}
+}
+
+func TestBoardRejectsUnknownStatus(t *testing.T) {
+	root := fixture(t)
+	edges := boardEdges()
+	edges["implemented->reviewed"] = map[string]any{"status": "No Such Status"}
+	writeBoard(t, root, true, edges)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("an unknown board status was accepted")
+	}
+	if !strings.Contains(stderr, "No Such Status") {
+		t.Fatalf("error does not name the unknown status: %s", stderr)
+	}
+}
+
+func TestBoardRejectsNonExecutableHook(t *testing.T) {
+	root := fixture(t)
+	dir := writeBoard(t, root, true, nil)
+	if err := os.Chmod(filepath.Join(dir, "enqueue-transition.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a non-executable board hook was accepted")
+	}
+	if !strings.Contains(stderr, "executable") {
+		t.Fatalf("error does not name the executable requirement: %s", stderr)
+	}
+}
+
+func TestCreateProjectionWritesOnlyTheProjection(t *testing.T) {
+	root := fixture(t)
+	out := filepath.Join(t.TempDir(), "projection.json")
+	code, stdout, stderr := runHC(t, "create-projection", "--root", root, "--output", out)
+	if code != 0 {
+		t.Fatalf("create-projection = %d; stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "projection") {
+		t.Fatalf("unexpected summary: %q", stdout)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatal(err)
+	}
+	if len(document) != 2 {
+		t.Fatalf("projection carries %d nodes, want providers and agents only", len(document))
+	}
+	if _, ok := document["providers"]; !ok {
+		t.Fatal("projection has no providers")
+	}
+	if _, ok := document["agents"]; !ok {
+		t.Fatal("projection has no agents")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(out), compiledAgents)); !os.IsNotExist(err) {
+		t.Fatalf("create-projection wrote a compiled tree beside the projection: %v", err)
+	}
+}
+
+func TestCreateProjectionStdout(t *testing.T) {
+	root := fixture(t)
+	code, stdout, stderr := runHC(t, "create-projection", "--root", root)
+	if code != 0 {
+		t.Fatalf("create-projection = %d; stderr:\n%s", code, stderr)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &document); err != nil {
+		t.Fatalf("stdout is not a projection: %v\n%s", err, stdout)
+	}
+	if len(document) != 2 {
+		t.Fatalf("projection carries %d nodes, want providers and agents only", len(document))
+	}
+}
+
 func TestCompileIsDeterministic(t *testing.T) {
 	root := fixture(t)
 	first := filepath.Join(t.TempDir(), "first")

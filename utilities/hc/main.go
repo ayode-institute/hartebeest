@@ -58,6 +58,13 @@ const (
 	compiledProjection = "projection.json"
 	compiledPackets    = "packets"
 	compiledContext    = "context"
+	compiledBoard      = "board"
+
+	boardDirectory    = "board"
+	boardMapFile      = "transition-map.json"
+	boardHandlersFile = "transition-handlers.json"
+	boardAdaptorFile  = "transition-adaptor.py"
+	boardHookFile     = "enqueue-transition.sh"
 
 	routePlannerAgent  = "route-planner"
 	succeededTerminal  = "succeeded"
@@ -87,14 +94,22 @@ var terminalNames = map[string]bool{
 
 // source is the validated repository workflow hc reads.
 type source struct {
-	root       string
-	providers  map[string]json.RawMessage
-	agents     map[string]json.RawMessage
-	mcp        json.RawMessage
-	machine    *machine.Machine
-	machineRaw []byte
-	roles      map[string]map[string][]byte
-	context    map[string][]byte
+	root         string
+	providers    map[string]json.RawMessage
+	agents       map[string]json.RawMessage
+	mcp          json.RawMessage
+	machine      *machine.Machine
+	machineRaw   []byte
+	roles        map[string]map[string][]byte
+	context      map[string][]byte
+	board        map[string]boardFile
+	boardEnabled bool
+}
+
+// boardFile is one project-owned board artifact copied into the compiled tree.
+type boardFile struct {
+	data []byte
+	mode fs.FileMode
 }
 
 func main() {
@@ -104,13 +119,16 @@ func main() {
 const usage = `hc — compile a repository's .agents/ workflow for Hartebeest.
 
 usage:
-  hc validate [--root DIR]              validate the repository's .agents/ files
-  hc compile  [--root DIR] [--output DIR] [--force]
+  hc validate           [--root DIR]    validate the repository's .agents/ files
+  hc compile            [--root DIR] [--output DIR] [--force]
                                         validate and write the compiled files
+  hc create-projection  [--root DIR] [--output FILE]
+                                        write the Blesbok projection only
   hc help                               print this text
 
 The source is <root>/.agents/ by default. compile writes <root>/.build/hc/
-by default, or the directory named by --output. The source tree is never
+by default, or the directory named by --output. create-projection writes to
+standard output unless --output names a file. The source tree is never
 modified. --force replaces a non-empty output directory.
 `
 
@@ -127,6 +145,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return validateCommand(args[1:], stdout, stderr)
 	case "compile":
 		return compileCommand(args[1:], stdout, stderr)
+	case "create-projection":
+		return createProjectionCommand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "hc: unknown command %q\n\n%s", args[0], usage)
 		return 2
@@ -206,6 +226,69 @@ func compileCommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func createProjectionCommand(args []string, stdout, stderr io.Writer) int {
+	set := flag.NewFlagSet("create-projection", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	root := set.String("root", ".", "repository root holding .agents/")
+	output := set.String("output", "", "write the projection here instead of standard output")
+	if err := set.Parse(args); err != nil {
+		return 2
+	}
+	if set.NArg() > 0 {
+		fmt.Fprintf(stderr, "hc: unexpected argument %q\n", set.Arg(0))
+		return 2
+	}
+	absolute, err := filepath.Abs(*root)
+	if err != nil {
+		fmt.Fprintf(stderr, "hc: %v\n", err)
+		return 1
+	}
+	src, errs := load(absolute)
+	if len(errs) == 0 {
+		errs = validate(src)
+	}
+	if len(errs) > 0 {
+		report(stderr, errs)
+		return 1
+	}
+	// Build the full compiled tree in a private directory; the projection is
+	// derived from the configuration Hartebeest will actually load, not from a
+	// second reading of agents.json.
+	temp, err := os.MkdirTemp("", "hc-projection-*")
+	if err != nil {
+		fmt.Fprintf(stderr, "hc: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(temp)
+	projection, err := buildCompiled(src, temp)
+	if err != nil {
+		fmt.Fprintf(stderr, "hc: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(*output) == "" {
+		if _, err := stdout.Write(append(projection, '\n')); err != nil {
+			fmt.Fprintf(stderr, "hc: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	destination := *output
+	if !filepath.IsAbs(destination) {
+		destination = filepath.Join(absolute, destination)
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		fmt.Fprintf(stderr, "hc: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(destination, append(projection, '\n'), 0o644); err != nil {
+		fmt.Fprintf(stderr, "hc: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "projection %s\n", destination)
+	return 0
+}
+
 func report(stderr io.Writer, errs []error) {
 	for _, err := range errs {
 		fmt.Fprintf(stderr, "hc: %v\n", err)
@@ -227,6 +310,7 @@ func load(root string) (*source, []error) {
 		root:    root,
 		roles:   map[string]map[string][]byte{},
 		context: map[string][]byte{},
+		board:   map[string]boardFile{},
 	}
 
 	agentsRaw, err := os.ReadFile(filepath.Join(agentsDir, agentsFile))
@@ -288,6 +372,44 @@ func load(root string) (*source, []error) {
 			continue
 		}
 		(*name.into)[name.file] = data
+	}
+
+	boardDir := filepath.Join(agentsDir, boardDirectory)
+	if info, err := os.Stat(boardDir); err == nil {
+		if !info.IsDir() {
+			fail("%s/%s: not a directory", agentsDirectory, boardDirectory)
+		} else {
+			for _, name := range []string{boardMapFile, boardHandlersFile, boardAdaptorFile, boardHookFile} {
+				path := filepath.Join(boardDir, name)
+				info, err := os.Stat(path)
+				if err != nil {
+					fail("%s/%s/%s: %v", agentsDirectory, boardDirectory, name, err)
+					continue
+				}
+				if !info.Mode().IsRegular() {
+					fail("%s/%s/%s: not a regular file", agentsDirectory, boardDirectory, name)
+					continue
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					fail("%s/%s/%s: %v", agentsDirectory, boardDirectory, name, err)
+					continue
+				}
+				src.board[name] = boardFile{data: data, mode: info.Mode().Perm()}
+			}
+			if data, ok := src.board[boardMapFile]; ok {
+				var mapDocument struct {
+					Enabled bool `json:"enabled"`
+				}
+				if err := json.Unmarshal(data.data, &mapDocument); err != nil {
+					fail("%s/%s/%s: invalid JSON: %v", agentsDirectory, boardDirectory, boardMapFile, err)
+				} else {
+					src.boardEnabled = mapDocument.Enabled
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fail("%s/%s: %v", agentsDirectory, boardDirectory, err)
 	}
 
 	rolesDir := filepath.Join(agentsDir, rolesDirectory)
@@ -464,6 +586,179 @@ func validate(src *source) []error {
 	if _, err := catalog.Build(filepath.Join(src.root, agentsDirectory, rolesDirectory)); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, validateBoard(src)...)
+	return errs
+}
+
+type transitionMap struct {
+	Version        int                       `json:"version"`
+	Enabled        bool                      `json:"enabled"`
+	Provider       string                    `json:"provider"`
+	Hook           transitionHook            `json:"hook"`
+	Project        json.RawMessage           `json:"project"`
+	EntrainedLabel string                    `json:"entrainedLabel"`
+	Edges          map[string]transitionRule `json:"edges"`
+	Stops          transitionStops           `json:"stops"`
+}
+
+type transitionHook struct {
+	Program        string `json:"program"`
+	TimeoutSeconds int    `json:"timeoutSeconds"`
+}
+
+type transitionRule struct {
+	Status    string `json:"status"`
+	Entrained string `json:"entrained"`
+}
+
+type transitionStops struct {
+	RemoveEntrainedLabel bool     `json:"removeEntrainedLabel"`
+	TerminalStates       []string `json:"terminalStates"`
+}
+
+type boardProject struct {
+	Owner         string            `json:"owner"`
+	Number        int               `json:"number"`
+	ID            string            `json:"id"`
+	StatusFieldID string            `json:"statusFieldId"`
+	StatusOptions map[string]string `json:"statusOptions"`
+}
+
+type boardHandler struct {
+	Kind     string `json:"kind"`
+	Program  string `json:"program"`
+	TTL      int    `json:"ttlSeconds"`
+	Attempts int    `json:"maxAttempts"`
+}
+
+// validateBoard proves the optional project-owned board feature is internally
+// coherent. An absent .agents/board/ is the normal disabled state; a present
+// one must be complete and, when enabled, must cover every non-terminal machine
+// edge.
+func validateBoard(src *source) []error {
+	if len(src.board) == 0 {
+		return nil
+	}
+	var errs []error
+	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	where := func(name string) string { return agentsDirectory + "/" + boardDirectory + "/" + name }
+
+	var document transitionMap
+	if err := json.Unmarshal(src.board[boardMapFile].data, &document); err != nil {
+		fail("%s: invalid JSON: %v", where(boardMapFile), err)
+		return errs
+	}
+	if document.Version != 1 {
+		fail("%s: version must be 1", where(boardMapFile))
+	}
+	for _, name := range []string{boardAdaptorFile, boardHookFile} {
+		file, ok := src.board[name]
+		if !ok {
+			fail("%s: missing", where(name))
+			continue
+		}
+		if file.mode&0o111 == 0 {
+			fail("%s: must be executable", where(name))
+		}
+	}
+
+	var handlers []boardHandler
+	if err := json.Unmarshal(src.board[boardHandlersFile].data, &handlers); err != nil {
+		fail("%s: invalid JSON: %v", where(boardHandlersFile), err)
+	} else {
+		if document.Enabled && len(handlers) == 0 {
+			fail("%s: enabled board declares no handler", where(boardHandlersFile))
+		}
+		for _, handler := range handlers {
+			if strings.TrimSpace(handler.Kind) == "" {
+				fail("%s: every handler needs a kind", where(boardHandlersFile))
+			}
+			if strings.TrimSpace(handler.Program) == "" {
+				fail("%s: handler %q needs a program", where(boardHandlersFile), handler.Kind)
+				continue
+			}
+			path := handler.Program
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(src.root, path)
+			}
+			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+				fail("%s: handler %q program %s is not a regular file", where(boardHandlersFile), handler.Kind, handler.Program)
+			}
+		}
+	}
+
+	if !document.Enabled {
+		return errs
+	}
+	if len(bytes.TrimSpace(document.Project)) == 0 {
+		fail("%s: enabled board declares no project", where(boardMapFile))
+	}
+	var project boardProject
+	if len(bytes.TrimSpace(document.Project)) > 0 {
+		if err := json.Unmarshal(document.Project, &project); err != nil {
+			fail("%s: project: %v", where(boardMapFile), err)
+		}
+	}
+	if strings.TrimSpace(document.EntrainedLabel) == "" {
+		fail("%s: enabled board declares no entrainedLabel", where(boardMapFile))
+	}
+	if strings.TrimSpace(document.Provider) == "" {
+		fail("%s: enabled board declares no provider", where(boardMapFile))
+	}
+	hook := strings.TrimSpace(document.Hook.Program)
+	if hook == "" {
+		hook = ".agents/board/enqueue-transition.sh"
+	}
+	if !filepath.IsAbs(hook) {
+		hook = filepath.Join(src.root, hook)
+	}
+	if info, err := os.Stat(hook); err != nil || !info.Mode().IsRegular() {
+		fail("%s: hook %s is not a regular file", where(boardMapFile), document.Hook.Program)
+	} else if info.Mode().Perm()&0o111 == 0 {
+		fail("%s: hook %s is not executable", where(boardMapFile), document.Hook.Program)
+	}
+	if project.Owner == "" || project.Number == 0 || project.ID == "" || project.StatusFieldID == "" || len(project.StatusOptions) == 0 {
+		fail("%s: enabled board project must declare owner, number, id, statusFieldId and statusOptions", where(boardMapFile))
+	}
+	terminals := map[string]bool{}
+	for _, terminal := range src.machine.Terminal {
+		terminals[terminal] = true
+	}
+	stops := map[string]bool{}
+	for _, terminal := range document.Stops.TerminalStates {
+		if !terminals[terminal] {
+			fail("%s: stops.terminalStates names %q, which the machine does not declare terminal", where(boardMapFile), terminal)
+		}
+		stops[terminal] = true
+	}
+	machineEdges := map[string]bool{}
+	for from, state := range src.machine.States {
+		for _, edge := range state.Next {
+			machineEdges[from+"->"+edge.To] = true
+		}
+	}
+	for edge, rule := range document.Edges {
+		if !machineEdges[edge] {
+			fail("%s: edge %q is not declared by %s/%s", where(boardMapFile), edge, agentsDirectory, machineFile)
+		}
+		if rule.Status != "" {
+			if _, ok := project.StatusOptions[rule.Status]; !ok {
+				fail("%s: edge %q names status %q, which the project does not declare", where(boardMapFile), edge, rule.Status)
+			}
+		}
+		if rule.Entrained != "" && rule.Entrained != "add" {
+			fail("%s: edge %q has entrained %q, want add or empty", where(boardMapFile), edge, rule.Entrained)
+		}
+	}
+	for edge := range machineEdges {
+		parts := strings.SplitN(edge, "->", 2)
+		if len(parts) != 2 || stops[parts[1]] {
+			continue
+		}
+		if _, ok := document.Edges[edge]; !ok {
+			fail("%s: enabled board has no rule for machine edge %q", where(boardMapFile), edge)
+		}
+	}
 	return errs
 }
 
@@ -508,85 +803,7 @@ func compile(src *source, destination string, force bool) error {
 		}
 	}()
 
-	agents := make([]string, 0, len(src.agents))
-	for name := range src.agents {
-		agents = append(agents, name)
-	}
-	sort.Strings(agents)
-
-	instructions := map[string]packetRef{}
-	for _, name := range agents {
-		instructions[name] = packetRef{Packet: filepath.ToSlash(filepath.Join(compiledPackets, name))}
-		if err := writePacket(temp, name, src.roles[name]); err != nil {
-			return err
-		}
-	}
-	document := compiled{
-		Providers: src.providers,
-		Agents:    src.agents,
-		SpecialAgents: map[string]agentRef{
-			routePlannerAgent: {Agent: routePlannerAgent},
-		},
-		Instructions: instructions,
-		Capabilities: catalogRef{Catalog: compiledCatalog},
-		MCP:          src.mcp,
-	}
-	agentsJSON, err := json.MarshalIndent(document, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(temp, compiledAgents), append(agentsJSON, '\n'), 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(temp, compiledMachine), src.machineRaw, 0o644); err != nil {
-		return err
-	}
-
-	cat, err := catalog.Build(filepath.Join(src.root, agentsDirectory, rolesDirectory))
-	if err != nil {
-		return err
-	}
-	catalogJSON, err := cat.Encode()
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(temp, compiledCatalog), catalogJSON, 0o644); err != nil {
-		return err
-	}
-
-	contextDir := filepath.Join(temp, compiledContext)
-	if err := os.MkdirAll(contextDir, 0o755); err != nil {
-		return err
-	}
-	for name, data := range src.context {
-		if err := os.WriteFile(filepath.Join(contextDir, name), data, 0o644); err != nil {
-			return err
-		}
-	}
-
-	// Load the compiled configuration exactly as Hartebeest will. This proves
-	// the packets, catalog, special agent and instructions resolve before the
-	// output replaces anything.
-	configuration, err := config.Load(filepath.Join(temp, compiledAgents))
-	if err != nil {
-		return fmt.Errorf("compiled configuration refused: %w", err)
-	}
-	if got := configuration.RoutePlannerAgent(); got != routePlannerAgent {
-		return fmt.Errorf("compiled configuration route-planner is %q, want %q", got, routePlannerAgent)
-	}
-	if _, err := machine.Load(filepath.Join(temp, compiledMachine)); err != nil {
-		return fmt.Errorf("compiled machine refused: %w", err)
-	}
-	for _, name := range agents {
-		if _, err := packet.Load(filepath.Join(temp, compiledPackets, name)); err != nil {
-			return fmt.Errorf("compiled packet %q refused: %w", name, err)
-		}
-	}
-	projection, err := configuration.Projection()
-	if err != nil {
-		return fmt.Errorf("compiled projection refused: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(temp, compiledProjection), append(projection, '\n'), 0o644); err != nil {
+	if _, err := buildCompiled(src, temp); err != nil {
 		return err
 	}
 
@@ -617,6 +834,110 @@ func compile(src *source, destination string, force bool) error {
 	// The temp directory is now the destination; do not remove it on return.
 	done = true
 	return nil
+}
+
+// buildCompiled writes the complete compiled tree into dir and returns the
+// Blesbok projection. It does not touch the source and does not manage the
+// destination: compile stages it, create-projection keeps only the projection.
+func buildCompiled(src *source, dir string) ([]byte, error) {
+	agents := make([]string, 0, len(src.agents))
+	for name := range src.agents {
+		agents = append(agents, name)
+	}
+	sort.Strings(agents)
+
+	instructions := map[string]packetRef{}
+	for _, name := range agents {
+		instructions[name] = packetRef{Packet: filepath.ToSlash(filepath.Join(compiledPackets, name))}
+		if err := writePacket(dir, name, src.roles[name]); err != nil {
+			return nil, err
+		}
+	}
+	document := compiled{
+		Providers: src.providers,
+		Agents:    src.agents,
+		SpecialAgents: map[string]agentRef{
+			routePlannerAgent: {Agent: routePlannerAgent},
+		},
+		Instructions: instructions,
+		Capabilities: catalogRef{Catalog: compiledCatalog},
+		MCP:          src.mcp,
+	}
+	agentsJSON, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, compiledAgents), append(agentsJSON, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, compiledMachine), src.machineRaw, 0o644); err != nil {
+		return nil, err
+	}
+
+	cat, err := catalog.Build(filepath.Join(src.root, agentsDirectory, rolesDirectory))
+	if err != nil {
+		return nil, err
+	}
+	catalogJSON, err := cat.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, compiledCatalog), catalogJSON, 0o644); err != nil {
+		return nil, err
+	}
+
+	contextDir := filepath.Join(dir, compiledContext)
+	if err := os.MkdirAll(contextDir, 0o755); err != nil {
+		return nil, err
+	}
+	for name, data := range src.context {
+		if err := os.WriteFile(filepath.Join(contextDir, name), data, 0o644); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(src.board) > 0 {
+		boardDir := filepath.Join(dir, compiledBoard)
+		if err := os.MkdirAll(boardDir, 0o755); err != nil {
+			return nil, err
+		}
+		for name, file := range src.board {
+			path := filepath.Join(boardDir, name)
+			if err := os.WriteFile(path, file.data, file.mode); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(path, file.mode); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Load the compiled configuration exactly as Hartebeest will. This proves
+	// the packets, catalog, special agent and instructions resolve before the
+	// output replaces anything.
+	configuration, err := config.Load(filepath.Join(dir, compiledAgents))
+	if err != nil {
+		return nil, fmt.Errorf("compiled configuration refused: %w", err)
+	}
+	if got := configuration.RoutePlannerAgent(); got != routePlannerAgent {
+		return nil, fmt.Errorf("compiled configuration route-planner is %q, want %q", got, routePlannerAgent)
+	}
+	if _, err := machine.Load(filepath.Join(dir, compiledMachine)); err != nil {
+		return nil, fmt.Errorf("compiled machine refused: %w", err)
+	}
+	for _, name := range agents {
+		if _, err := packet.Load(filepath.Join(dir, compiledPackets, name)); err != nil {
+			return nil, fmt.Errorf("compiled packet %q refused: %w", name, err)
+		}
+	}
+	projection, err := configuration.Projection()
+	if err != nil {
+		return nil, fmt.Errorf("compiled projection refused: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, compiledProjection), append(projection, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	return projection, nil
 }
 
 func writePacket(root, agent string, files map[string][]byte) error {
