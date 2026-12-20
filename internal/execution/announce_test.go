@@ -7,11 +7,15 @@
 package execution
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 )
 
 // The envelope is the contract with whatever announces a transition, so it is
@@ -29,7 +33,7 @@ func TestAnnounceFeedsTheEnvelopeAndRecordsTheOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := func() time.Time { return time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC) }
-	announce(program, 5*time.Second, runDir, "owner/project#7", "run-1", "pull-request-1",
+	announce(nil, program, 5*time.Second, runDir, "owner/project#7", "run-1", "pull-request-1",
 		"pull-request->pull-request-reviewed", "pull-request", "pull-request-reviewed", "completed", now)
 
 	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
@@ -57,6 +61,76 @@ func TestAnnounceFeedsTheEnvelopeAndRecordsTheOutcome(t *testing.T) {
 	}
 }
 
+// The announcement, not the process environment, decides the provider, locator
+// and hook. A GitLab locator is just bytes to Hartebeest.
+func TestAnnounceUsesPerIssueBinding(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "envelope.json") + "\"\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := &announcement.Announcement{
+		Provider: "gitlab", Locator: "group/project!14", Program: program,
+		ProgramSHA256: hex.EncodeToString(sum[:]), TimeoutSeconds: 5,
+	}
+	announce(a, "", 0, runDir, "owner/project#7", "run-1", "planned-1",
+		"planned->plan-reviewed", "planned", "plan-reviewed", "completed", time.Now)
+
+	envelopeBody, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
+	if err != nil {
+		t.Fatalf("the per-issue hook was not run: %v", err)
+	}
+	var envelope HookEnvelope
+	if err := json.Unmarshal(envelopeBody, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Issue.Provider != "gitlab" || envelope.Issue.Locator != "group/project!14" {
+		t.Fatalf("issue = %+v", envelope.Issue)
+	}
+}
+
+func TestAnnounceRefusesAChangedDigest(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "hook")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\ntouch \""+filepath.Join(dir, "ran")+"\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := &announcement.Announcement{
+		Provider: "github", Locator: "owner/project#7", Program: program,
+		ProgramSHA256: "deadbeef", TimeoutSeconds: 5,
+	}
+	announce(a, "", 0, runDir, "owner/project#7", "run-1", "planned-1",
+		"planned->plan-reviewed", "planned", "plan-reviewed", "completed", time.Now)
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !os.IsNotExist(err) {
+		t.Fatal("a hook whose digest changed was executed")
+	}
+	recordBody, err := os.ReadFile(filepath.Join(runDir, "hooks", "planned-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(recordBody, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record["error"] == nil {
+		t.Fatalf("digest refusal was not recorded: %v", record)
+	}
+}
+
 // A hook that fails must not undo the transition or take the route down: it is a
 // side effect, and the journal already holds the transition.
 func TestAnnounceToleratesAFailingHook(t *testing.T) {
@@ -71,7 +145,7 @@ func TestAnnounceToleratesAFailingHook(t *testing.T) {
 	}
 	// The call returning at all is the assertion: announce never panics or blocks
 	// past its timeout.
-	announce(program, 2*time.Second, runDir, "o/p#1", "r", "v", "a->b", "a", "b", "completed", time.Now)
+	announce(nil, program, 2*time.Second, runDir, "o/p#1", "r", "v", "a->b", "a", "b", "completed", time.Now)
 	body, err := os.ReadFile(filepath.Join(runDir, "hooks", "v.json"))
 	if err != nil {
 		t.Fatalf("a failed hook left no record: %v", err)
@@ -181,7 +255,7 @@ func TestResumeAnnouncesItselfAndMarksLive(t *testing.T) {
 	if err := os.WriteFile(program, []byte("#!/bin/sh\ncat > \""+envelopePath+"\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	announce(program, 5*time.Second, runDir, "owner/project#8380", "run-resume", "planned-2",
+	announce(nil, program, 5*time.Second, runDir, "owner/project#8380", "run-resume", "planned-2",
 		"planned->planned", "planned", "planned", "resumed", time.Now)
 	body, err := os.ReadFile(envelopePath)
 	if err != nil {

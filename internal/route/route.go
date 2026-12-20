@@ -28,6 +28,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
@@ -74,13 +76,14 @@ type Step struct {
 // may end in. The path through the graph is not recorded here, because it is
 // not knowable until each state has produced its evidence.
 type Route struct {
-	Version int             `json:"version"`
-	Prompt  string          `json:"prompt"`
-	Context string          `json:"context,omitempty"`
-	Machine MachineRef      `json:"machine"`
-	Entry   string          `json:"entry"`
-	Steps   map[string]Step `json:"steps"`
-	Edges   []string        `json:"edges"`
+	Version      int                        `json:"version"`
+	Prompt       string                     `json:"prompt"`
+	Context      string                     `json:"context,omitempty"`
+	Announcement *announcement.Announcement `json:"announcement,omitempty"`
+	Machine      MachineRef                 `json:"machine"`
+	Entry        string                     `json:"entry"`
+	Steps        map[string]Step            `json:"steps"`
+	Edges        []string                   `json:"edges"`
 	// NodeLeases are the plan's lease SPANS, anchored on states (see NodeLease).
 	// A route with spans needs no per-step `locks`: the schedule says when each key
 	// is held, and the holder adjusts one lease as spans open and close.

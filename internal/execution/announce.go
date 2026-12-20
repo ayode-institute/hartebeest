@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/announcement"
 )
 
 // hookVersion is the envelope's schema version.
@@ -48,11 +50,26 @@ type HookIssue struct {
 	Locator  string `json:"locator"`
 }
 
-// announce runs the configured hook for one transition. It is a side effect:
-// the transition is already journaled, so a hook that fails, hangs or exits
-// non-zero is recorded and reported, never allowed to undo the transition or
-// stop the route.
-func announce(program string, timeout time.Duration, runDir, issueRef, run, visit, edge, from, to, outcome string, now func() time.Time) {
+// announce runs the per-issue hook for one transition. It is a side effect: the
+// transition is already journaled, so a hook that fails, hangs, exits non-zero
+// or no longer matches its planned digest is recorded and reported, never
+// allowed to undo the transition or stop the route.
+//
+// The legacy program and timeout are used only when the plan carried no
+// announcement. New routes always run the hook the plan froze.
+func announce(a *announcement.Announcement, legacyProgram string, legacyTimeout time.Duration, runDir, issueRef, run, visit, edge, from, to, outcome string, now func() time.Time) {
+	provider := "github"
+	locator := issueRef
+	program := legacyProgram
+	timeout := legacyTimeout
+	if a != nil {
+		provider = a.Provider
+		locator = a.Locator
+		program = a.Program
+		if a.TimeoutSeconds > 0 {
+			timeout = time.Duration(a.TimeoutSeconds) * time.Second
+		}
+	}
 	program = strings.TrimSpace(program)
 	if program == "" {
 		return
@@ -60,10 +77,16 @@ func announce(program string, timeout time.Duration, runDir, issueRef, run, visi
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	if strings.TrimSpace(provider) == "" {
+		provider = "github"
+	}
+	if strings.TrimSpace(locator) == "" {
+		locator = issueRef
+	}
 	at := now().UTC()
 	envelope := HookEnvelope{
 		Version:        hookVersion,
-		Issue:          HookIssue{Provider: "github", Locator: issueRef},
+		Issue:          HookIssue{Provider: provider, Locator: locator},
 		Run:            run,
 		Visit:          visit,
 		Edge:           edge,
@@ -72,6 +95,19 @@ func announce(program string, timeout time.Duration, runDir, issueRef, run, visi
 		Outcome:        outcome,
 		At:             at.Format(time.RFC3339Nano),
 		IdempotencyKey: fmt.Sprintf("%s:%s:%s", run, visit, edge),
+	}
+	record := map[string]any{
+		"at": at.Format(time.RFC3339Nano), "visit": visit, "edge": edge,
+		"provider": provider, "locator": locator, "program": program, "envelope": envelope,
+	}
+	if a != nil {
+		record["programSha256"] = a.ProgramSHA256
+		if err := a.Verify(); err != nil {
+			record["error"] = err.Error()
+			writeHookRecord(runDir, visit, record)
+			fmt.Fprintf(os.Stderr, "hartebeest: transition hook for %s refused: %v\n", edge, err)
+			return
+		}
 	}
 	body, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
@@ -86,22 +122,24 @@ func announce(program string, timeout time.Duration, runDir, issueRef, run, visi
 	command.Stdout = &output
 	command.Stderr = &output
 	runErr := command.Run()
-	// The hook's own record, beside the transition it announces: a reader can see
-	// what was attempted without reading the hook's log elsewhere.
-	logDir := filepath.Join(runDir, "hooks")
-	_ = os.MkdirAll(logDir, 0o700)
-	record := map[string]any{
-		"at": at.Format(time.RFC3339Nano), "visit": visit, "edge": edge,
-		"program": program, "envelope": envelope, "output": tailString(output.String(), 4000),
-	}
+	record["output"] = tailString(output.String(), 4000)
 	if runErr != nil {
 		record["error"] = runErr.Error()
 	}
-	encoded, _ := json.MarshalIndent(record, "", "  ")
-	_ = os.WriteFile(filepath.Join(logDir, visit+".json"), append(encoded, '\n'), 0o600)
+	writeHookRecord(runDir, visit, record)
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "hartebeest: transition hook %s for %s failed: %v\n", program, edge, runErr)
 	}
+}
+
+// writeHookRecord keeps the announcement attempt beside the transition it
+// announces, so a reader can see the provider, locator, program and digest
+// without opening the hook's own log elsewhere.
+func writeHookRecord(runDir, visit string, record map[string]any) {
+	logDir := filepath.Join(runDir, "hooks")
+	_ = os.MkdirAll(logDir, 0o700)
+	encoded, _ := json.MarshalIndent(record, "", "  ")
+	_ = os.WriteFile(filepath.Join(logDir, visit+".json"), append(encoded, '\n'), 0o600)
 }
 
 // AnnounceEnd announces a route that ended without delivering: a stop, or the
@@ -134,7 +172,11 @@ func AnnounceEnd(options Options, outcome *Outcome, now func() time.Time) {
 			break
 		}
 	}
-	announce(options.HookProgram, options.HookTimeout, outcome.RunDir, outcome.IssueRef,
+	a := outcome.Announcement
+	if a == nil {
+		a = options.Announcement
+	}
+	announce(a, options.HookProgram, options.HookTimeout, outcome.RunDir, outcome.IssueRef,
 		filepath.Base(outcome.RunDir), visit, state+"->"+ending, state, ending, ending, now)
 }
 
