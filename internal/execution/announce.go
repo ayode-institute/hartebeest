@@ -53,35 +53,24 @@ type HookIssue struct {
 // announce runs the per-issue hook for one transition. It is a side effect: the
 // transition is already journaled, so a hook that fails, hangs, exits non-zero
 // or no longer matches its planned digest is recorded and reported, never
-// allowed to undo the transition or stop the route.
-//
-// The legacy program and timeout are used only when the plan carried no
-// announcement. New routes always run the hook the plan froze.
-func announce(a *announcement.Announcement, legacyProgram string, legacyTimeout time.Duration, runDir, issueRef, run, visit, edge, from, to, outcome string, now func() time.Time) {
-	provider := "github"
-	locator := issueRef
-	program := legacyProgram
-	timeout := legacyTimeout
-	if a != nil {
-		provider = a.Provider
-		locator = a.Locator
-		program = a.Program
-		if a.TimeoutSeconds > 0 {
-			timeout = time.Duration(a.TimeoutSeconds) * time.Second
-		}
-	}
-	program = strings.TrimSpace(program)
-	if program == "" {
+// allowed to undo the transition or stop the route. A route with no
+// announcement has no hook.
+func announce(a *announcement.Announcement, runDir, run, visit, edge, from, to, outcome string, now func() time.Time) {
+	if a == nil {
 		return
 	}
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	if strings.TrimSpace(provider) == "" {
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" {
 		provider = "github"
 	}
-	if strings.TrimSpace(locator) == "" {
-		locator = issueRef
+	locator := strings.TrimSpace(a.Locator)
+	program := strings.TrimSpace(a.Program)
+	if locator == "" || program == "" {
+		return
+	}
+	timeout := time.Duration(a.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
 	}
 	at := now().UTC()
 	envelope := HookEnvelope{
@@ -176,8 +165,8 @@ func AnnounceEnd(options Options, outcome *Outcome, now func() time.Time) {
 	if a == nil {
 		a = options.Announcement
 	}
-	announce(a, options.HookProgram, options.HookTimeout, outcome.RunDir, outcome.IssueRef,
-		filepath.Base(outcome.RunDir), visit, state+"->"+ending, state, ending, ending, now)
+	announce(a, outcome.RunDir, filepath.Base(outcome.RunDir), visit,
+		state+"->"+ending, state, ending, ending, now)
 }
 
 func tailString(text string, limit int) string {
