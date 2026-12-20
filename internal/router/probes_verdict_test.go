@@ -63,6 +63,13 @@ func TestVerdictFindingsAcceptsEitherCriterionSpelling(t *testing.T) {
 		t.Fatalf("a camelCase criterion was refused: %v", err)
 	}
 
+	schema := writeArtifact(t, dir, "feature-review.verdict.json",
+		`{"verdict":"blocked","findings":[{"id":"VER-1","failure":"no control probe","resolution":"record the red run"}]}`)
+	schema.Name = "feature-review.verdict"
+	if err := probeVerdictFindings(context.Background(), Env{History: []Evidence{schema}}); err != nil {
+		t.Fatalf("the schema's resolution field was refused: %v", err)
+	}
+
 	missing := writeArtifact(t, dir, "feature-review.verdict.json",
 		`{"verdict":"blocked","findings":[{"id":"VER-1","failure":"no control probe","requirement":"something"}]}`)
 	missing.Name = "feature-review.verdict"

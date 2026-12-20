@@ -447,7 +447,7 @@ func probeVerdictFindings(_ context.Context, env Env) error {
 			// complete finding on the case of a key. Both spellings name the same
 			// field; neither is a free-form alias for something else.
 			criterion := ""
-			for _, key := range []string{"resolutionCriterion", "resolution_criterion"} {
+			for _, key := range []string{"resolution", "resolutionCriterion", "resolution_criterion"} {
 				if value, _ := item[key].(string); strings.TrimSpace(value) != "" {
 					criterion = value
 					break
@@ -458,7 +458,7 @@ func probeVerdictFindings(_ context.Context, env Env) error {
 			}
 		}
 		if len(incomplete) > 0 {
-			return fmt.Errorf("the %s verdict names %d finding(s) without an id, a failure or a resolution criterion (keys: id, failure, resolutionCriterion): %s",
+			return fmt.Errorf("the %s verdict names %d finding(s) without an id, a failure or a resolution criterion (keys: id, failure, resolution or resolutionCriterion): %s",
 				name, len(incomplete), strings.Join(incomplete, ", "))
 		}
 		return nil
