@@ -130,9 +130,7 @@ The provider and locator are opaque to Hartebeest; a GitLab or Jira locator is
 just a different string. `--tracker-locator` names the non-GitHub locator; for
 GitHub it defaults to `--planning-issue`. `run` verifies the hook digest and
 uses the frozen announcement for every transition and stop. A route with no
-announcement runs no hook. `HARTEBEEST_HOOK_PROGRAM` is retired and is never
-read; `--hook-program` is an explicit legacy override for a route with no
-announcement and is never consulted for a route that carries one.
+announcement runs no hook; there is no process-wide fallback.
 
 ## Execution
 

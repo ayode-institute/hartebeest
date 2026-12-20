@@ -18,6 +18,19 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/announcement"
 )
 
+func announceForTest(t *testing.T, program, provider, locator string, timeout int) *announcement.Announcement {
+	t.Helper()
+	body, err := os.ReadFile(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	return &announcement.Announcement{
+		Provider: provider, Locator: locator, Program: program,
+		ProgramSHA256: hex.EncodeToString(sum[:]), TimeoutSeconds: timeout,
+	}
+}
+
 // The envelope is the contract with whatever announces a transition, so it is
 // asserted as data rather than trusted: provider-neutral address, the edge, the
 // outcome, and an idempotency key a handler can use to act at most once.
@@ -33,7 +46,7 @@ func TestAnnounceFeedsTheEnvelopeAndRecordsTheOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := func() time.Time { return time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC) }
-	announce(nil, program, 5*time.Second, runDir, "owner/project#7", "run-1", "pull-request-1",
+	announce(announceForTest(t, program, "github", "owner/project#7", 5), runDir, "run-1", "pull-request-1",
 		"pull-request->pull-request-reviewed", "pull-request", "pull-request-reviewed", "completed", now)
 
 	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
@@ -83,7 +96,7 @@ func TestAnnounceUsesPerIssueBinding(t *testing.T) {
 		Provider: "gitlab", Locator: "group/project!14", Program: program,
 		ProgramSHA256: hex.EncodeToString(sum[:]), TimeoutSeconds: 5,
 	}
-	announce(a, "", 0, runDir, "owner/project#7", "run-1", "planned-1",
+	announce(a, runDir, "run-1", "planned-1",
 		"planned->plan-reviewed", "planned", "plan-reviewed", "completed", time.Now)
 
 	envelopeBody, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
@@ -113,7 +126,7 @@ func TestAnnounceRefusesAChangedDigest(t *testing.T) {
 		Provider: "github", Locator: "owner/project#7", Program: program,
 		ProgramSHA256: "deadbeef", TimeoutSeconds: 5,
 	}
-	announce(a, "", 0, runDir, "owner/project#7", "run-1", "planned-1",
+	announce(a, runDir, "run-1", "planned-1",
 		"planned->plan-reviewed", "planned", "plan-reviewed", "completed", time.Now)
 	if _, err := os.Stat(filepath.Join(dir, "ran")); !os.IsNotExist(err) {
 		t.Fatal("a hook whose digest changed was executed")
@@ -145,7 +158,7 @@ func TestAnnounceToleratesAFailingHook(t *testing.T) {
 	}
 	// The call returning at all is the assertion: announce never panics or blocks
 	// past its timeout.
-	announce(nil, program, 2*time.Second, runDir, "o/p#1", "r", "v", "a->b", "a", "b", "completed", time.Now)
+	announce(announceForTest(t, program, "github", "o/p#1", 2), runDir, "r", "v", "a->b", "a", "b", "completed", time.Now)
 	body, err := os.ReadFile(filepath.Join(runDir, "hooks", "v.json"))
 	if err != nil {
 		t.Fatalf("a failed hook left no record: %v", err)
@@ -173,8 +186,9 @@ func TestAnnounceEndNamesTheHalt(t *testing.T) {
 		t.Fatal(err)
 	}
 	outcome := &Outcome{RunDir: runDir, IssueRef: "owner/project#9", Stopped: "pull-request",
-		Steps: []StepResult{{StepID: "pull-request-2", State: "pull-request", Status: "stopped"}}}
-	AnnounceEnd(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
+		Announcement: announceForTest(t, program, "github", "owner/project#9", 5),
+		Steps:        []StepResult{{StepID: "pull-request-2", State: "pull-request", Status: "stopped"}}}
+	AnnounceEnd(Options{}, outcome, nil)
 
 	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
 	if err != nil {
@@ -206,8 +220,9 @@ func TestAnnounceEndNamesTheAbandonment(t *testing.T) {
 		t.Fatal(err)
 	}
 	outcome := &Outcome{RunDir: runDir, IssueRef: "owner/project#11", Terminal: "abandoned",
-		Steps: []StepResult{{StepID: "abandoned-1", State: "abandoned", Status: "completed"}}}
-	AnnounceEnd(Options{HookProgram: program, HookTimeout: 5 * time.Second}, outcome, nil)
+		Announcement: announceForTest(t, program, "github", "owner/project#11", 5),
+		Steps:        []StepResult{{StepID: "abandoned-1", State: "abandoned", Status: "completed"}}}
+	AnnounceEnd(Options{}, outcome, nil)
 	body, err := os.ReadFile(filepath.Join(dir, "envelope.json"))
 	if err != nil {
 		t.Fatalf("the abandonment was not announced: %v", err)
@@ -230,8 +245,9 @@ func TestAnnounceEndIgnoresADelivery(t *testing.T) {
 	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	outcome := &Outcome{RunDir: dir, IssueRef: "owner/project#12", Terminal: "delivered"}
-	AnnounceEnd(Options{HookProgram: program, HookTimeout: time.Second}, outcome, nil)
+	outcome := &Outcome{RunDir: dir, IssueRef: "owner/project#12", Terminal: "delivered",
+		Announcement: announceForTest(t, program, "github", "owner/project#12", 1)}
+	AnnounceEnd(Options{}, outcome, nil)
 	if _, err := os.Stat(filepath.Join(dir, "envelope.json")); !os.IsNotExist(err) {
 		t.Fatalf("a delivered route was announced as an ending: %v", err)
 	}
@@ -255,7 +271,7 @@ func TestResumeAnnouncesItselfAndMarksLive(t *testing.T) {
 	if err := os.WriteFile(program, []byte("#!/bin/sh\ncat > \""+envelopePath+"\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	announce(nil, program, 5*time.Second, runDir, "owner/project#8380", "run-resume", "planned-2",
+	announce(announceForTest(t, program, "github", "owner/project#8380", 5), runDir, "run-resume", "planned-2",
 		"planned->planned", "planned", "planned", "resumed", time.Now)
 	body, err := os.ReadFile(envelopePath)
 	if err != nil {

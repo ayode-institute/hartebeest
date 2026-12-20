@@ -114,16 +114,9 @@ type Options struct {
 	DependsOn string
 	WakeWhen  string
 
-	// Announcement is the per-issue tracker binding frozen by the plan. When
-	// present it names the provider, locator, hook and digest; the legacy
-	// HookProgram below is used only for routes planned before it existed.
+	// Announcement is the per-issue tracker binding frozen by the plan. It is
+	// the only hook source; absent means the route announces nothing.
 	Announcement *announcement.Announcement
-
-	// HookProgram is the deprecated process-wide fallback for a route with no
-	// Announcement. New routes carry their own per-issue hook.
-	HookProgram string
-	// HookTimeout bounds one legacy hook run. Zero takes 30 seconds.
-	HookTimeout time.Duration
 
 	Now func() time.Time
 }
@@ -552,9 +545,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// transition (triaged -> planned), which already announces.
 		resumedState := current
 		if resumedState != "" && len(replayed) > 0 {
-			announce(options.Announcement, options.HookProgram, options.HookTimeout, runDir, outcome.IssueRef,
-				planning.RunID, filepath.Base(runDir), resumedState+"->"+resumedState, resumedState, resumedState,
-				"resumed", now)
+			announce(options.Announcement, runDir, planning.RunID, filepath.Base(runDir),
+				resumedState+"->"+resumedState, resumedState, resumedState, "resumed", now)
 		}
 		markLive(planning, leaf)
 	}
@@ -1232,7 +1224,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
 		}
-		announce(options.Announcement, options.HookProgram, options.HookTimeout, runDir, issueRef, planning.RunID,
+		announce(options.Announcement, runDir, planning.RunID,
 			id, current+"->"+next, current, next, "completed", now)
 		detail := stateReason(decision, reason)
 		if next != decision.To {
