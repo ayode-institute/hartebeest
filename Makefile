@@ -4,7 +4,7 @@
 # Licensed under the MIT License. See LICENSE in the repository root.
 # https://ayode.institute
 
-.PHONY: build check test fmt vet catalog-check machine-check test-install
+.PHONY: build check test fmt vet catalog-check machine-check hc hc-check test-install
 
 all: check
 
@@ -16,9 +16,10 @@ ldflags := -X main.version=$(if $(version),$(version),0.1.0-dev)
 build:
 	mkdir -p bin
 	go build -trimpath -ldflags "$(ldflags)" -o bin/hartebeest ./cmd/hartebeest
+	go build -trimpath -ldflags "$(ldflags)" -o bin/hc ./utilities/hc
 
 fmt:
-	gofmt -l -w cmd internal
+	gofmt -l -w cmd internal utilities
 
 vet:
 	go vet ./...
@@ -33,17 +34,28 @@ test:
 machine-check:
 	@go run ./cmd/hartebeest machine validate --machine examples/machine.json >/dev/null && echo "machine current"
 
+# The repository's own .agents/ workflow is the reference input for hc. Validate
+# it here so a machine or role edit cannot land beside a workflow that no longer
+# compiles.
+hc-check:
+	@go run ./utilities/hc validate --root . >/dev/null && echo "repository workflow current"
+
+hc:
+	@mkdir -p bin
+	@go build -trimpath -ldflags "$(ldflags)" -o bin/hc ./utilities/hc
+
 catalog-check:
 	@mkdir -p .build
 	@go run ./cmd/hartebeest catalog build --agents examples/roles --output .build/catalog.json >/dev/null
 	@diff -u examples/catalog.json .build/catalog.json && echo "catalog current"
 
 check:
-	test -z "$$(gofmt -l cmd internal)"
+	test -z "$$(gofmt -l cmd internal utilities)"
 	go vet ./...
 	go test -count=1 ./...
 	$(MAKE) --no-print-directory catalog-check
 	$(MAKE) --no-print-directory machine-check
+	$(MAKE) --no-print-directory hc-check
 	bash -n install.sh
 	bash -n tests/install-contract.sh
 
