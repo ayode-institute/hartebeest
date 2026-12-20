@@ -631,8 +631,8 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
 	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
 	report := set.String("report", "", "Blesbok's model-validation report (absolute; defaults to the plan's)")
-	hookProgram := set.String("hook-program", os.Getenv("HARTEBEEST_HOOK_PROGRAM"),
-		"program run after every routed transition with the transition envelope on stdin (or $HARTEBEEST_HOOK_PROGRAM); a failure is recorded, never fatal")
+	hookProgram := set.String("hook-program", "",
+		"explicit legacy hook program for a route with no announcement; HARTEBEEST_HOOK_PROGRAM is retired and never read")
 	hookTimeout := set.Duration("hook-timeout", 30*time.Second, "how long one hook run may take")
 	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for each launch's ready file")
 	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
