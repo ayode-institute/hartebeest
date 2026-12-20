@@ -53,6 +53,29 @@ func TestStepPromptStatesWhatTheRouterReads(t *testing.T) {
 
 // A state whose edges carry no guards has nothing to contract about; an empty
 // heading would be noise in every such prompt.
+func TestStepPromptNamesTheAcceptedPlan(t *testing.T) {
+	state := machine.State{Agents: []string{"agent-feature-reviewer"}, Exit: []string{"feature-review.verdict"}, Next: []machine.Edge{{To: "api-checked"}}}
+	document := &machine.Machine{States: map[string]machine.State{
+		"feature-reviewed": state,
+		"api-checked":      {Agents: []string{"agent-delivery"}},
+	}}
+	env := router.Env{History: []router.Evidence{
+		{Name: "plan.accepted", Path: "/run/planned-1/plan.accepted"},
+		{Name: "plan.accepted", Path: "/run/planned-2/plan.accepted"},
+	}}
+	prompt := string(stepPrompt("feature-reviewed-1", "feature-reviewed",
+		route.Step{Agent: "agent-feature-reviewer", Objective: "review the change"}, state, document,
+		env, "/tmp/instance", "", "", nil, nil, ""))
+	if !strings.Contains(prompt, "/run/planned-2/plan.accepted") {
+		t.Fatalf("the prompt does not name the newest accepted plan:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "/run/planned-1/plan.accepted") {
+		t.Fatalf("the prompt names the superseded plan:\n%s", prompt)
+	}
+}
+
+// A state whose edges carry no guards has nothing to contract about; an empty
+// heading would be noise in every such prompt.
 func TestStepPromptOmitsTheContractWithoutGuards(t *testing.T) {
 	state := machine.State{Agents: []string{"agent-implementation"}, Exit: []string{"change.checkpointed"}, Next: []machine.Edge{{To: "feature-reviewed"}}}
 	document := &machine.Machine{States: map[string]machine.State{

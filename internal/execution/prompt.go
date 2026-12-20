@@ -31,6 +31,15 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	fmt.Fprintf(&builder, "Write every artifact you produce in your instance directory: %s\n", instanceDir)
 	builder.WriteString("A later step reads them there. Do not explore the run's own bookkeeping directories; the brief below tells you what matters.\n\n")
 
+	if acceptsEvidence(state, "feature-review.verdict") {
+		if plan := acceptedPlanPath(env.History); plan != "" {
+			builder.WriteString("## Accepted plan\n\n")
+			builder.WriteString("The accepted plan artifact is:\n\n")
+			builder.WriteString(plan)
+			builder.WriteString("\n\nRead it for the acceptance criteria and the decisions the plan settled. The brief is context; the plan is the record.\n\n")
+		}
+	}
+
 	if strings.TrimSpace(resume) != "" {
 		builder.WriteString(resume)
 	}
@@ -327,6 +336,33 @@ func unquote(raw string) string {
 		return strings.Trim(raw, `"`)
 	}
 	return value
+}
+
+// acceptedPlanPath is the newest plan.accepted artifact in the run's evidence
+// history. A step that must review or deliver against the accepted plan needs
+// its path; the previous step's handoff is not a reliable carrier (FR-1: the
+// implementation handoff listed only the superseded plan, and the feature
+// review had to block).
+func acceptedPlanPath(history []router.Evidence) string {
+	for index := len(history) - 1; index >= 0; index-- {
+		if history[index].Name == "plan.accepted" && strings.TrimSpace(history[index].Path) != "" {
+			return history[index].Path
+		}
+	}
+	return ""
+}
+
+// acceptsEvidence reports whether the state's exit contract names the evidence
+// document. The feature-review state is the one that must judge against the
+// accepted plan; the condition keeps the plan section out of the planning and
+// plan-review prompts, where the newest plan may still be the one under review.
+func acceptsEvidence(state machine.State, name string) bool {
+	for _, evidence := range state.Exit {
+		if evidence == name {
+			return true
+		}
+	}
+	return false
 }
 
 // renderFrozenSelection states the api-check selection this step must execute
