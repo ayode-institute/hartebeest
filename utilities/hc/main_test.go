@@ -1,0 +1,429 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/ayode-institute/hartebeest/internal/config"
+	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/packet"
+)
+
+const testAgents = `{
+  "providers": {
+    "vercel": {
+      "api": "chat-completions",
+      "base_url": "https://example.invalid/v1",
+      "api_key_env": "TEST_KEY",
+      "models": {
+        "flash": {
+          "id": "test/flash",
+          "context_window_tokens": 1000
+        }
+      }
+    }
+  },
+  "agents": {
+    "route-planner": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]},
+    "planner": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]},
+    "plan-reviewer": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]},
+    "implementer": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]},
+    "reviewer": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]},
+    "merger": {"selection": "preferred", "choices": [{"provider": "vercel", "model": "flash"}]}
+  }
+}`
+
+const testMachine = `{
+  "version": 1,
+  "id": "repository-change",
+  "start": "planned",
+  "states": {
+    "planned": {
+      "agents": ["planner"],
+      "next": [
+        {"to": "plan-reviewed", "when": [{"evidence": "plan.accepted", "field": "status", "equals": "accepted"}]},
+        {"to": "needs-human", "when": [{"evidence": "plan.accepted", "field": "status", "equals": "refused"}]}
+      ],
+      "exit": ["plan.accepted"],
+      "evidence": {"plan.accepted": {"status": "string", "plan": "string"}}
+    },
+    "plan-reviewed": {
+      "agents": ["plan-reviewer"],
+      "next": [
+        {"to": "implemented", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "approve"}]},
+        {"to": "planned", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "revise"}]},
+        {"to": "needs-human", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "blocked"}]}
+      ],
+      "exit": ["plan-review.verdict"],
+      "evidence": {"plan-review.verdict": {"routing": "string", "findings": "array"}}
+    },
+    "implemented": {
+      "agents": ["implementer"],
+      "next": [
+        {"to": "reviewed", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "complete"}]},
+        {"to": "planned", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "replan"}]},
+        {"to": "needs-human", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "refused"}]}
+      ],
+      "exit": ["change.checkpointed"],
+      "evidence": {"change.checkpointed": {"status": "string", "commit": "string", "check": "string"}}
+    },
+    "reviewed": {
+      "agents": ["reviewer"],
+      "next": [
+        {"to": "merged", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "approve"}]},
+        {"to": "implemented", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "request_changes"}]},
+        {"to": "needs-human", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "blocked"}]}
+      ],
+      "exit": ["change-review.verdict"],
+      "evidence": {"change-review.verdict": {"verdict": "string", "findings": "array"}}
+    },
+    "merged": {
+      "agents": ["merger"],
+      "next": [
+        {"to": "succeeded", "when": [{"evidence": "change.merged", "field": "status", "equals": "merged"}]},
+        {"to": "needs-human", "when": [{"evidence": "change.merged", "field": "status", "equals": "refused"}]}
+      ],
+      "exit": ["change.merged"],
+      "evidence": {"change.merged": {"status": "string", "commit": "string"}}
+    },
+    "succeeded": {
+      "agents": ["merger"],
+      "next": [],
+      "exit": ["route.succeeded"],
+      "evidence": {"route.succeeded": {"status": "string"}}
+    },
+    "needs-human": {
+      "agents": ["planner"],
+      "next": [],
+      "exit": ["work.needs-human"],
+      "evidence": {"work.needs-human": {"reason": "string"}}
+    }
+  },
+  "terminal": ["succeeded", "needs-human"],
+  "maxVisits": 4,
+  "onExhausted": "needs-human"
+}`
+
+func fixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	agentsRoot := filepath.Join(root, agentsDirectory)
+	writeFile(t, filepath.Join(agentsRoot, agentsFile), testAgents)
+	writeFile(t, filepath.Join(agentsRoot, machineFile), testMachine)
+	writeFile(t, filepath.Join(agentsRoot, repositoryFile), "# Repository\n\nCommands: make check.\n")
+	writeFile(t, filepath.Join(agentsRoot, workflowFile), "# Workflow\n\nFive steps.\n")
+	for _, agent := range []string{"route-planner", "planner", "plan-reviewer", "implementer", "reviewer", "merger"} {
+		dir := filepath.Join(agentsRoot, rolesDirectory, agent)
+		writeFile(t, filepath.Join(dir, "role.md"), "# "+agent+"\n\n**Mission:** Do the "+agent+" work.\n")
+		writeFile(t, filepath.Join(dir, "preconditions.md"), "# Preconditions\n\nP1 must hold.\n")
+		writeFile(t, filepath.Join(dir, "postconditions.md"), "# Postconditions\n\nC1 must hold.\n")
+		writeFile(t, filepath.Join(dir, "invariants.md"), "# Invariants\n\nI1 must hold.\n")
+	}
+	return root
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runHC(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func TestValidateAcceptsRepositoryWorkflow(t *testing.T) {
+	root := fixture(t)
+	code, stdout, stderr := runHC(t, "validate", "--root", root)
+	if code != 0 {
+		t.Fatalf("validate = %d; stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "6 agents") || !strings.Contains(stdout, "succeeded, needs-human") {
+		t.Fatalf("unexpected summary: %q", stdout)
+	}
+}
+
+func TestValidateRejectsMergedTerminal(t *testing.T) {
+	root := fixture(t)
+	doc := readMachine(t, root)
+	states := doc["states"].(map[string]any)
+	delete(states, "succeeded")
+	states["merged"].(map[string]any)["next"] = []any{}
+	doc["terminal"] = []any{"merged", "needs-human"}
+	writeMachine(t, root, doc)
+
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a machine with a merged terminal was accepted")
+	}
+	if !strings.Contains(stderr, "merged") || !strings.Contains(stderr, "terminal") {
+		t.Fatalf("error does not name the merged terminal: %s", stderr)
+	}
+}
+
+func TestValidateRejectsUnknownTerminal(t *testing.T) {
+	root := fixture(t)
+	body := strings.ReplaceAll(testMachine, "needs-human", "archived")
+	writeFile(t, filepath.Join(root, agentsDirectory, machineFile), body)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a machine with an archived terminal was accepted")
+	}
+	if !strings.Contains(stderr, "archived") {
+		t.Fatalf("error does not name the unknown terminal: %s", stderr)
+	}
+}
+
+func TestValidateRequiresRepoOwnedRoutePlanner(t *testing.T) {
+	root := fixture(t)
+	doc := readJSONFile(t, filepath.Join(root, agentsDirectory, agentsFile))
+	delete(doc["agents"].(map[string]any), "route-planner")
+	writeJSONFile(t, filepath.Join(root, agentsDirectory, agentsFile), doc)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a workflow without a route-planner agent was accepted")
+	}
+	if !strings.Contains(stderr, routePlannerAgent) {
+		t.Fatalf("error does not name %s: %s", routePlannerAgent, stderr)
+	}
+}
+
+func TestValidateRejectsUnknownStateAgent(t *testing.T) {
+	root := fixture(t)
+	doc := readMachine(t, root)
+	doc["states"].(map[string]any)["planned"].(map[string]any)["agents"] = []any{"ghost"}
+	writeMachine(t, root, doc)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a machine admitting an undefined agent was accepted")
+	}
+	if !strings.Contains(stderr, "ghost") {
+		t.Fatalf("error does not name the undefined agent: %s", stderr)
+	}
+}
+
+func TestValidateRejectsRoutePlannerAsStepAgent(t *testing.T) {
+	root := fixture(t)
+	doc := readMachine(t, root)
+	doc["states"].(map[string]any)["planned"].(map[string]any)["agents"] = []any{"route-planner"}
+	writeMachine(t, root, doc)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a machine admitting the route planner as a step agent was accepted")
+	}
+	if !strings.Contains(stderr, routePlannerAgent) {
+		t.Fatalf("error does not name %s: %s", routePlannerAgent, stderr)
+	}
+}
+
+func TestValidateRejectsMissingRoleFile(t *testing.T) {
+	root := fixture(t)
+	if err := os.Remove(filepath.Join(root, agentsDirectory, rolesDirectory, "planner", "invariants.md")); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a role without its invariants was accepted")
+	}
+	if !strings.Contains(stderr, "invariants.md") {
+		t.Fatalf("error does not name the missing file: %s", stderr)
+	}
+}
+
+func TestCompileWritesLoadableConfiguration(t *testing.T) {
+	root := fixture(t)
+	out := filepath.Join(t.TempDir(), "compiled")
+	code, stdout, stderr := runHC(t, "compile", "--root", root, "--output", out)
+	if code != 0 {
+		t.Fatalf("compile = %d; stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "compiled") {
+		t.Fatalf("unexpected summary: %q", stdout)
+	}
+	cfg, err := config.Load(filepath.Join(out, compiledAgents))
+	if err != nil {
+		t.Fatalf("compiled configuration is not loadable: %v", err)
+	}
+	if got := cfg.RoutePlannerAgent(); got != routePlannerAgent {
+		t.Fatalf("route planner = %q, want %q", got, routePlannerAgent)
+	}
+	if _, err := machine.Load(filepath.Join(out, compiledMachine)); err != nil {
+		t.Fatalf("compiled machine is not loadable: %v", err)
+	}
+	for _, agent := range []string{"route-planner", "planner", "plan-reviewer", "implementer", "reviewer", "merger"} {
+		if _, err := packet.Load(filepath.Join(out, compiledPackets, agent)); err != nil {
+			t.Fatalf("packet %q is not loadable: %v", agent, err)
+		}
+	}
+	projection, err := cfg.Projection()
+	if err != nil {
+		t.Fatalf("projection: %v", err)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(projection, &document); err != nil {
+		t.Fatal(err)
+	}
+	if len(document) != 2 {
+		t.Fatalf("projection carries %d nodes, want providers and agents only", len(document))
+	}
+	if _, ok := document["providers"]; !ok {
+		t.Fatal("projection has no providers")
+	}
+	if _, ok := document["agents"]; !ok {
+		t.Fatal("projection has no agents")
+	}
+	if _, err := os.Stat(filepath.Join(out, compiledProjection)); err != nil {
+		t.Fatalf("projection file: %v", err)
+	}
+}
+
+func TestCompileIsDeterministic(t *testing.T) {
+	root := fixture(t)
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	for _, out := range []string{first, second} {
+		if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out); code != 0 {
+			t.Fatalf("compile %s: %s", out, stderr)
+		}
+	}
+	if got, want := treeDigest(t, first), treeDigest(t, second); got != want {
+		t.Fatalf("compiled output is not deterministic:\n%s\n%s", got, want)
+	}
+}
+
+func TestCompileDoesNotModifySource(t *testing.T) {
+	root := fixture(t)
+	before := treeDigest(t, filepath.Join(root, agentsDirectory))
+	out := filepath.Join(t.TempDir(), "compiled")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out); code != 0 {
+		t.Fatalf("compile: %s", stderr)
+	}
+	if got := treeDigest(t, filepath.Join(root, agentsDirectory)); got != before {
+		t.Fatal("compile modified the .agents source tree")
+	}
+}
+
+func TestCompileRefusesNonEmptyOutputWithoutForce(t *testing.T) {
+	root := fixture(t)
+	out := filepath.Join(t.TempDir(), "compiled")
+	writeFile(t, filepath.Join(out, "keep"), "do not replace\n")
+	code, _, stderr := runHC(t, "compile", "--root", root, "--output", out)
+	if code == 0 {
+		t.Fatal("compile replaced a non-empty output without --force")
+	}
+	if !strings.Contains(stderr, "--force") {
+		t.Fatalf("error does not name --force: %s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(out, "keep")); err != nil {
+		t.Fatalf("existing file was removed without --force: %v", err)
+	}
+}
+
+func TestCompileForceReplacesOutput(t *testing.T) {
+	root := fixture(t)
+	out := filepath.Join(t.TempDir(), "compiled")
+	writeFile(t, filepath.Join(out, "stale"), "old\n")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out, "--force"); code != 0 {
+		t.Fatalf("compile --force: %s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(out, "stale")); !os.IsNotExist(err) {
+		t.Fatalf("stale output survived --force: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, compiledAgents)); err != nil {
+		t.Fatalf("compiled agents.json missing: %v", err)
+	}
+}
+
+func TestCompileRefusesOutputInsideAgents(t *testing.T) {
+	root := fixture(t)
+	code, _, stderr := runHC(t, "compile", "--root", root, "--output", filepath.Join(root, agentsDirectory, "compiled"))
+	if code == 0 {
+		t.Fatal("compile wrote inside the .agents source")
+	}
+	if !strings.Contains(stderr, agentsDirectory) {
+		t.Fatalf("error does not name the source directory: %s", stderr)
+	}
+}
+
+func readMachine(t *testing.T, root string) map[string]any {
+	t.Helper()
+	return readJSONFile(t, filepath.Join(root, agentsDirectory, machineFile))
+}
+
+func writeMachine(t *testing.T, root string, doc map[string]any) {
+	t.Helper()
+	writeJSONFile(t, filepath.Join(root, agentsDirectory, machineFile), doc)
+}
+
+func readJSONFile(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func writeJSONFile(t *testing.T, path string, doc map[string]any) {
+	t.Helper()
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, string(append(raw, '\n')))
+}
+
+// treeDigest returns a sorted path -> sha256 listing, so a whole compiled tree
+// can be compared without caring where it lives.
+func treeDigest(t *testing.T, root string) string {
+	t.Helper()
+	var lines []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		lines = append(lines, filepath.ToSlash(rel)+" "+hex.EncodeToString(sum[:]))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}

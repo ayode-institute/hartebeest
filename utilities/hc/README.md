@@ -1,0 +1,77 @@
+# hc — the `.agents` compiler
+
+`hc` turns a repository's `.agents/` workflow into the configuration Hartebeest
+consumes. It has two commands: `validate` reads the source files, and
+`compile` writes the Hartebeest-owned files into a separate output directory.
+The source tree is never modified.
+
+## Source layout
+
+```text
+.agents/
+├── agents.json          providers and agents (a Klipspringer agents.json)
+├── machine.json         the state machine the repository walks
+├── repository.md        this repository's layout, commands and prerequisites
+├── workflow.md          the normative description of the five steps
+└── roles/
+    └── <agent>/
+        ├── role.md
+        ├── preconditions.md
+        ├── postconditions.md
+        └── invariants.md
+```
+
+Every agent in `agents.json` needs a matching role directory. The repository
+must declare a `route-planner` agent and role: the route planner belongs to the
+repository, not to the caller. Each role's `role.md` must declare exactly one
+`**Mission:**` line; the catalog is derived from it.
+
+The machine's terminal states are `succeeded` and `needs-human`. `merged` is a
+step, never a terminal. Both terminals must be declared, and every state's
+agents must be defined in `agents.json`.
+
+## Commands
+
+```sh
+# Validate the source files under ./.agents.
+go run ./utilities/hc validate --root .
+
+# Write the compiled configuration to ./.build/hc.
+go run ./utilities/hc compile --root .
+
+# Compile another repository, and replace a previous output.
+go run ./utilities/hc compile --root ~/projects/oribi --output /tmp/hc-oribi --force
+```
+
+`compile` writes:
+
+```text
+<output>/
+├── agents.json       the full Hartebeest configuration
+├── machine.json      the validated machine
+├── catalog.json      the capability catalog derived from roles/
+├── projection.json   the Blesbok-safe view (providers and agents only)
+├── context/          repository.md and workflow.md, copied for the route record
+└── packets/
+    └── <agent>/      role.md, the contract triple, supporting files, manifest.json
+```
+
+The compiled `agents.json` adds the three Hartebeest-owned nodes the source
+does not author:
+
+- `special-agents.route-planner` names the repository's `route-planner`;
+- `instructions.<agent>.packet` points at `packets/<agent>`;
+- `capabilities.catalog` points at `catalog.json`.
+
+`compile` loads the result with the same configuration, packet, catalog and
+machine readers Hartebeest uses before it replaces any output. It rejects a
+non-empty output directory unless `--force` is passed, refuses to write inside
+`.agents/`, and refuses an output that is the repository root or one of its
+ancestors.
+
+## What this is not
+
+`hc` does not run a model, generate the Blesbok model-validation report, plan a
+route, or execute a step. The report is a separate, live-credential check of
+the compiled projection; see the Hartebeest report utility. A route is planned
+against `<output>/machine.json` and `<output>/agents.json`.
