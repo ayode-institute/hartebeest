@@ -15,7 +15,7 @@ import (
 // ambiguity must not have to re-implement the guard rule to do it.
 func TestEvaluateReportsEveryEdgeAndWhy(t *testing.T) {
 	m := loadMachine(t, reviewMachine)
-	verdict := artifact(t, `{"verdict":"approve"}`)
+	verdict := artifact(t, `{"routing":"approve"}`)
 	results, err := Evaluate(Input{Machine: m, From: "plan-reviewed", History: []Evidence{{Name: "plan-review.verdict", Path: verdict}}})
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
@@ -27,7 +27,7 @@ func TestEvaluateReportsEveryEdgeAndWhy(t *testing.T) {
 		t.Fatalf("approve edge = %+v", results[0])
 	}
 	if results[1].Satisfied || results[1].To != "planned" {
-		t.Fatalf("request_changes edge = %+v", results[1])
+		t.Fatalf("revise edge = %+v", results[1])
 	}
 	if results[1].Reason == "" {
 		t.Fatal("an unmet edge carries no reason")

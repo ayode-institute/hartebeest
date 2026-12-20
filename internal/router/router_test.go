@@ -27,8 +27,8 @@ const reviewMachine = `{
     "plan-reviewed": {
       "agents": ["reviewer"],
       "next": [
-        {"to": "implemented", "when": [{"evidence": "plan-review.verdict", "field": "verdict", "equals": "approve"}]},
-        {"to": "planned", "when": [{"evidence": "plan-review.verdict", "field": "verdict", "equals": "request_changes"}]}
+        {"to": "implemented", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "approve"}]},
+        {"to": "planned", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "revise"}]}
       ],
       "exit": ["plan-review.verdict"]
     },
@@ -60,22 +60,22 @@ func artifact(t *testing.T, body string) string {
 // the walk advanced into implementation. It must take the edge back to planning.
 func TestSelectRoutesARejectionBackToPlanning(t *testing.T) {
 	m := loadMachine(t, reviewMachine)
-	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"verdict":"request_changes"}`)}}
+	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"revise"}`)}}
 	decision, err := Select(Input{Machine: m, From: "plan-reviewed", History: history})
 	if err != nil {
 		t.Fatalf("Select: %v", err)
 	}
 	if decision.To != "planned" {
-		t.Fatalf("routed to %q; a request_changes verdict must return to planning", decision.To)
+		t.Fatalf("routed to %q; a revise verdict must return to planning", decision.To)
 	}
-	if !strings.Contains(decision.Reason(), "request_changes") {
+	if !strings.Contains(decision.Reason(), "revise") {
 		t.Fatalf("reason does not name the verdict: %q", decision.Reason())
 	}
 }
 
 func TestSelectRoutesAnApprovalIntoImplementation(t *testing.T) {
 	m := loadMachine(t, reviewMachine)
-	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"verdict":"approve"}`)}}
+	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"approve"}`)}}
 	decision, err := Select(Input{Machine: m, From: "plan-reviewed", History: history})
 	if err != nil {
 		t.Fatalf("Select: %v", err)
@@ -88,7 +88,7 @@ func TestSelectRoutesAnApprovalIntoImplementation(t *testing.T) {
 // A verdict the machine never anticipated stops the walk and says what it saw.
 func TestSelectRefusesAnOutcomeNoEdgeAccepts(t *testing.T) {
 	m := loadMachine(t, reviewMachine)
-	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"verdict":"shrug"}`)}}
+	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"shrug"}`)}}
 	_, err := Select(Input{Machine: m, From: "plan-reviewed", History: history})
 	if !errors.Is(err, ErrRouting) {
 		t.Fatalf("Select = %v; want ErrRouting", err)
@@ -212,11 +212,11 @@ func TestPlanRevisionBudgetRefusesTheRunPastItsRevisions(t *testing.T) {
 // The governance probe: implementation may not begin on a plan the reviewer sent
 // back, however the edge was declared.
 func TestPlanApprovedProbeRefusesARejectedPlan(t *testing.T) {
-	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"verdict":"request_changes"}`)}}
+	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"revise"}`)}}
 	if err := probePlanApproved(context.Background(), Env{History: history}); err == nil {
-		t.Fatal("a request_changes verdict passed the plan-approved probe")
+		t.Fatal("a revise verdict passed the plan-approved probe")
 	}
-	approved := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"verdict":"approve"}`)}}
+	approved := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"approve"}`)}}
 	if err := probePlanApproved(context.Background(), Env{History: approved}); err != nil {
 		t.Fatalf("an approved plan failed the probe: %v", err)
 	}
