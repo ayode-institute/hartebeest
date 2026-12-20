@@ -60,6 +60,12 @@ func probeCheckoutClean(ctx context.Context, env Env) error {
 // probePlanApproved requires an approving plan-review verdict in the run's own
 // evidence history. A state may not enter implementation on a plan the reviewer
 // sent back, however the edge was declared.
+//
+// The approval signal is `verdict` (approve|request_changes|blocked). Older
+// artifacts predate that field and carry `routing` instead, so `routing` is the
+// fallback. The two are distinct: an all-editorial review is `verdict=approve`
+// with `routing=decide`, because the decision owner still applies the wording
+// corrections; a clean review is approve on both.
 func probePlanApproved(_ context.Context, env Env) error {
 	var artifact string
 	for index := len(env.History) - 1; index >= 0; index-- {
@@ -75,9 +81,12 @@ func probePlanApproved(_ context.Context, env Env) error {
 	if err != nil {
 		return fmt.Errorf("plan-review.verdict: %v", err)
 	}
-	value, err := lookup(document, "routing")
+	value, err := lookup(document, "verdict")
 	if err != nil {
-		return fmt.Errorf("plan-review.verdict: %v", err)
+		value, err = lookup(document, "routing")
+		if err != nil {
+			return fmt.Errorf("plan-review.verdict: %v", err)
+		}
 	}
 	if text, ok := value.(string); !ok || text != "approve" {
 		return fmt.Errorf("the plan-review verdict is %s, not approve", render(value))

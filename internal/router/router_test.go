@@ -210,15 +210,36 @@ func TestPlanRevisionBudgetRefusesTheRunPastItsRevisions(t *testing.T) {
 }
 
 // The governance probe: implementation may not begin on a plan the reviewer sent
-// back, however the edge was declared.
-func TestPlanApprovedProbeRefusesARejectedPlan(t *testing.T) {
-	history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"revise"}`)}}
-	if err := probePlanApproved(context.Background(), Env{History: history}); err == nil {
-		t.Fatal("a revise verdict passed the plan-approved probe")
+// back, however the edge was declared. The approval signal is `verdict`; an
+// artifact that predates the field falls back to `routing`.
+func TestPlanApprovedProbeReadsTheApprovalSignal(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"verdict approve", `{"verdict":"approve"}`, false},
+		{"verdict approve with routing decide", `{"verdict":"approve","routing":"decide"}`, false},
+		{"verdict request_changes", `{"verdict":"request_changes"}`, true},
+		{"verdict wins over an approving routing", `{"verdict":"request_changes","routing":"approve"}`, true},
+		{"legacy routing approve", `{"routing":"approve"}`, false},
+		{"legacy routing decide", `{"routing":"decide"}`, true},
+		{"neither field", `{"findings":[]}`, true},
 	}
-	approved := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, `{"routing":"approve"}`)}}
-	if err := probePlanApproved(context.Background(), Env{History: approved}); err != nil {
-		t.Fatalf("an approved plan failed the probe: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			history := []Evidence{{Name: "plan-review.verdict", Path: artifact(t, tc.body)}}
+			err := probePlanApproved(context.Background(), Env{History: history})
+			if tc.wantErr && err == nil {
+				t.Fatal("the probe passed a plan it should refuse")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("the probe refused an approved plan: %v", err)
+			}
+		})
+	}
+	if err := probePlanApproved(context.Background(), Env{}); err == nil {
+		t.Fatal("the probe passed with no plan-review.verdict")
 	}
 }
 
