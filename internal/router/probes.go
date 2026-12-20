@@ -8,12 +8,34 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 )
+
+// commandDetail is a failed child's own words. Output() keeps the child's
+// stderr on the ExitError, and a git query that fails because the directory is
+// not a repository says so there; a probe that reports only the exit status
+// hides the reason from the route's permanent ledger.
+func commandDetail(err error) string {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return ""
+	}
+	const limit = 2000
+	text := strings.TrimSpace(string(exit.Stderr))
+	if text == "" {
+		return ""
+	}
+	if len(text) > limit {
+		text = "…" + text[len(text)-limit:]
+	}
+	text = strings.ReplaceAll(text, "\r", "")
+	return ": " + strings.ReplaceAll(text, "\n", " | ")
+}
 
 // probeCheckoutPresent requires a checkout at the run's working directory. A
 // worktree has a `.git` file rather than a directory, so both are accepted.
@@ -44,7 +66,7 @@ func probeCheckoutClean(ctx context.Context, env Env) error {
 	command := exec.CommandContext(ctx, "git", "-C", env.Cwd, "status", "--porcelain")
 	output, err := command.Output()
 	if err != nil {
-		return fmt.Errorf("could not read the checkout state: %v", err)
+		return fmt.Errorf("could not read the checkout state: %v%s", err, commandDetail(err))
 	}
 	dirty := strings.TrimSpace(string(output))
 	if dirty == "" {
