@@ -305,6 +305,13 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// A checkpoint records what an attempt had produced, not that it
 			// completed. It moves neither the walk nor the visit counters.
 			continue
+		case "contract.correction":
+			// An attempt's output did not meet the step's contract and the agent
+			// was asked to correct it inside the same visit. The correction is
+			// evidence about that attempt, not a step of the walk: refusing the
+			// row made every route that ever corrected a schema unresumable
+			// (#8666: "journal entry 9 has outcome \"contract.correction\"").
+			continue
 		case "lease":
 			// A step recorded the lease it took for its locks. The lease belongs
 			// to the visit, not to the walk: it neither advances a state nor

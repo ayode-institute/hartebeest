@@ -182,3 +182,36 @@ func TestReplayReadsALeaseReleaseRowAndContinues(t *testing.T) {
 		t.Fatalf("release row counted as an attempt: %+v", position.attempts)
 	}
 }
+
+// A step whose output failed its contract records the correction inside the same
+// visit. The row moves neither the walk nor the counters, so replay must read it
+// and continue: #8666 could not be resumed for any reason once its plan step had
+// corrected a schema ("journal entry 9 has outcome \"contract.correction\"").
+func TestReplayReadsAContractCorrectionAndContinues(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"planned":       {Agents: []string{"planner"}, Next: []machine.Edge{{To: "plan-reviewed"}}},
+			"plan-reviewed": {Agents: []string{"reviewer"}, Next: []machine.Edge{{To: "planned"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "planned", Steps: map[string]route.Step{
+		"planned":       {Agent: "planner", Objective: "plan"},
+		"plan-reviewed": {Agent: "reviewer", Objective: "review"},
+	}}
+	entries := []Entry{
+		{StepID: "planned-1", State: "planned", Outcome: "contract.correction", Reason: "attempt 1: acceptance_criteria must be snake_case"},
+		{StepID: "planned-1", State: "planned", Outcome: "completed"},
+		{StepID: "planned-1", State: "planned", Outcome: "routed", FromState: "planned", ToState: "plan-reviewed"},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("a journal holding a contract correction was refused: %v", err)
+	}
+	if current != "plan-reviewed" {
+		t.Fatalf("current = %q, want plan-reviewed", current)
+	}
+	if position.attempts["planned"] != 1 {
+		t.Fatalf("attempts[planned] = %d, want 1: a correction is not a visit", position.attempts["planned"])
+	}
+}
