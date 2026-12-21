@@ -31,7 +31,7 @@ func TestLoadEncodesTheLocalPolicy(t *testing.T) {
 	body := `{
   "version": 1,
   "tmpRoot": "/var/tmp/eland",
-  "binaries": {"blesbok": "` + executable + `", "opencode": "` + executable + `"},
+  "binaries": {"klipspringer": "` + executable + `", "blesbok": "` + executable + `", "opencode": "` + executable + `"},
   "childEnvironment": [
     {"name": "GOTMPDIR", "mode": "replace", "value": "/home/u/.cache/gotmp"},
     {"name": "PATH", "mode": "prepend", "value": "/worktree/bin"},
@@ -48,7 +48,7 @@ func TestLoadEncodesTheLocalPolicy(t *testing.T) {
 	if config.TmpRoot != "/var/tmp/eland" {
 		t.Fatalf("tmpRoot = %q", config.TmpRoot)
 	}
-	if config.Binaries.Blesbok != executable || config.Binaries.Opencode != executable {
+	if config.Binaries.Klipspringer != executable || config.Binaries.Blesbok != executable || config.Binaries.Opencode != executable {
 		t.Fatalf("binaries = %+v", config.Binaries)
 	}
 	encoded := config.Encoded()
@@ -73,16 +73,17 @@ func TestLoadRefusesAMalformedPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{
-		"version":         `{"version": 2}`,
-		"relative root":   `{"version": 1, "tmpRoot": "tmp"}`,
-		"bad name":        `{"version": 1, "childEnvironment": [{"name": "lower", "mode": "replace", "value": "x"}]}`,
-		"bad mode":        `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "merge", "value": "x"}]}`,
-		"no value":        `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "replace"}]}`,
-		"unknown field":   `{"version": 1, "extra": true}`,
-		"relative binary": `{"version": 1, "binaries": {"blesbok": "bin/blesbok"}}`,
-		"missing binary":  `{"version": 1, "binaries": {"blesbok": "/does/not/exist"}}`,
-		"exec bit unset":  `{"version": 1, "binaries": {"opencode": "` + notExecutable + `"}}`,
-		"unknown binary":  `{"version": 1, "binaries": {"klipspringer": "/bin/true"}}`,
+		"version":               `{"version": 2}`,
+		"relative root":         `{"version": 1, "tmpRoot": "tmp"}`,
+		"bad name":              `{"version": 1, "childEnvironment": [{"name": "lower", "mode": "replace", "value": "x"}]}`,
+		"bad mode":              `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "merge", "value": "x"}]}`,
+		"no value":              `{"version": 1, "childEnvironment": [{"name": "OK", "mode": "replace"}]}`,
+		"unknown field":         `{"version": 1, "extra": true}`,
+		"relative binary":       `{"version": 1, "binaries": {"blesbok": "bin/blesbok"}}`,
+		"missing binary":        `{"version": 1, "binaries": {"blesbok": "/does/not/exist"}}`,
+		"exec bit unset":        `{"version": 1, "binaries": {"opencode": "` + notExecutable + `"}}`,
+		"unknown binary":        `{"version": 1, "binaries": {"hartebeest": "/bin/true"}}`,
+		"relative klipspringer": `{"version": 1, "binaries": {"klipspringer": "klipspringer"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "runtime.json")

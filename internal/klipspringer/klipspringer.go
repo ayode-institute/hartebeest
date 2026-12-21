@@ -553,6 +553,66 @@ func (s *Session) closeLog() {
 	}
 }
 
+// IsSupervisor reports whether pid is a Klipspringer run, the process a ready
+// file names. A ready file outlives its process, so existence alone is not
+// identity: the command line must still be a Klipspringer `run`.
+func IsSupervisor(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
+	binary, run := false, false
+	for _, arg := range args {
+		if strings.EqualFold(filepath.Base(arg), "klipspringer") {
+			binary = true
+		}
+		if arg == "run" {
+			run = true
+		}
+	}
+	return binary && run
+}
+
+// Stop signals the Klipspringer supervisor a ready file names and waits for it
+// to exit. The caller verifies the process is a Klipspringer first; this only
+// performs the stop and reports one of stopped, forced, timeout or error.
+func Stop(pid int, timeout time.Duration, force bool) (string, string) {
+	if pid <= 1 {
+		return "error", fmt.Sprintf("pid %d is not a process", pid)
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if err := syscall.Kill(pid, syscall.SIGINT); err != nil {
+		return "error", err.Error()
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !anyAlive([]int{pid}) {
+			return "stopped", ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !force {
+		return "timeout", fmt.Sprintf("pid %d is still running after %s", pid, timeout)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		return "error", err.Error()
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !anyAlive([]int{pid}) {
+			return "forced", ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return "timeout", fmt.Sprintf("pid %d survived SIGKILL", pid)
+}
+
 // RandomSecret returns a 256-bit hex secret for the child's environment.
 func RandomSecret() string {
 	b := make([]byte, 32)

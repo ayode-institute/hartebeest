@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -200,5 +201,79 @@ func TestRunContextStopsOnInterruptAndTerminate(t *testing.T) {
 				t.Fatalf("%s context error = %v, want canceled", signal, ctx.Err())
 			}
 		})
+	}
+}
+
+func TestResolveKlipspringerUsesTheRuntimePolicy(t *testing.T) {
+	binaries := runtimeconfig.Binaries{Klipspringer: "/opt/klipspringer"}
+	if got := resolveKlipspringer("", false, binaries); got != "/opt/klipspringer" {
+		t.Fatalf("policy path = %q", got)
+	}
+	if got := resolveKlipspringer("/explicit/klipspringer", true, binaries); got != "/explicit/klipspringer" {
+		t.Fatalf("explicit flag = %q", got)
+	}
+	if got := resolveKlipspringer("", false, runtimeconfig.Binaries{}); got != "klipspringer" {
+		t.Fatalf("built-in name = %q", got)
+	}
+}
+
+// A plan's ready file sits at the run root; a route step's sits under steps/.
+// Both recover the run without the planning receipt, which a live plan lacks.
+func TestRunDirForReadyFileRecoversBothLayouts(t *testing.T) {
+	run := t.TempDir()
+	if err := os.WriteFile(filepath.Join(run, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planReady := filepath.Join(run, "ready.json")
+	if err := os.WriteFile(planReady, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := runDirForReadyFile(planReady); err != nil || got != run {
+		t.Fatalf("plan run = %q, err=%v", got, err)
+	}
+	stepDir := filepath.Join(run, "steps", "planned-1")
+	if err := os.MkdirAll(stepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stepReady := filepath.Join(stepDir, "ready.json")
+	if err := os.WriteFile(stepReady, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := runDirForReadyFile(stepReady); err != nil || got != run {
+		t.Fatalf("step run = %q, err=%v", got, err)
+	}
+	if step := stepForReadyFile(stepReady); step != "planned-1" {
+		t.Fatalf("step = %q", step)
+	}
+	if step := stepForReadyFile(planReady); step != "planning-1" {
+		t.Fatalf("plan step = %q", step)
+	}
+}
+
+func TestStopRefusesAProcessThatIsNotKlipspringer(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(runDir, "ready.json")
+	body, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_not_klipspringer", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	if err := run([]string{"stop", "--ready-file", readyPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("stop: %v (%s)", err, stderr.String())
+	}
+	var report struct {
+		PID     int
+		Outcome string
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
+		t.Fatalf("report %q: %v", stdout.String(), err)
+	}
+	if report.PID != os.Getpid() || report.Outcome != "refused" {
+		t.Fatalf("report = %+v", report)
 	}
 }
