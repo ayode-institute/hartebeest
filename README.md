@@ -20,10 +20,12 @@ that decides which sessions happen, in what order, and on what evidence.
 
 The input is one operator prompt — for example `Resolve issue #42 from repo` —
 and one configuration document. Hartebeest starts the configuration's
-**route-planner** agent through Klipspringer. That agent reads the prompt and the
-state machine, and returns a **route**: an ordered walk through the machine that
-names, for each state, the agent that will act and the evidence that lets the
-route leave it. Hartebeest validates the route against the machine and the
+**route-planner** agent through Klipspringer. That agent reads the prompt, the
+machine and the capability catalog, and returns a **route**: the states this
+change traverses, the agent and objective for each, and the machine's edges
+among them. The machine — not the route — owns each state's exit evidence and
+guards, so which edge fires is decided at run time from the evidence the state
+actually produced. Hartebeest validates the route against the machine and the
 configuration before anything else runs. A route that names an unknown state, an
 illegal transition, an undefined agent, or no terminal state is refused.
 
@@ -34,12 +36,13 @@ provider credentials and instruction repositories belong outside it.
 
 **Status.** The configuration document, the instruction packets it references,
 the capability catalog derived from a role tree, the declared state machine and
-route validation (R1–R9) are implemented and tested. `hartebeest plan` freezes
-the inputs, launches the configuration's planner through Klipspringer, and
-records either the accepted route or a refusal with its rule and step.
-`hartebeest run` then executes the accepted route one instance per step, and
-`status` reads the run's journal. Everything in
-[docs/design.md](docs/design.md) M0–M5 is implemented and tested.
+route validation (R1–R12 and R14) are implemented and tested. `hartebeest plan`
+freezes the inputs, launches the configuration's planner through Klipspringer,
+and records either the accepted route or a refusal with its rule and step.
+`hartebeest run` then executes the accepted route one instance per visit — a
+re-entered state is a new visit with its own instance directory — and `status`
+reads the run's journal. Everything in
+[docs/design.md](docs/design.md) M0–M6 is implemented and tested.
 
 ## Contents
 
@@ -59,9 +62,11 @@ records either the accepted route or a refusal with its rule and step.
 make build
 bin/hartebeest catalog build --agents /path/to/agents --output /path/to/catalog.json
 bin/hartebeest validate --config examples/agents.json
-bin/hartebeest materialize --role <agent> --packet <repo>/agents/<agent> \
-  --pool <repo>/docs/instructions --root <run>/root
+bin/hartebeest projection --config examples/agents.json
+bin/hartebeest materialize --role <agent> --packet examples/roles/<agent> \
+  --pool examples/roles --root <run>/root
 bin/hartebeest machine validate --machine examples/machine.json
+bin/hartebeest machine checks
 bin/hartebeest route validate --machine examples/machine.json --route <route.json> \
   [--config examples/agents.json] [--prompt "<operator prompt>"]
 bin/hartebeest plan --config examples/agents.json --machine examples/machine.json \
@@ -73,35 +78,50 @@ bin/hartebeest plan --config examples/agents.json --machine examples/machine.jso
 bin/hartebeest run --route <run>/route.accepted.json --accept evidence --storage-root ~/eland
 bin/hartebeest status --run <run> --storage-root ~/eland
 bin/hartebeest resume --run <run> --accept evidence --storage-root ~/eland
+bin/hartebeest archive --run <run> [--stop]
+bin/hartebeest env --run <run> --step <step>
+bin/hartebeest steer --run <run> --text "<instruction>" [--interrupt]
+bin/hartebeest forgive --run <run> --step <step> --reason "<why>"
+bin/hartebeest repin --run <run> --reason "<why>"
 ```
+
+`hartebeest help` lists the command surface. `bin/hc` (`utilities/hc`) is the
+repository's own instruction compiler: `make hc` builds it,
+`hc compile` derives the catalog, machine, projection and packets under
+`.build/hc/`, and `make hc-check` verifies the checked-in `.agents/` tree.
 
 ## Planning
 
-`hartebeest plan` writes one run directory under `<state-root>/runs/`:
+`hartebeest plan` writes one run directory. Without `--storage-root` it is under
+`<state-root>/runs/`; with it, the run directory is
+`<storage-root>/<project>/<issue>/logs/<run-id>/`:
 
 | Artifact | Content |
 |---|---|
 | `agents.authored.json` | the exact configuration document that was validated |
 | `agents.projection.json` | the Blesbok-safe projection handed to Klipspringer (D1) |
 | `catalog.json`, `machine.json`, `prompt.txt`, `planner.packet.json` | the frozen planning inputs, each with a SHA-256 in `inputs.json` |
+| `inputs.json` | the manifest of every frozen input and its digest |
 | `planning.prompt` | the exact prompt the planner was given |
 | `launch.json` | the Klipspringer run-configuration envelope |
+| `launch.log` | the Klipspringer launch log |
+| `planning.json` | the planning receipt: run id, issue reference, registry leaf and the frozen announcement |
 | `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer |
 | `route.accepted.json` | the accepted route, with the frozen per-issue announcement when the repository enables board automation |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
+| `failure.json` | present only when planning itself failed before a route or refusal existed |
+
+With `--storage-root` (absolute; the fleet uses `~/eland`), the frozen inputs
+`reply.raw`, `reply.json`, `planning.prompt` and the input copy of
+`route.accepted.json` are filed beneath `<run>/inputs/`. The accepted route (or
+refusal) is mirrored into
+`<storage-root>/<leaf-project>/<issue>/plans/<run-id>/`. The run never creates a
+global configuration directory: the authored `.agents/` tree stays in the
+repository or worktree it came from, and only the exact bytes a run used are
+frozen as evidence.
 
 A refusal is a first-class result: it exits non-zero, never starts a step, and
 never rewrites the answer.
-
-With `--storage-root` (absolute; the fleet uses `~/eland`), the run's raw
-directory is
-`<storage-root>/<leaf-project>/<issue>/logs/<run-id>/`, and the frozen inputs
-are filed beneath its `inputs/` directory. The accepted route (or refusal) is
-mirrored into
-`<storage-root>/<leaf-project>/<issue>/plans/<run-id>/`, and the run never
-creates a global configuration directory: `agents.json`, `agents/hartebeest.json`
-and `state-machine.json` stay in the repository or worktree they came from, and
-only the exact bytes a run used are frozen as evidence.
 
 The planning issue is **required** and **canonical** (`owner/repository#number`):
 the owner is the one part of the issue the leaf cannot encode, and every
@@ -120,11 +140,14 @@ plan freezes an `announcement` into `planning.json` and
 "announcement": {
   "provider": "github",
   "locator": "ayode-institute/oribi#14",
-  "program": ".agents/board/enqueue-transition.sh",
+  "program": "/…/checkout/.agents/board/enqueue-transition.sh",
   "programSha256": "…",
   "timeoutSeconds": 30
 }
 ```
+
+The frozen program path is absolute. When the map omits `hook.program`, the
+default is `.agents/board/enqueue-transition.sh` under `--cwd`.
 
 The provider and locator are opaque to Hartebeest; a GitLab or Jira locator is
 just a different string. `--tracker-locator` names the non-GitHub locator; for
@@ -135,7 +158,7 @@ announcement runs no hook; there is no process-wide fallback.
 ## Execution
 
 `hartebeest run --route <run>/route.accepted.json --accept evidence` walks the
-accepted route one step at a time. Each step gets its own Klipspringer instance
+accepted route one visit at a time. Each visit gets its own Klipspringer instance
 and that agent's own packet — never the catalog, never a sibling's packet — and
 must answer with one evidence object naming the artifacts that satisfy the
 state's `exit` list. Every artifact must exist, inside the target checkout or
@@ -144,15 +167,19 @@ the run directory, and is recorded by SHA-256.
 - A missing or invented evidence name stops the route at that step; the journal
   records the stop and the reason.
 - `journal.jsonl` is append-only and hash-chained: from-state, to-state, step,
-  agent, evidence digests and the instance run directory.
+  agent, evidence digests and the instance run directory. Opening a journal
+  verifies the chain and refuses a broken one; one writer holds
+  `journal.jsonl.lock`, and a second `run`/`resume` on the same run is refused.
 - `resume` re-enters the same route and skips only the steps the journal records
   as completed; it never repeats a completed step.
-- A step is abandoned only after an inactivity window with no new completed agent
-  turn (`--idle-timeout`, default 20m; tool-call turns are progress). An optional
-  `--max-duration` total cap defaults to none.
+- A step stops at once when its instance declares itself `stalled` or `dead`, or
+  a supervisor reports it not alive; otherwise it stops after `--idle-timeout`
+  (default 20m) with no new completed turn, text, reasoning, tool call or
+  provider frame. `--max-duration` caps the whole step and defaults to the plan's
+  value, or none.
 - The configuration, machine and projection are re-verified against the digests
   frozen at planning time; a changed input refuses the run.
-- Every completed or stopped route step appends one `@state` row to the issue
+- Every completed or stopped route visit appends one `@state` row to the issue
   leaf after the local journal commit. `journal.jsonl` stays authoritative; the
   row's `from`/`to` name the transition, a terminal row sets `terminal: true`,
   and a stopped visit writes `from == to` with `outcome: "stopped"`. A Sassaby
@@ -162,30 +189,59 @@ the run directory, and is recorded by SHA-256.
   `evidence/<run-id>/`; the raw instance directories stay under
   `logs/<run-id>/steps/`.
 
+### The state-transition hook
+
+Each state may name `onExit`: `reply-validator` (the default), `none`, or
+`transition-validator` when the configuration declares that special agent. After
+a node answers, the hook may pass, or hand the same node one instruction and let
+it answer again. It may not alter evidence, choose an artifact, change routing or
+complete the step. One visit is re-asked at most twice; after that the refusal
+stands and the step stops. `onExit: "none"` still runs the deterministic
+reply-shape check.
+
+### Convergence and handoff
+
+A state may declare a `convergence` policy: when the same finding id appears in
+`after` consecutive reviews, the router takes the declared `route` state instead
+of the verdict's edge. A step's answer may carry a handoff brief naming the state
+the evidence routes to and the agent named there; a malformed brief, or a brief
+for a non-admitted agent, stops the route. A machine may set `requireHandoff`, and
+`maxVisits` / `onExhausted` decide where an exhausted walk goes.
+
+### The archivist
+
+When a route stops, Hartebeest launches the configuration's `agent-archivist`
+against the stop facts and publishes the result to the issue's
+`state/archivist.md`; a configuration without that packet fails the archive.
+`hartebeest archive --run DIR [--stop]` is the backfill path for a run whose
+archive was not written.
+
 ## Storage
 
-Storage v2 puts one issue's whole record under its leaf project and number:
+Storage v2 puts one issue's whole record under its leaf project and number.
+Eland's storage root also holds `registry/`, the Sassaby backing store and
+supervisor-level logs; a Hartebeest run creates only the subtree below it:
 
 ```
-~/eland/
-├── registry/                       # Sassaby mount
-├── sassaby/store/                  # Sassaby backing store
-├── logs/                           # supervisor-level logs
+<storage-root>/
 └── <leaf-project>/<issue>/
     ├── logs/<run-id>/              # raw journal, payloads, telemetry, console
     │   ├── inputs/                 # the exact configuration and route snapshots
-    │   └── steps/<step-id>/        # one raw instance directory per visit
+    │   ├── steps/<step-id>/        # one raw instance directory per visit
+    │   └── telemetry/              # tool telemetry for the run
     ├── plans/<run-id>/             # accepted route, planning record, reply
     ├── evidence/<run-id>/          # verdict and per-step evidence copies
-    └── state/                      # ready/launch/config, liveness.json,
-                                    # supervision.json, lease.json,
-                                    # workflow.json, opencode.db
+    └── state/                      # lease.json, workflow.json, archivist.md
+                                    # plus the shared liveness.json and
+                                    # supervision.json written by the producers
 ```
 
 `<leaf-project>` is the registry address's project (dots become hyphens, for
 example `codermerlin-academy-backend`), and `<issue>` is the decimal issue
 number. Hartebeest derives the layout from the canonical issue; it does not
-accept a global configuration directory.
+accept a global configuration directory. `state/liveness.json` and
+`state/supervision.json` are produced by Blesbok and Klipspringer; Hartebeest
+only reads them.
 
 Klipspringer receives the issue `state` directory and the run's `telemetry`
 directory explicitly, and its existing `--state-root` is set to the per-step raw
@@ -194,7 +250,12 @@ legacy `<state-root>/runs/<run-id>` layout is kept, so old runs still resume.
 
 ### `@state`
 
-The issue leaf carries one append-only collection Hartebeest owns:
+The issue leaf carries one append-only collection Hartebeest owns. `<leaf>` is
+the **registry** leaf, not the storage issue directory:
+`<registry-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>`, where
+`--registry-root` defaults to `$XDG_STATE_HOME/registry` or
+`~/.local/state/registry`. The run's leaf follows the issue the route selects and
+is persisted in `<run>/registry-leaf.json`.
 
 | Field | Meaning |
 |---|---|
@@ -202,7 +263,7 @@ The issue leaf carries one append-only collection Hartebeest owns:
 | `issue`, `run`, `host` | canonical issue, Hartebeest run, and host |
 | `step`, `agent`, `instance`, `agentRun` | the visit and the Klipspringer instance that served it |
 | `from`, `to` | the route states the transition left and reached |
-| `outcome` | `completed`, `stopped`, `abandoned`, or `failed` |
+| `outcome` | `completed` or `stopped`. A route that ends at a negative terminal records a `completed` row whose `to` names that terminal and whose `terminal` is true. |
 | `decision`, `reason`, `durationMs` | the evidence value that selected the edge, why, and how long the visit took |
 | `evidence` | artifact paths the step produced |
 | `terminal` | true on the row that ends the route |
@@ -277,7 +338,7 @@ snapshot. This is separate from the route machine and from the liveness verdict:
 
 | State | Meaning |
 |---|---|
-| `queued` | admitted by Eland, not started |
+| `queued` | accepted by a writer; Hartebeest never writes this state itself |
 | `active` | executing, including fixing a failed gate |
 | `waiting-for-lease` | waiting on a named Kudu lease held elsewhere |
 | `waiting-for-dependency` | parked until another issue or route reaches a declared terminal state |
@@ -286,7 +347,7 @@ snapshot. This is separate from the route machine and from the liveness verdict:
 | `completed` | positive terminal |
 | `abandoned` | negative terminal with an authorized decision |
 
-Attributes such as `gate`, `gateResult`, `lastError`, `retryCount`,
+Attributes such as `phase`, `gate`, `gateResult`, `lastError`, `retryCount`,
 `pendingLease`, `heldBy`, `expiresAt`, `dependsOn`, `wakeWhen`, `parkedAt`,
 `question`, `finding`, `abandonedBy`, `abandonReason` and `decidedAt` travel
 with the state; they are never states themselves. A gate failure is
@@ -308,8 +369,9 @@ unrecorded, never assumed.
 The negative terminal is written as `abandoned` only when `--abandoned-by` and
 `--abandon-reason` name an authorized `human:` or `policy:` actor and carry a
 `decidedAt`; otherwise the writer records `needs-human` and asks for the
-decision. Readers accept the legacy `lease-pending` and queue tokens for one
-release, but writers emit only the canonical values.
+decision. Readers map the legacy `pending`, `starting`, `running`, `lease-pending`,
+`lease pending`, `done` and `cancelled` tokens, and refuse `gate-failed`,
+`suspended` and `blocked` by name; writers emit only the canonical values.
 
 ## The state machine
 
@@ -320,11 +382,18 @@ terminal state is refused (a dead end), and one nothing reaches from `start` is
 refused (decoration). `maxVisits` bounds a loop, so a fix cycle is expressible
 without permitting an unbounded route.
 
-A **route** is one walk through that machine, produced by the configuration's
-special agent — the route planner. It is untrusted: strict decode, bounded size,
-validated against the machine and the configuration, and refused with the rule and
-the offending step. The planner names the agents of each step and never takes one
-itself.
+A **route** is one planned walk through that machine, produced by the
+configuration's special agent — the route planner. It is untrusted: strict
+decode, bounded size, validated against the machine and the configuration, and
+refused with the rule and the offending step. A route is a graph, not a list:
+the planner names the states in scope, the agent and objective for each, and
+acknowledges the machine's edges among them; which edge fires is decided at run
+time from the evidence the state produced. The planner never takes a step itself.
+
+The route rules are R1–R12 and R14 (R13 does not exist): shape and machine
+binding, admitted agents, prompt fidelity, size and state bounds, MCP servers
+(R10), lock keys (R11), a frozen `api-check` selection (R12) and lease spans
+(R14).
 
 `examples/` is illustrative and self-contained: three example roles, their
 packets, the catalog derived from them, and a configuration that references all
@@ -333,8 +402,8 @@ commit production values here.
 
 ```
 valid examples/agents.json
-agents 3 implementer orchestrator router
-route-planner orchestrator
+agents 3 implementer route-planner router
+route-planner route-planner
 packets 3
 catalog /…/examples/catalog.json 3 agents
 ```
@@ -357,21 +426,29 @@ installer against a disposable prefix and an isolated `PATH`.
 
 ## Configuration
 
-A Hartebeest configuration is a Klipspringer `agents.json` document — `providers`
-and `agents`, unchanged — with three Hartebeest-owned nodes declared beside them.
+A Hartebeest configuration is a Klipspringer `agents.json` document with four
+Hartebeest-owned nodes beside `providers` and `agents` — `special-agents`,
+`instructions`, `capabilities` and an optional `mcp` — plus optional per-agent
+`mcp`, `leases`, `entrySchema` and `exitSchema` fields. The launch projection
+removes all of them, leaving `providers` and each agent's `selection`/`choices`.
 
 ```json
 {
   "special-agents": {
-    "route-planner": {"agent": "orchestrator"}
+    "route-planner": {"agent": "route-planner"}
   },
   "instructions": {
-    "router":           {"packet": "roles/router"},
-    "orchestrator":            {"packet": "roles/orchestrator"},
-    "implementer": {"packet": "roles/implementer"}
+    "router":       {"packet": "roles/router"},
+    "route-planner": {"packet": "roles/route-planner"},
+    "implementer":  {"packet": "roles/implementer"}
   },
   "capabilities": {
     "catalog": "catalog.json"
+  },
+  "mcp": {
+    "servers": {
+      "api-check": {"path": "tools/api-check", "build": ["make", "build"], "args": ["--mcp"]}
+    }
   }
 }
 ```
@@ -380,7 +457,8 @@ and `agents`, unchanged — with three Hartebeest-owned nodes declared beside th
 
 | Node | Consumer | Reads |
 | --- | --- | --- |
-| `special-agents` | the special agent (`route-planner`) | **the entire catalog** — every role's definition, skills and operations, because planning a route means choosing among all of them |
+| `special-agents.route-planner` | the route planner | **the entire catalog** — every role's definition, skills and operations, because planning a route means choosing among all of them |
+| `special-agents.transition-validator` | the optional hook judge | **its own packet**, not the catalog |
 | `instructions` | each ordinary agent | **one** role definition: its own packet, and nothing else |
 
 Nothing is inlined. A *packet* is a directory holding a `manifest.json` in
@@ -388,6 +466,17 @@ Blesbok's version-1 instruction schema plus the files it names — the unit a
 Klipspringer launch consumes. A *catalog* is derived from a role tree by
 `hartebeest catalog build`: one entry per agent with its mission, its four role
 documents, its skill names, and the operations it owns or may call.
+
+### MCP servers
+
+`mcp.servers` defines the servers a configuration knows: each entry names a
+clean path inside the worktree, a build command, fixed arguments and an optional
+readiness path. Each agent may list permitted names under its own `mcp` field,
+and a route step names a subset of its agent's permitted set. A step that names
+none gets none. Hartebeest writes `mcp.worktree.json` in the visit's instance
+directory and passes it to Klipspringer as `--mcp-worktree`; Klipspringer builds
+each server from the worktree's committed HEAD, starts it on loopback and stops
+it with the step. R10 refuses an unknown or unpermitted server name.
 
 ### Role contract
 
@@ -418,11 +507,35 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | a packet declares only part of the role contract | refused — all three files or none |
 | the catalog was built from different contract documents than the packet carries | refused, naming the document and the remedy |
 | a role declares no mission line, or more than one | refused at `catalog build` |
+| an MCP server path is absolute or its build command is empty | refused |
+| an agent permits an MCP server the configuration does not define | refused |
 | unknown top-level node, unknown special agent, unknown field, trailing JSON | refused |
 
 The document is read strictly and its accepted bytes are retained, so a launch
 consumes the same document that was validated. References are resolved relative
 to the configuration file.
+
+### Repository files
+
+| File | Purpose |
+|---|---|
+| `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
+| `.agents/machine.json` | states, edges, guards, convergence and visit policy |
+| `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md` and `invariants.md` |
+| `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
+| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `childEnvironment`); optional and never committed |
+| `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
+| `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
+
+The local runtime policy is read by `plan`, `run`, `resume` and `archive`;
+`HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every
+Klipspringer launch as `tmpdir-root` and `child-environment`.
+
+A `${path:key}` reference is resolved when the local file loads. Only files
+under the operator's configuration directories (`~/.config`,
+`$XDG_CONFIG_HOME`) are readable, the selected value must be a string, and a
+missing file or key is refused by name. `plan` uses `registryDirectory` for
+both `--sassaby-root` and `--registry-root` when those flags are omitted.
 
 ## Status and versioning
 
@@ -431,7 +544,8 @@ tested against the design in [docs/design.md](docs/design.md). No compatibility
 promise is published yet; a breaking change may land in a minor release, and its
 commit message says so. The importable package is
 [`materialize`](https://pkg.go.dev/github.com/ayode-institute/hartebeest/materialize);
-everything else outside `cmd/` is under `internal/` and private.
+everything else outside `cmd/` and `utilities/hc` is under `internal/` and
+private.
 
 Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
 is supported and how to report a vulnerability privately; [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -442,27 +556,6 @@ governs participation.
 
 MIT. See [LICENSE](LICENSE). Source-file headers carry the ĀYŌDÈ notice and
 `SPDX-License-Identifier: MIT`.
-
-### Files
-
-| File | Purpose |
-|---|---|
-| `agents.json` | the client's provider, model and agent declaration this project shares with Blesbok |
-| `agents/hartebeest.json` | the authored configuration: `providers`, `agents` and the three Hartebeest nodes |
-| `agents/state-machine.json` | states, edges and the guard/visit policy |
-| `agents/catalog.json` | the derived capability catalog (`hartebeest catalog build`) |
-| `agents/<role>/manifest.json` | one instruction packet per declared agent |
-| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `childEnvironment`); optional and never committed |
-| `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
-| `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
-
-The local runtime policy is read by `plan`, `run` and `resume`; `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every Klipspringer launch as `tmpdir-root` and `child-environment`.
-
-A `${file:key}` reference is resolved when the local file loads. Only files
-under the operator's configuration directories (`~/.config`,
-`$XDG_CONFIG_HOME`) are readable, the selected value must be a string, and a
-missing file or key is refused by name. `plan` uses `registryDirectory` for
-both `--sassaby-root` and `--registry-root` when those flags are omitted.
 
 ## About ĀYŌDÈ
 
