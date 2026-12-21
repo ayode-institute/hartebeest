@@ -523,13 +523,25 @@ to the configuration file.
 | `.agents/machine.json` | states, edges, guards, convergence and visit policy |
 | `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md` and `invariants.md` |
 | `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
-| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `childEnvironment`); optional and never committed |
+| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
 | `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
 | `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
 
 The local runtime policy is read by `plan`, `run`, `resume` and `archive`;
 `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every
-Klipspringer launch as `tmpdir-root` and `child-environment`.
+Klipspringer launch as `tmpdir-root` and `child-environment`. Its `binaries`
+block names the programs that launch hands to Klipspringer:
+
+```json
+{"version": 1,
+ "binaries": {"blesbok": "/home/operator/projects/blesbok/bin/blesbok",
+              "opencode": "/usr/local/bin/opencode"}}
+```
+
+A binary path must be absolute and executable. An explicit `--blesbok` or
+`--opencode` flag wins over the policy; a resume with neither flag keeps the
+selection its plan recorded, because the plan was validated against that
+runtime. With no policy entry, Hartebeest's built-in name applies.
 
 A `${path:key}` reference is resolved when the local file loads. Only files
 under the operator's configuration directories (`~/.config`,

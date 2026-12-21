@@ -37,11 +37,21 @@ type Entry struct {
 	Value string `json:"value,omitempty"`
 }
 
+// Binaries names the programs a launch hands to Klipspringer. Each value is an
+// absolute path: this is host policy, and a bare name would defer the choice to
+// the child's PATH, which is not the host the policy describes. An absent value
+// leaves Hartebeest's built-in name in place.
+type Binaries struct {
+	Blesbok  string `json:"blesbok,omitempty"`
+	Opencode string `json:"opencode,omitempty"`
+}
+
 // Config is the local runtime policy.
 type Config struct {
-	Version          int     `json:"version"`
-	TmpRoot          string  `json:"tmpRoot,omitempty"`
-	ChildEnvironment []Entry `json:"childEnvironment,omitempty"`
+	Version          int      `json:"version"`
+	TmpRoot          string   `json:"tmpRoot,omitempty"`
+	Binaries         Binaries `json:"binaries,omitempty"`
+	ChildEnvironment []Entry  `json:"childEnvironment,omitempty"`
 }
 
 // DefaultPath is the operator's Eland configuration directory. The runtime
@@ -81,6 +91,24 @@ func Load(path string) (Config, error) {
 	}
 	if config.TmpRoot != "" && !filepath.IsAbs(config.TmpRoot) {
 		return Config{}, fmt.Errorf("%w: %s: tmpRoot must be an absolute path", ErrRuntimeConfig, path)
+	}
+	for _, binary := range []struct {
+		name string
+		path string
+	}{
+		{"binaries.blesbok", config.Binaries.Blesbok},
+		{"binaries.opencode", config.Binaries.Opencode},
+	} {
+		if binary.path == "" {
+			continue
+		}
+		if !filepath.IsAbs(binary.path) {
+			return Config{}, fmt.Errorf("%w: %s: %s must be an absolute path: %q", ErrRuntimeConfig, path, binary.name, binary.path)
+		}
+		info, err := os.Stat(binary.path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+			return Config{}, fmt.Errorf("%w: %s: %s %q is not an executable file", ErrRuntimeConfig, path, binary.name, binary.path)
+		}
 	}
 	for _, entry := range config.ChildEnvironment {
 		if !namePattern.MatchString(entry.Name) {
