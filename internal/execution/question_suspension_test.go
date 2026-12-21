@@ -67,3 +67,80 @@ func TestAnAnsweredQuestionDoesNotBecomeTheStopReason(t *testing.T) {
 		t.Fatalf("reason = %q, want decision for an answered question", suspension.Reason)
 	}
 }
+
+// The escalation record is the authoritative handoff: it carries the
+// correlation ID and wins over the private question/response files. A hard
+// infrastructure stop caused by the escalation is still a question suspension.
+func TestEscalationRecordIsTheAuthoritativeHandoff(t *testing.T) {
+	dir := t.TempDir()
+	escalation := `{"version":1,"correlationId":"esc-1","step":"planned-1","at":"2026-12-21T10:00:00Z","question":"Which approach?","decision":"escalate","reason":"the record does not settle it","owner":"human:operator"}`
+	if err := os.WriteFile(filepath.Join(dir, "escalation.json"), []byte(escalation), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readStepQuestion(dir)
+	if !ok || got.CorrelationID != "esc-1" || got.Question != "Which approach?" ||
+		!strings.Contains(got.Finding, "human:operator") || !strings.HasSuffix(got.DecisionRef, "escalation.json") {
+		t.Fatalf("question = %+v ok=%t", got, ok)
+	}
+	suspension := suspensionForStop("infrastructure failure", failureInfrastructure, dir)
+	if suspension.Reason != ReasonQuestion || suspension.Question != "Which approach?" ||
+		suspension.DecisionRef != filepath.Join(dir, "escalation.json") {
+		t.Fatalf("suspension = %+v, want the question escalation", suspension)
+	}
+}
+
+// A decision answering an escalation must carry the escalation's correlation
+// ID. A mismatch is refused before the route is replayed.
+func TestDecisionCorrelationMustMatchTheEscalation(t *testing.T) {
+	fixture := newFixture(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+	})
+	planning := freezeWorkflowStateDir(t, fixture)
+	escalation := filepath.Join(t.TempDir(), "escalation.json")
+	if err := os.WriteFile(escalation, []byte(`{"version":1,"correlationId":"esc-1","step":"selected-1","at":"2026-12-21T10:00:00Z","question":"Which?","decision":"escalate","reason":"needs a decision"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkflowRecord(planning, "selected-1", "inst-1", WorkflowRecord{
+		State: "selected", StateKind: "work", Status: StatusSuspended,
+		Suspension: &Suspension{Reason: ReasonQuestion, Since: "2026-12-21T10:00:00Z", Question: "Which?", DecisionRef: escalation},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	decisionPath := filepath.Join(t.TempDir(), "decision.json")
+	if err := os.WriteFile(decisionPath, []byte(`{"v":1,"correlationId":"esc-wrong","decision":"answer","question":"Which?","answer":"A"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	options := fixture.options(fixture.planning)
+	options.DecisionPath = decisionPath
+	if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("Run = %v, want a correlation mismatch", err)
+	}
+}
+
+func TestStoredDecisionOnlyAppliesToItsSuspension(t *testing.T) {
+	planning := planningRecord{RunID: "run-1", StateDir: t.TempDir()}
+	escalation := filepath.Join(t.TempDir(), "escalation.json")
+	if err := os.WriteFile(escalation, []byte(`{"version":1,"correlationId":"esc-1","question":"Which?","decision":"escalate","reason":"needs a decision"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkflowRecord(planning, "selected-1", "inst-1", WorkflowRecord{
+		State: "selected", StateKind: "work", Status: StatusSuspended,
+		Suspension: &Suspension{Reason: ReasonQuestion, Since: "2026-12-21T10:00:00Z", DecisionRef: escalation},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !storedDecisionApplies(planning, &DecisionRecord{V: 1, Decision: "answer", Question: "Which?", Answer: "A", CorrelationID: "esc-1"}) {
+		t.Fatal("the matching stored decision was ignored")
+	}
+	if storedDecisionApplies(planning, &DecisionRecord{V: 1, Decision: "answer", Question: "Which?", Answer: "A", CorrelationID: "esc-2"}) {
+		t.Fatal("a decision for another escalation was applied")
+	}
+	if err := writeWorkflowRecord(planning, "selected-1", "inst-1", WorkflowRecord{
+		State: "selected", StateKind: "work", Status: StatusRunning,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if storedDecisionApplies(planning, &DecisionRecord{V: 1, Decision: "answer", Question: "Which?", Answer: "A", CorrelationID: "esc-1"}) {
+		t.Fatal("a stored decision was applied to a running route")
+	}
+}

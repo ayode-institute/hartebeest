@@ -114,18 +114,19 @@ type WorkflowRecord struct {
 // closes it with a non-delivery outcome. It is the route's source of truth; the
 // issue tracker mirrors it.
 type DecisionRecord struct {
-	V            int    `json:"v"`
-	Route        string `json:"route,omitempty"`
-	Issue        string `json:"issue,omitempty"`
-	Decision     string `json:"decision"` // answer | revise | disposition | repair
-	Question     string `json:"question,omitempty"`
-	Answer       string `json:"answer,omitempty"`
-	Outcome      string `json:"outcome,omitempty"`
-	AuthorizedBy string `json:"authorizedBy,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	DecidedAt    string `json:"decidedAt,omitempty"`
-	SupersededBy string `json:"supersededBy,omitempty"`
-	IssueStatus  string `json:"issueStatus,omitempty"`
+	V             int    `json:"v"`
+	CorrelationID string `json:"correlationId,omitempty"`
+	Route         string `json:"route,omitempty"`
+	Issue         string `json:"issue,omitempty"`
+	Decision      string `json:"decision"` // answer | revise | disposition | repair
+	Question      string `json:"question,omitempty"`
+	Answer        string `json:"answer,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
+	AuthorizedBy  string `json:"authorizedBy,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	DecidedAt     string `json:"decidedAt,omitempty"`
+	SupersededBy  string `json:"supersededBy,omitempty"`
+	IssueStatus   string `json:"issueStatus,omitempty"`
 }
 
 // ValidateDecision refuses a decision record that cannot authorise a resume or
@@ -427,6 +428,15 @@ func suspensionForStop(reason, failure, instanceDir string) Suspension {
 		Since:   time.Now().UTC().Format(time.RFC3339Nano),
 		Finding: reason,
 	}
+	// An escalation is a decision, not an infrastructure failure: a hard stop
+	// from the question tool must still surface as a question suspension.
+	if question, ok := readStepQuestion(instanceDir); ok && question.Refused {
+		suspension.Reason = ReasonQuestion
+		suspension.Question = question.Question
+		suspension.Finding = question.Finding
+		suspension.DecisionRef = question.DecisionRef
+		return suspension
+	}
 	lower := strings.ToLower(reason)
 	if strings.Contains(lower, "lease pending") {
 		suspension.Reason = ReasonLease
@@ -434,13 +444,6 @@ func suspensionForStop(reason, failure, instanceDir string) Suspension {
 	}
 	if failure == failureInfrastructure {
 		suspension.Reason = ReasonFailure
-		return suspension
-	}
-	if question, ok := readStepQuestion(instanceDir); ok && question.Refused {
-		suspension.Reason = ReasonQuestion
-		suspension.Question = question.Question
-		suspension.Finding = question.Finding
-		suspension.DecisionRef = question.DecisionRef
 		return suspension
 	}
 	return suspension
@@ -500,13 +503,52 @@ func stateKindOf(planning planningRecord, state string) string {
 	return kind
 }
 
+// storedDecisionApplies reports whether a stored decision answers the
+// currently suspended step. A decision left over from an earlier step must not
+// be injected into a new step or a different escalation.
+func storedDecisionApplies(planning planningRecord, decision *DecisionRecord) bool {
+	if decision == nil {
+		return false
+	}
+	workflow, err := readWorkflowRecord(planning)
+	if err != nil || workflow == nil || workflow.Status != StatusSuspended || workflow.Suspension == nil {
+		return false
+	}
+	correlation := readEscalationCorrelation(workflow.Suspension.DecisionRef)
+	if correlation == "" {
+		return true
+	}
+	return decision.CorrelationID == correlation
+}
+
+// readEscalationCorrelation reads the correlation ID from the escalation
+// record a suspension points at. A missing or old record has no ID.
+func readEscalationCorrelation(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var record struct {
+		Version       int    `json:"version"`
+		CorrelationID string `json:"correlationId"`
+	}
+	if json.Unmarshal(raw, &record) != nil || record.Version != 1 {
+		return ""
+	}
+	return strings.TrimSpace(record.CorrelationID)
+}
+
 // stepQuestion is the question record Klipspringer writes beside a step.
 type stepQuestion struct {
-	Question    string
-	Finding     string
-	DecisionRef string
-	At          string
-	Refused     bool
+	Question      string
+	Finding       string
+	DecisionRef   string
+	CorrelationID string
+	At            string
+	Refused       bool
 }
 
 // readStepQuestion reads Klipspringer's question records from the stopped
@@ -514,6 +556,39 @@ type stepQuestion struct {
 func readStepQuestion(instanceDir string) (stepQuestion, bool) {
 	if strings.TrimSpace(instanceDir) == "" {
 		return stepQuestion{}, false
+	}
+	escalationPath := filepath.Join(instanceDir, "escalation.json")
+	if raw, err := os.ReadFile(escalationPath); err == nil {
+		var escalation struct {
+			Version       int    `json:"version"`
+			CorrelationID string `json:"correlationId"`
+			Step          string `json:"step"`
+			At            string `json:"at"`
+			Question      string `json:"question"`
+			Decision      string `json:"decision"`
+			Reason        string `json:"reason"`
+			Owner         string `json:"owner"`
+		}
+		if json.Unmarshal(raw, &escalation) == nil && escalation.Version == 1 {
+			record := stepQuestion{
+				Question: escalation.Question, Finding: escalation.Reason,
+				DecisionRef: escalationPath, CorrelationID: escalation.CorrelationID,
+				At: escalation.At, Refused: escalation.Decision != "answer",
+			}
+			if owner := strings.TrimSpace(escalation.Owner); owner != "" {
+				if record.Finding == "" {
+					record.Finding = "owned by " + owner
+				} else {
+					record.Finding += "; owned by " + owner
+				}
+			}
+			if record.Question == "" {
+				record.Question = "The route is suspended for an operator decision."
+			}
+			if record.Question != "" || record.Finding != "" {
+				return record, true
+			}
+		}
 	}
 	questionPath := filepath.Join(instanceDir, "question.json")
 	responsePath := filepath.Join(instanceDir, "query.response.json")
@@ -596,6 +671,9 @@ func decisionLogSummary(decision *DecisionRecord) string {
 		return ""
 	}
 	parts := []string{"decision=" + decision.Decision}
+	if decision.CorrelationID != "" {
+		parts = append(parts, "correlation="+decision.CorrelationID)
+	}
 	if decision.Outcome != "" {
 		parts = append(parts, "outcome="+decision.Outcome)
 	}
@@ -620,6 +698,7 @@ func decisionFromEvidence(records []EvidenceRecord) *DecisionRecord {
 		var document struct {
 			Outcome         string `json:"outcome"`
 			TerminalOutcome string `json:"terminalOutcome"`
+			CorrelationID   string `json:"correlationId"`
 			AuthorizedBy    string `json:"authorizedBy"`
 			Reason          string `json:"reason"`
 			DecidedAt       string `json:"decidedAt"`
@@ -632,7 +711,8 @@ func decisionFromEvidence(records []EvidenceRecord) *DecisionRecord {
 		}
 		decision := &DecisionRecord{
 			V: 1, Decision: "disposition", Outcome: document.TerminalOutcome,
-			AuthorizedBy: document.AuthorizedBy, Reason: document.Reason, DecidedAt: document.DecidedAt,
+			CorrelationID: document.CorrelationID,
+			AuthorizedBy:  document.AuthorizedBy, Reason: document.Reason, DecidedAt: document.DecidedAt,
 		}
 		if ValidateDecision(decision) == nil {
 			return decision

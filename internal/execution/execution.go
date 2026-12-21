@@ -490,6 +490,19 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if decision.DecidedAt == "" {
 			decision.DecidedAt = time.Now().UTC().Format(time.RFC3339)
 		}
+		if suspended, suspendedErr := readWorkflowRecord(planning); suspendedErr != nil {
+			return nil, fmt.Errorf("%w: suspension: %v", ErrExecution, suspendedErr)
+		} else if suspended != nil && suspended.Status == StatusSuspended && suspended.Suspension != nil {
+			correlation := readEscalationCorrelation(suspended.Suspension.DecisionRef)
+			if correlation != "" {
+				if decision.CorrelationID == "" {
+					return nil, fmt.Errorf("%w: decision must carry correlationId %s", ErrExecution, correlation)
+				}
+				if decision.CorrelationID != correlation {
+					return nil, fmt.Errorf("%w: decision correlationId %q does not match the suspension %q", ErrExecution, decision.CorrelationID, correlation)
+				}
+			}
+		}
 		if err := writeDecisionRecord(planning, *decision); err != nil {
 			return nil, fmt.Errorf("%w: decision record: %v", ErrExecution, err)
 		}

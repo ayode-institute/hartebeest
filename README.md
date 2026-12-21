@@ -398,11 +398,21 @@ journaled as `dependency-wait`, which replay ignores: it is not a visit and
 spends none of the entry state's budget. A dependency with no recorded workflow
 state is unrecorded, never assumed.
 
+A refused question from Klipspringer is read from the step's versioned
+`escalation.json` when present; that record is authoritative and carries the
+question, decision, reason, owner and a `correlationId`. The older
+`question.json`/`query.response.json` pair is a fallback for steps that predate
+the contract. The suspension's `decisionRef` points at the escalation record, and
+the route is suspended at the current state even when the hard stop surfaced as
+an infrastructure exit.
+
 `--decision-file` supplies the authorised decision record. It is validated,
 copied to `<state>/decision.json`, and logged in the journal before the route
-resumes. A question answer, a revision, a repair, or a non-delivery disposition
-all travel through that record; the terminal agent records the outcome and the
-writer checks it against the decision.
+resumes. When the suspension names an escalation correlation, the decision must
+carry the same `correlationId`; a mismatch is refused. A question answer, a
+revision, a repair, or a non-delivery disposition all travel through that record;
+the terminal agent records the outcome and the writer checks it against the
+decision.
 
 ## The state machine
 
