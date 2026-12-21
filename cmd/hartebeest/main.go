@@ -489,6 +489,8 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if set.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
 	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
 	localPath := strings.TrimSpace(os.Getenv("HARTEBEEST_LOCAL_CONFIG"))
 	if localPath == "" {
 		localPath = runtimeconfig.DefaultLocalPath()
@@ -559,19 +561,20 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if announcementConfig != nil && announcementConfig.Provider != "github" && strings.TrimSpace(*trackerLocator) == "" {
 		return fmt.Errorf("%w: provider %q needs --tracker-locator; the planning issue address is a github locator", errUsage, announcementConfig.Provider)
 	}
-	tmpRoot, childEnv, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy()
 	if policyErr != nil {
 		return policyErr
 	}
+	selection := launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok}, provided, policy.Binaries)
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
 		StateRoot: *stateRoot, SassabyRoot: *sassabyRoot, StorageRoot: *storageRoot,
 		RegistryRoot: root, RegistryLeaf: planningLeaf, IssueRef: planningIssueRef,
 		Announcement: announcementConfig,
 		Prompt:       *prompt, Context: contextText, Surface: surface,
-		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
+		Klipspringer: *klipspringerBinary, OpenCode: selection.openCode, Blesbok: selection.blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
-		TmpRoot: tmpRoot, ChildEnvironment: childEnv,
+		TmpRoot: policy.TmpRoot, ChildEnvironment: policy.Encoded(),
 	})
 	if err != nil {
 		return err
@@ -592,6 +595,21 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 // flags name them.
 type launchSelection struct {
 	openCode, blesbok, provider, report string
+}
+
+// launchDefaults fills the programs a launch hands to Klipspringer from the
+// host's runtime policy. An explicit flag always wins; an absent policy value
+// leaves Hartebeest's built-in name in place. This is Hartebeest's selection,
+// not its caller's: the process that starts Hartebeest does not name the
+// programs Hartebeest's Klipspringer step starts.
+func launchDefaults(flags launchSelection, provided map[string]bool, binaries runtimeconfig.Binaries) launchSelection {
+	if !provided["opencode"] && binaries.Opencode != "" {
+		flags.openCode = binaries.Opencode
+	}
+	if !provided["blesbok"] && binaries.Blesbok != "" {
+		flags.blesbok = binaries.Blesbok
+	}
+	return flags
 }
 
 // withRecorded overlays the selection the plan recorded on the flags the operator
@@ -695,12 +713,12 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if err != nil {
 		return err
 	}
-	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
-	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
-	tmpRoot, childEnv, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy()
 	if policyErr != nil {
 		return policyErr
 	}
+	selection := withRecorded(launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, policy.Binaries), provided, recorded)
+	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
 	options := execution.Options{
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
@@ -708,7 +726,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
 		AbandonedBy: *abandonedBy, AbandonReason: *abandonReason, DecidedAt: *decidedAt,
 		DependsOn: *dependsOn, WakeWhen: *wakeWhen,
-		StorageRoot: *storageRoot, TmpRoot: tmpRoot, ChildEnvironment: childEnv,
+		StorageRoot: *storageRoot, TmpRoot: policy.TmpRoot, ChildEnvironment: policy.Encoded(),
 	}
 	// A stop by signal is a normal route stop, not a process abort: execution
 	// returns through its cleanup path, and the deferred release gives the lease
@@ -815,17 +833,17 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	selection := withRecorded(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, recorded)
-	tmpRoot, childEnv, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy()
 	if policyErr != nil {
 		return policyErr
 	}
+	selection := withRecorded(launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, policy.Binaries), provided, recorded)
 	options := execution.Options{
 		RoutePath: filepath.Join(absolute, "route.accepted.json"), AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: selection.openCode, Blesbok: selection.blesbok,
 		ProviderID: selection.provider, Report: selection.report,
 		ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, StorageRoot: *storageRoot,
-		TmpRoot: tmpRoot, ChildEnvironment: childEnv,
+		TmpRoot: policy.TmpRoot, ChildEnvironment: policy.Encoded(),
 	}
 	if err := execution.ArchiveStoppedRun(context.Background(), options, absolute); err != nil {
 		return err
@@ -840,16 +858,12 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 // runtimePolicy loads the operator's local runtime policy. HARTEBEEST_RUNTIME_CONFIG
 // names an alternate file; the default is ~/.config/eland/runtime.json. A
 // missing file is an empty policy.
-func runtimePolicy() (string, []string, error) {
+func runtimePolicy() (runtimeconfig.Config, error) {
 	path := strings.TrimSpace(os.Getenv("HARTEBEEST_RUNTIME_CONFIG"))
 	if path == "" {
 		path = runtimeconfig.DefaultPath()
 	}
-	config, err := runtimeconfig.Load(path)
-	if err != nil {
-		return "", nil, err
-	}
-	return config.TmpRoot, config.Encoded(), nil
+	return runtimeconfig.Load(path)
 }
 
 // envCommand prints the effective child environment one step's recorded

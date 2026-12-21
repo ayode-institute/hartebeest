@@ -18,6 +18,7 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/execution"
 	"github.com/ayode-institute/hartebeest/internal/registry"
+	"github.com/ayode-institute/hartebeest/internal/runtimeconfig"
 )
 
 // `make build` and install.sh stamp the Git tag into main.version with
@@ -93,6 +94,41 @@ func TestResumeUsesThePlansRecordedPrograms(t *testing.T) {
 	}
 	if given.report != recorded.Report {
 		t.Fatalf("a flag left out lost the plan's record: %+v", given)
+	}
+}
+
+// The programs a launch hands to Klipspringer belong to Hartebeest's host
+// policy, not to whichever process started Hartebeest. An explicit flag still
+// wins, and an absent policy entry leaves the built-in name.
+func TestLaunchDefaultsComeFromTheRuntimePolicy(t *testing.T) {
+	binaries := runtimeconfig.Binaries{Blesbok: "/opt/blesbok", Opencode: "/opt/opencode"}
+	flags := launchSelection{openCode: "opencode", blesbok: "blesbok"}
+
+	fromPolicy := launchDefaults(flags, map[string]bool{}, binaries)
+	if fromPolicy.blesbok != binaries.Blesbok || fromPolicy.openCode != binaries.Opencode {
+		t.Fatalf("the runtime policy was ignored: %+v", fromPolicy)
+	}
+
+	given := launchDefaults(flags, map[string]bool{"blesbok": true, "opencode": true}, binaries)
+	if given.blesbok != "blesbok" || given.openCode != "opencode" {
+		t.Fatalf("an explicit flag was overridden by the policy: %+v", given)
+	}
+
+	bare := launchDefaults(flags, map[string]bool{}, runtimeconfig.Binaries{})
+	if bare.blesbok != "blesbok" || bare.openCode != "opencode" {
+		t.Fatalf("an empty policy changed the built-in names: %+v", bare)
+	}
+}
+
+// A resume still runs the plan's recorded programs even when the host policy
+// names different ones: the plan was validated against that runtime.
+func TestRecordedProgramsOutrankTheRuntimePolicy(t *testing.T) {
+	recorded := execution.LaunchRecord{OpenCode: "/plan/opencode", Blesbok: "/plan/blesbok"}
+	selection := launchDefaults(launchSelection{openCode: "opencode", blesbok: "blesbok"},
+		map[string]bool{}, runtimeconfig.Binaries{Blesbok: "/host/blesbok", Opencode: "/host/opencode"})
+	got := withRecorded(selection, map[string]bool{}, recorded)
+	if got.openCode != recorded.OpenCode || got.blesbok != recorded.Blesbok {
+		t.Fatalf("the runtime policy displaced the plan's record: %+v", got)
 	}
 }
 
