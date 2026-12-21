@@ -406,6 +406,18 @@ the contract. The suspension's `decisionRef` points at the escalation record, an
 the route is suspended at the current state even when the hard stop surfaced as
 an infrastructure exit.
 
+When the configuration declares the optional `arbiter` special agent, Hartebeest
+opens a per-run question callback socket and passes its path and a bearer token
+into each step's Klipspringer environment. A question is routed to one one-shot
+arbiter Klipspringer instance, launched for that question with its own packet,
+state root and log, and given a read-only view of the step's run and evidence
+trees. The arbiter answers with an evidence path, or escalates; it has no owner
+authority, no question tool and no write access. The whole arbiter leg has a
+five-minute budget. A timeout, launch failure, malformed answer or explicit
+escalation returns a refusal to the step, which then writes the escalation and
+stops. With no arbiter configured Hartebeest opens no callback socket and the
+question tool escalates directly to the owner.
+
 `--decision-file` supplies the authorised decision record. It is validated,
 copied to `<state>/decision.json`, and logged in the journal before the route
 resumes. When the suspension names an escalation correlation, the decision must

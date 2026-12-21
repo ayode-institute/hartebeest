@@ -461,6 +461,27 @@ func TestTransitionValidatorSpecialRole(t *testing.T) {
 	}
 }
 
+// The arbiter is optional. A configuration that names one records the agent;
+// one that names none leaves every question on the owner path.
+func TestArbiterSpecialRole(t *testing.T) {
+	document := documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator"}, "arbiter": {"agent": "orchestrator"}}, ` + defaultInstructions + ", " + defaultCapabilities)
+	cfg, err := Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("arbiter configuration: %v", err)
+	}
+	if got := cfg.ArbiterAgent(); got != "orchestrator" {
+		t.Fatalf("ArbiterAgent = %q", got)
+	}
+	absent := documentWith(`"special-agents": {"route-planner": {"agent": "orchestrator"}}, ` + defaultInstructions + ", " + defaultCapabilities)
+	cfg, err = Parse([]byte(absent))
+	if err != nil {
+		t.Fatalf("no-arbiter configuration: %v", err)
+	}
+	if got := cfg.ArbiterAgent(); got != "" {
+		t.Fatalf("ArbiterAgent without an arbiter = %q", got)
+	}
+}
+
 // mcpDocument builds a configuration whose servers and per-agent subsets are
 // supplied by the test.
 func mcpDocument(servers, agents string) string {

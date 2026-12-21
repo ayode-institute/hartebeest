@@ -80,6 +80,12 @@ const RoutePlanner = "route-planner"
 // different judge.
 const TransitionValidator = "transition-validator"
 
+// Arbiter is the special role Hartebeest may launch to answer a step's question
+// independently. It is OPTIONAL: a configuration that names no arbiter sends
+// every question directly to the owner. An arbiter is never a step agent and is
+// never admitted by the state machine.
+const Arbiter = "arbiter"
+
 // LegacySupervisor is the role's pre-rename key. It is accepted only so a run
 // frozen before the rename can still be resumed; a new configuration should use
 // TransitionValidator.
@@ -91,7 +97,7 @@ const MaxDocumentBytes = 8 << 20
 // knownSpecialAgents is closed on purpose. A misspelled or not-yet-supported
 // special role is refused rather than ignored, because a configuration that
 // silently loses its planner would look identical to one that has none.
-var knownSpecialAgents = map[string]bool{RoutePlanner: true, TransitionValidator: true, LegacySupervisor: true}
+var knownSpecialAgents = map[string]bool{RoutePlanner: true, TransitionValidator: true, Arbiter: true, LegacySupervisor: true}
 
 // SpecialAgent names the ordinary agent that fills a special role.
 type SpecialAgent struct {
@@ -669,6 +675,10 @@ func (c *Config) TransitionValidatorAgent() string {
 	}
 	return c.special[LegacySupervisor].Agent
 }
+
+// ArbiterAgent names the agent that answers a step's question independently, or
+// "" when the configuration declares no arbiter and questions go to the owner.
+func (c *Config) ArbiterAgent() string { return c.special[Arbiter].Agent }
 
 // Packet is one agent's single role definition, available after Load.
 func (c *Config) Packet(agent string) (*packet.Packet, bool) {
