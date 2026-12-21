@@ -38,7 +38,7 @@ func TestEvaluateReportsEveryEdgeAndWhy(t *testing.T) {
 // silently ordered: this is the shape that stopped #8334 at feature-reviewed.
 func TestEvaluateDeclaresAnAmbiguity(t *testing.T) {
 	m := loadMachine(t, `{
-  "version": 1, "id": "ambiguous", "start": "s",
+  "version": 2, "id": "ambiguous", "start": "s",
   "states": {
     "s": {"agents": ["a"], "next": [
       {"to": "x", "when": [{"evidence": "e", "field": "v", "equals": "approve"}]},
@@ -47,7 +47,7 @@ func TestEvaluateDeclaresAnAmbiguity(t *testing.T) {
     "x": {"agents": ["a"], "next": [], "exit": ["done"]},
     "y": {"agents": ["a"], "next": [], "exit": ["done"]}
   },
-  "terminal": ["x", "y"], "maxVisits": 2
+  "terminalStates": ["x", "y"], "maxVisits": 2
 }`)
 	e := artifact(t, `{"v":"approve"}`)
 	f := artifact(t, `{"delivery":"none"}`)

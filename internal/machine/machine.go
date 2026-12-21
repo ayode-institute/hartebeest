@@ -34,6 +34,14 @@ import (
 // ErrMachine classifies every document this package refuses.
 var ErrMachine = errors.New("machine refused")
 
+// State kinds are declared by membership in the machine's terminalStates and
+// holdingStates lists. A work state is every other declared state.
+const (
+	StateKindWork     = "work"
+	StateKindHolding  = "holding"
+	StateKindTerminal = "terminal"
+)
+
 // maxBytes bounds one machine document so a hostile file cannot exhaust memory.
 const maxBytes = 1 << 20
 
@@ -129,20 +137,21 @@ func (e *Edge) UnmarshalJSON(data []byte) error {
 
 // Machine is a declared state machine.
 type Machine struct {
-	Version   int              `json:"version"`
-	ID        string           `json:"id"`
-	Start     string           `json:"start"`
-	States    map[string]State `json:"states"`
-	Terminal  []string         `json:"terminal"`
-	MaxVisits int              `json:"maxVisits"`
+	Version        int              `json:"version"`
+	ID             string           `json:"id"`
+	Start          string           `json:"start"`
+	States         map[string]State `json:"states"`
+	TerminalStates []string         `json:"terminalStates"`
+	HoldingStates  []string         `json:"holdingStates,omitempty"`
+	MaxVisits      int              `json:"maxVisits"`
 	// RequireHandoff makes every non-terminal step owe the phase its evidence
 	// routes to a brief. A machine whose steps have nothing to hand on leaves it
 	// unset; this repository's delivery process sets it, so a phase cannot leave
 	// its successor to rediscover what it established.
 	RequireHandoff bool `json:"requireHandoff,omitempty"`
-	// OnExhausted names the terminal a walk enters when a state has used up
-	// maxVisits. A bounded loop that cannot end is a hang with extra steps, so
-	// the bound exits somewhere declared rather than halting with no outcome.
+	// OnExhausted names the holding state a walk enters when a state has used up
+	// maxVisits. A bounded loop that cannot end has not achieved the goal, so it
+	// escalates to a holding decision rather than closing the route.
 	OnExhausted string `json:"onExhausted,omitempty"`
 
 	// Path and Digest describe the bytes this machine was read from. The digest is
@@ -200,8 +209,8 @@ func Parse(data []byte) (*Machine, error) {
 }
 
 func (m *Machine) validate() error {
-	if m.Version != 1 {
-		return refuse("version must be 1")
+	if m.Version != 2 {
+		return refuse("version must be 2")
 	}
 	if !idPattern.MatchString(m.ID) {
 		return refuse("id %q must match %s", m.ID, idPattern)
@@ -215,21 +224,34 @@ func (m *Machine) validate() error {
 	if m.MaxVisits < 1 {
 		return refuse("maxVisits must be at least 1")
 	}
-	if len(m.Terminal) == 0 {
-		return refuse("terminal must name at least one state")
+	if len(m.TerminalStates) == 0 {
+		return refuse("terminalStates must name at least one state")
 	}
 	terminal := map[string]bool{}
-	for _, name := range m.Terminal {
+	for _, name := range m.TerminalStates {
 		if _, ok := m.States[name]; !ok {
-			return refuse("terminal %q is not a declared state", name)
+			return refuse("terminal state %q is not a declared state", name)
 		}
 		if terminal[name] {
-			return refuse("terminal %q is declared twice", name)
+			return refuse("terminal state %q is declared twice", name)
 		}
 		terminal[name] = true
 	}
-	if m.OnExhausted != "" && !terminal[m.OnExhausted] {
-		return refuse("onExhausted %q is not a declared terminal state", m.OnExhausted)
+	holding := map[string]bool{}
+	for _, name := range m.HoldingStates {
+		if _, ok := m.States[name]; !ok {
+			return refuse("holding state %q is not a declared state", name)
+		}
+		if holding[name] {
+			return refuse("holding state %q is declared twice", name)
+		}
+		if terminal[name] {
+			return refuse("state %q cannot be both holding and terminal", name)
+		}
+		holding[name] = true
+	}
+	if m.OnExhausted != "" && !holding[m.OnExhausted] {
+		return refuse("onExhausted %q must name a declared holding state", m.OnExhausted)
 	}
 	for name, state := range m.States {
 		if err := validateState(name, state, m.States, terminal); err != nil {
@@ -412,7 +434,7 @@ func (m *Machine) reachableFromStart() error {
 // path out to a terminal still reaches it, and a cycle is not itself a dead end.
 func (m *Machine) reachesTerminal() error {
 	reaches := map[string]bool{}
-	for _, name := range m.Terminal {
+	for _, name := range m.TerminalStates {
 		reaches[name] = true
 	}
 	for changed := true; changed; {
@@ -457,12 +479,37 @@ func containsString(values []string, want string) bool {
 
 // IsTerminal reports whether a state ends a walk.
 func (m *Machine) IsTerminal(name string) bool {
-	for _, terminal := range m.Terminal {
+	for _, terminal := range m.TerminalStates {
 		if terminal == name {
 			return true
 		}
 	}
 	return false
+}
+
+// IsHolding reports whether a state is one of the declared holding states.
+func (m *Machine) IsHolding(name string) bool {
+	for _, holding := range m.HoldingStates {
+		if holding == name {
+			return true
+		}
+	}
+	return false
+}
+
+// StateKind is the declared role of one state: work, holding or terminal.
+func (m *Machine) StateKind(name string) (string, error) {
+	if _, ok := m.States[name]; !ok {
+		return "", refuse("state %q is not declared", name)
+	}
+	switch {
+	case m.IsTerminal(name):
+		return StateKindTerminal, nil
+	case m.IsHolding(name):
+		return StateKindHolding, nil
+	default:
+		return StateKindWork, nil
+	}
 }
 
 // Edge returns the declared edge from one state to another, if the machine has one.

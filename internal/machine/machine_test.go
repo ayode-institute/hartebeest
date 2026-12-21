@@ -13,7 +13,7 @@ import (
 )
 
 const valid = `{
-  "version": 1,
+  "version": 2,
   "id": "fixture",
   "start": "triage",
   "states": {
@@ -22,7 +22,7 @@ const valid = `{
     "build":    {"agents": ["implementer"], "next": ["plan", "done"], "exit": ["change.checkpointed"]},
     "done":     {"agents": ["router"], "next": [], "exit": ["delivered"]}
   },
-  "terminal": ["done"],
+  "terminalStates": ["done"],
   "maxVisits": 3
 }`
 
@@ -50,14 +50,14 @@ func TestParseRefusalArms(t *testing.T) {
 		{"unknown key", strings.Replace(valid, `"maxVisits"`, `"unknown": 1, "maxVisits"`, 1), "invalid JSON"},
 		{"trailing content", valid + `{}`, "trailing content"},
 		{"empty", "", "empty document"},
-		{"version", strings.Replace(valid, `"version": 1`, `"version": 2`, 1), "version must be 1"},
+		{"version", strings.Replace(valid, `"version": 2`, `"version": 1`, 1), "version must be 2"},
 		{"identifier", strings.Replace(valid, `"id": "fixture"`, `"id": "Fixture!"`, 1), "must match"},
-		{"no states", `{"version":1,"id":"x","start":"a","states":{},"terminal":["a"],"maxVisits":1}`, "must not be empty"},
+		{"no states", `{"version":2,"id":"x","start":"a","states":{},"terminalStates":["a"],"maxVisits":1}`, "must not be empty"},
 		{"undeclared start", strings.Replace(valid, `"start": "triage"`, `"start": "absent"`, 1), "not a declared state"},
 		{"no maxVisits", strings.Replace(valid, `"maxVisits": 3`, `"maxVisits": 0`, 1), "at least 1"},
-		{"no terminal", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": []`, 1), "at least one state"},
-		{"terminal undeclared", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": ["closed"]`, 1), "not a declared state"},
-		{"terminal repeats", strings.Replace(valid, `"terminal": ["done"]`, `"terminal": ["done", "done"]`, 1), "twice"},
+		{"no terminal", strings.Replace(valid, `"terminalStates": ["done"]`, `"terminalStates": []`, 1), "at least one state"},
+		{"terminal undeclared", strings.Replace(valid, `"terminalStates": ["done"]`, `"terminalStates": ["closed"]`, 1), "not a declared state"},
+		{"terminal repeats", strings.Replace(valid, `"terminalStates": ["done"]`, `"terminalStates": ["done", "done"]`, 1), "twice"},
 		{"state admits nobody", strings.Replace(valid, `"agents": ["router"], "next": ["plan"]`, `"agents": [], "next": ["plan"]`, 1), "admits no agent"},
 		{"agent repeats", strings.Replace(valid, `"agents": ["planner"]`, `"agents": ["planner", "planner"]`, 1), "repeats agent"},
 		{"no exit evidence", strings.Replace(valid, `"exit": ["plan.accepted"]`, `"exit": []`, 1), "no exit evidence"},
@@ -82,11 +82,11 @@ func TestParseRefusalArms(t *testing.T) {
 // An exhaustion terminal must be a declared terminal state: a bound that exits
 // into a non-terminal would only relocate the runaway.
 func TestParseRefusesAnExhaustionTargetThatIsNotTerminal(t *testing.T) {
-	document := `{"version":1,"id":"x","start":"a",
+	document := `{"version":2,"id":"x","start":"a",
       "states":{
         "a":{"agents":["r"],"next":["b"],"exit":["e"]},
         "b":{"agents":["r"],"next":[],"exit":["f"]}},
-      "terminal":["b"],"maxVisits":2,"onExhausted":"a"}`
+      "terminalStates":["b"],"maxVisits":2,"onExhausted":"a"}`
 	_, err := Parse([]byte(document))
 	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "onExhausted") {
 		t.Fatalf("Parse = %v; want an onExhausted refusal", err)
@@ -107,13 +107,13 @@ func TestParseRefusesADeadEnd(t *testing.T) {
 	// Every state is reachable and a terminal is reachable, but `loop` can only
 	// ever return to itself: a route that enters it never completes.
 	body := `{
-  "version": 1, "id": "fixture", "start": "s",
+  "version": 2, "id": "fixture", "start": "s",
   "states": {
     "s":    {"agents": ["router"], "next": ["t", "loop"], "exit": ["x"]},
     "t":    {"agents": ["router"], "next": [], "exit": ["y"]},
     "loop": {"agents": ["router"], "next": ["loop"], "exit": ["z"]}
   },
-  "terminal": ["t"], "maxVisits": 2
+  "terminalStates": ["t"], "maxVisits": 2
 }`
 	_, err := Parse([]byte(body))
 	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "cannot reach a terminal") {
@@ -165,13 +165,13 @@ func TestConvergencePolicyIsValidated(t *testing.T) {
 // not a dead end merely because the walk can revisit it.
 func TestAReachableCycleWithATerminalExitIsValid(t *testing.T) {
 	body := `{
-      "version": 1, "id": "cycle", "start": "reviewed",
+      "version": 2, "id": "cycle", "start": "reviewed",
       "states": {
         "reviewed": {"agents": ["router"], "next": ["fixing", "done"], "exit": ["reviewed.verdict"]},
         "fixing":   {"agents": ["implementer"], "next": ["reviewed"], "exit": ["fixing.done"]},
         "done":     {"agents": ["router"], "next": [], "exit": ["done.record"]}
       },
-      "terminal": ["done"], "maxVisits": 6
+      "terminalStates": ["done"], "maxVisits": 6
     }`
 	if _, err := Parse([]byte(body)); err != nil {
 		t.Fatalf("a cycle with a terminal exit was refused: %v", err)
@@ -181,14 +181,14 @@ func TestAReachableCycleWithATerminalExitIsValid(t *testing.T) {
 // A cycle with no exit anywhere is still a dead end.
 func TestAnUnescapableCycleIsRefused(t *testing.T) {
 	body := `{
-      "version": 1, "id": "dead-cycle", "start": "start",
+      "version": 2, "id": "dead-cycle", "start": "start",
       "states": {
         "start":  {"agents": ["router"], "next": ["a", "done"], "exit": ["start.record"]},
         "a":      {"agents": ["router"], "next": ["b"], "exit": ["a.record"]},
         "b":      {"agents": ["router"], "next": ["a"], "exit": ["b.record"]},
         "done":   {"agents": ["router"], "next": [], "exit": ["done.record"]}
       },
-      "terminal": ["done"], "maxVisits": 6
+      "terminalStates": ["done"], "maxVisits": 6
     }`
 	_, err := Parse([]byte(body))
 	if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), "cannot reach a terminal") {

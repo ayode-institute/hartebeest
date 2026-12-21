@@ -15,107 +15,225 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/storage"
 )
 
-// Canonical workflow states. These are the only values a writer emits; the
-// route machine's states and the liveness verdicts are different vocabularies.
+// Execution statuses. A route is running, suspended in its current state, or
+// terminal. There is no special terminal state name: terminality is declared by
+// the machine's terminalStates list.
 const (
-	WorkflowQueued               = "queued"
-	WorkflowActive               = "active"
-	WorkflowWaitingForLease      = "waiting-for-lease"
-	WorkflowWaitingForDependency = "waiting-for-dependency"
-	WorkflowNeedsHuman           = "needs-human"
-	WorkflowFailed               = "failed"
-	WorkflowCompleted            = "completed"
-	WorkflowAbandoned            = "abandoned"
+	StatusRunning   = "running"
+	StatusSuspended = "suspended"
+	StatusTerminal  = "terminal"
 )
 
-// WorkflowAttrs are the attributes a workflow record may carry. They are not
-// states: a gate failure is gateResult on active or needs-human, and a lease
-// wait names the held resource without becoming a failure.
-type WorkflowAttrs struct {
-	Phase        string   `json:"phase,omitempty"`
-	Gate         string   `json:"gate,omitempty"`
-	GateResult   string   `json:"gateResult,omitempty"`
-	LastError    string   `json:"lastError,omitempty"`
-	RetryCount   int      `json:"retryCount,omitempty"`
-	PendingLease []string `json:"pendingLease,omitempty"`
-	HeldBy       string   `json:"heldBy,omitempty"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
-	// DependsOn, WakeWhen and ParkedAt describe a dependency wait. They are
-	// attributes, never states.
-	DependsOn     string `json:"dependsOn,omitempty"`
-	WakeWhen      string `json:"wakeWhen,omitempty"`
-	ParkedAt      string `json:"parkedAt,omitempty"`
-	Question      string `json:"question,omitempty"`
-	Finding       string `json:"finding,omitempty"`
-	AbandonedBy   string `json:"abandonedBy,omitempty"`
-	AbandonReason string `json:"abandonReason,omitempty"`
-	DecidedAt     string `json:"decidedAt,omitempty"`
+// Suspension reasons. They describe why execution is halted in the current
+// state; they are not machine states.
+const (
+	ReasonQuestion   = "question"
+	ReasonDecision   = "decision"
+	ReasonFailure    = "failure"
+	ReasonLease      = "lease"
+	ReasonDependency = "dependency"
+	ReasonCompletion = "completion"
+)
+
+// Completion outcomes. Only delivered means the goal was achieved; every other
+// outcome requires an authorised decision.
+const (
+	OutcomeDelivered       = "delivered"
+	OutcomeSuperseded      = "superseded"
+	OutcomeWithdrawn       = "withdrawn"
+	OutcomeDuplicate       = "duplicate"
+	OutcomeNotReproducible = "not-reproducible"
+	OutcomeRejected        = "rejected"
+	OutcomeCancelled       = "cancelled"
+)
+
+// WakeWhenTerminal is the default dependency wake condition: any terminal.
+const WakeWhenTerminal = "terminal"
+
+// LeaseSuspension carries the attributes of a lease wait.
+type LeaseSuspension struct {
+	Pending    []string `json:"pending,omitempty"`
+	HeldBy     string   `json:"heldBy,omitempty"`
+	ExpiresAt  string   `json:"expiresAt,omitempty"`
+	RetryCount int      `json:"retryCount,omitempty"`
+}
+
+// DependencySuspension carries the attributes of a dependency wait.
+type DependencySuspension struct {
+	DependsOn string `json:"dependsOn"`
+	WakeWhen  string `json:"wakeWhen"`
+}
+
+// Suspension is why execution is halted in the current state. It is never a
+// machine state.
+type Suspension struct {
+	Reason      string                `json:"reason"`
+	Since       string                `json:"since"`
+	Question    string                `json:"question,omitempty"`
+	Finding     string                `json:"finding,omitempty"`
+	DecisionRef string                `json:"decisionRef,omitempty"`
+	Lease       *LeaseSuspension      `json:"lease,omitempty"`
+	Dependency  *DependencySuspension `json:"dependency,omitempty"`
+}
+
+// TerminalCompletion is the record the terminal state's agent persists. The
+// writer validates it before the route becomes terminal.
+type TerminalCompletion struct {
+	Outcome      string `json:"outcome"`
+	Delivered    bool   `json:"delivered"`
+	AuthorizedBy string `json:"authorizedBy,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	DecidedAt    string `json:"decidedAt,omitempty"`
 }
 
 // WorkflowRecord is the durable writer snapshot at <stateDir>/workflow.json.
-// It is the workflow-facing record, not a replacement for the route machine.
+// It is version 2 only: a terminal route carries the declared terminal state
+// name and its completion, never a hardcoded "completed" or "abandoned" state.
 type WorkflowRecord struct {
-	V        int    `json:"v"`
-	TS       string `json:"ts"`
-	Issue    string `json:"issue,omitempty"`
-	Run      string `json:"run"`
-	Step     string `json:"step,omitempty"`
-	Instance string `json:"instance,omitempty"`
-	State    string `json:"state"`
-	WorkflowAttrs
-	// LegacyState is set by a reader that mapped an old token. It is never
-	// written: writers emit only canonical states.
-	LegacyState string `json:"-"`
+	V         int    `json:"v"`
+	TS        string `json:"ts"`
+	Issue     string `json:"issue,omitempty"`
+	Run       string `json:"run"`
+	Step      string `json:"step,omitempty"`
+	Instance  string `json:"instance,omitempty"`
+	State     string `json:"state"`
+	StateKind string `json:"stateKind"`
+	Status    string `json:"status"`
+	// Suspension is present only when Status is suspended.
+	Suspension *Suspension `json:"suspension,omitempty"`
+	// Terminal is present only when Status is terminal.
+	Terminal *TerminalCompletion `json:"terminal,omitempty"`
 }
 
-// CanonicalWorkflowState maps one writer or legacy token to a canonical state.
-// It refuses ambiguous values instead of guessing: the caller must classify a
-// suspended bucket or a review `blocked` verdict by its recorded reason.
-func CanonicalWorkflowState(raw string) (state string, legacy bool, err error) {
-	value := strings.TrimSpace(raw)
-	switch value {
-	case WorkflowQueued, WorkflowActive, WorkflowWaitingForLease,
-		WorkflowWaitingForDependency, WorkflowNeedsHuman, WorkflowFailed,
-		WorkflowCompleted, WorkflowAbandoned:
-		return value, false, nil
-	case "pending":
-		return WorkflowQueued, true, nil
-	case "starting":
-		return WorkflowActive, true, nil
-	case "running":
-		return WorkflowActive, true, nil
-	case "lease-pending", "lease pending":
-		return WorkflowWaitingForLease, true, nil
-	case "done":
-		return WorkflowCompleted, true, nil
-	case "cancelled":
-		return WorkflowAbandoned, true, nil
-	case "gate-failed":
-		return "", false, fmt.Errorf("gate-failed is not a state; record gateResult=failed on active or needs-human")
-	case "suspended":
-		return "", false, fmt.Errorf("suspended is ambiguous; classify by the recorded reason")
-	case "blocked":
-		return "", false, fmt.Errorf("blocked is ambiguous; classify a review/external block as needs-human, another issue/route wait as waiting-for-dependency, and a lease hold as waiting-for-lease")
-	case "working", "stalled", "dead", "unmeasured":
-		return "", false, fmt.Errorf("%s is a liveness verdict, not a workflow state", value)
+// DecisionRecord is the authorised decision that resumes a suspended route or
+// closes it with a non-delivery outcome. It is the route's source of truth; the
+// issue tracker mirrors it.
+type DecisionRecord struct {
+	V            int    `json:"v"`
+	Route        string `json:"route,omitempty"`
+	Issue        string `json:"issue,omitempty"`
+	Decision     string `json:"decision"` // answer | revise | disposition | repair
+	Question     string `json:"question,omitempty"`
+	Answer       string `json:"answer,omitempty"`
+	Outcome      string `json:"outcome,omitempty"`
+	AuthorizedBy string `json:"authorizedBy,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	DecidedAt    string `json:"decidedAt,omitempty"`
+	SupersededBy string `json:"supersededBy,omitempty"`
+	IssueStatus  string `json:"issueStatus,omitempty"`
+}
+
+// ValidateDecision refuses a decision record that cannot authorise a resume or
+// a non-delivery completion.
+func ValidateDecision(decision *DecisionRecord) error {
+	if decision == nil {
+		return nil
 	}
-	return "", false, fmt.Errorf("workflow state %q is not recognized", raw)
+	if decision.V != 1 {
+		return fmt.Errorf("decision version must be 1")
+	}
+	switch decision.Decision {
+	case "answer":
+		if strings.TrimSpace(decision.Question) == "" || strings.TrimSpace(decision.Answer) == "" {
+			return fmt.Errorf("answer decision needs question and answer")
+		}
+	case "revise":
+		if strings.TrimSpace(decision.Answer) == "" {
+			return fmt.Errorf("revise decision needs the revision in answer")
+		}
+	case "repair":
+		if strings.TrimSpace(decision.Reason) == "" {
+			return fmt.Errorf("repair decision needs a reason")
+		}
+	case "disposition":
+		if !validOutcome(decision.Outcome) || decision.Outcome == OutcomeDelivered {
+			return fmt.Errorf("disposition decision needs a non-delivery outcome")
+		}
+		if err := validateAuthority(decision.AuthorizedBy, decision.Reason, decision.DecidedAt); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("decision %q must be answer, revise, disposition or repair", decision.Decision)
+	}
+	return nil
 }
 
-// ValidateAbandonment is the authority guard. An agent may propose abandoning a
-// route by writing needs-human; only a human or a named delegated policy may
-// write abandoned.
-func ValidateAbandonment(actor, reason, decidedAt string) error {
+// ValidateTerminalShape checks the completion record a reader can validate
+// without the route's separate decision file.
+func ValidateTerminalShape(terminal TerminalCompletion) error {
+	if !validOutcome(terminal.Outcome) {
+		return fmt.Errorf("terminal outcome %q is not recognised", terminal.Outcome)
+	}
+	if terminal.Delivered {
+		if terminal.Outcome != OutcomeDelivered {
+			return fmt.Errorf("delivered completion must have outcome %q, not %q", OutcomeDelivered, terminal.Outcome)
+		}
+		return nil
+	}
+	if terminal.Outcome == OutcomeDelivered {
+		return fmt.Errorf("a non-delivered completion cannot have outcome %q", OutcomeDelivered)
+	}
+	if err := validateAuthority(terminal.AuthorizedBy, terminal.Reason, terminal.DecidedAt); err != nil {
+		return fmt.Errorf("non-delivery completion needs an authorised decision: %w", err)
+	}
+	return nil
+}
+
+// ValidateTerminalCompletion enforces the completion contract against the
+// route's authorised decision record. A non-delivery cannot be completed from
+// the terminal evidence alone: the decision record is the source of truth.
+func ValidateTerminalCompletion(terminal TerminalCompletion, decision *DecisionRecord) error {
+	if err := ValidateTerminalShape(terminal); err != nil {
+		return err
+	}
+	if terminal.Delivered {
+		return nil
+	}
+	if decision == nil {
+		return fmt.Errorf("non-delivery completion requires the route's authorised decision record")
+	}
+	if decision.Decision != "disposition" {
+		return fmt.Errorf("non-delivery completion needs a disposition decision, found %q", decision.Decision)
+	}
+	if decision.Outcome != terminal.Outcome {
+		return fmt.Errorf("decision outcome %q does not match terminal outcome %q", decision.Outcome, terminal.Outcome)
+	}
+	if err := validateAuthority(decision.AuthorizedBy, decision.Reason, decision.DecidedAt); err != nil {
+		return err
+	}
+	if terminal.AuthorizedBy != decision.AuthorizedBy {
+		return fmt.Errorf("terminal authoriser %q does not match decision authoriser %q", terminal.AuthorizedBy, decision.AuthorizedBy)
+	}
+	if terminal.Reason != decision.Reason {
+		return fmt.Errorf("terminal reason does not match the decision reason")
+	}
+	if terminal.DecidedAt != decision.DecidedAt {
+		return fmt.Errorf("terminal decidedAt does not match the decision decidedAt")
+	}
+	return nil
+}
+
+func validOutcome(outcome string) bool {
+	switch outcome {
+	case OutcomeDelivered, OutcomeSuperseded, OutcomeWithdrawn, OutcomeDuplicate,
+		OutcomeNotReproducible, OutcomeRejected, OutcomeCancelled:
+		return true
+	}
+	return false
+}
+
+func validateAuthority(actor, reason, decidedAt string) error {
 	actor = strings.TrimSpace(actor)
 	if !strings.HasPrefix(actor, "human:") && !strings.HasPrefix(actor, "policy:") {
-		return fmt.Errorf("abandonedBy %q must be human:<identity> or policy:<name>", actor)
+		return fmt.Errorf("authorizedBy %q must be human:<identity> or policy:<name>", actor)
 	}
 	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("abandonReason is required for abandoned")
+		return fmt.Errorf("reason is required for a non-delivery completion")
 	}
 	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(decidedAt)); err != nil {
 		return fmt.Errorf("decidedAt %q is not RFC3339: %v", decidedAt, err)
@@ -123,69 +241,53 @@ func ValidateAbandonment(actor, reason, decidedAt string) error {
 	return nil
 }
 
-// WorkflowTransitionAllowed reports whether the canonical table permits one
-// move. Terminal states have no outgoing edge.
-func WorkflowTransitionAllowed(from, to string) bool {
-	allowed := map[string]map[string]bool{
-		WorkflowQueued: {
-			WorkflowActive: true, WorkflowFailed: true, WorkflowAbandoned: true,
-		},
-		WorkflowActive: {
-			WorkflowWaitingForLease: true, WorkflowWaitingForDependency: true,
-			WorkflowNeedsHuman: true, WorkflowFailed: true, WorkflowCompleted: true,
-			WorkflowAbandoned: true,
-		},
-		WorkflowWaitingForLease: {
-			WorkflowActive: true, WorkflowFailed: true, WorkflowNeedsHuman: true,
-		},
-		WorkflowWaitingForDependency: {
-			WorkflowQueued: true, WorkflowActive: true,
-			WorkflowNeedsHuman: true, WorkflowFailed: true,
-		},
-		WorkflowFailed: {
-			WorkflowQueued: true, WorkflowActive: true, WorkflowNeedsHuman: true,
-		},
-		WorkflowNeedsHuman: {
-			WorkflowActive: true, WorkflowAbandoned: true,
-		},
-		WorkflowCompleted: {},
-		WorkflowAbandoned: {},
-	}
-	next, ok := allowed[from]
-	return ok && next[to]
-}
-
-// DecodeWorkflowRecord reads one workflow snapshot. A legacy state is mapped and
-// named; an abandoned record without the authority fields is refused.
+// DecodeWorkflowRecord reads one version-2 workflow snapshot. An unknown field,
+// version, state kind or status is refused; there is no legacy mapping.
 func DecodeWorkflowRecord(raw []byte) (WorkflowRecord, error) {
 	var record WorkflowRecord
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return WorkflowRecord{}, fmt.Errorf("decode workflow: %w", err)
 	}
-	if record.V != 1 {
-		return WorkflowRecord{}, fmt.Errorf("decode workflow: version %d is not 1", record.V)
+	if record.V != 2 {
+		return WorkflowRecord{}, fmt.Errorf("decode workflow: version %d is not 2", record.V)
 	}
-	state, legacy, err := CanonicalWorkflowState(record.State)
-	if err != nil {
-		return WorkflowRecord{}, fmt.Errorf("decode workflow: %w", err)
+	if record.State == "" || record.Run == "" {
+		return WorkflowRecord{}, fmt.Errorf("decode workflow: state and run are required")
 	}
-	if legacy {
-		record.LegacyState = record.State
+	switch record.StateKind {
+	case "work", "holding", "terminal":
+	default:
+		return WorkflowRecord{}, fmt.Errorf("decode workflow: stateKind %q is not work, holding or terminal", record.StateKind)
 	}
-	record.State = state
-	if record.State == WorkflowAbandoned {
-		if err := ValidateAbandonment(record.AbandonedBy, record.AbandonReason, record.DecidedAt); err != nil {
+	switch record.Status {
+	case StatusRunning:
+		if record.Suspension != nil || record.Terminal != nil {
+			return WorkflowRecord{}, fmt.Errorf("decode workflow: a running record carries no suspension or terminal")
+		}
+	case StatusSuspended:
+		if record.Suspension == nil || record.Terminal != nil {
+			return WorkflowRecord{}, fmt.Errorf("decode workflow: a suspended record needs a suspension and no terminal")
+		}
+		if strings.TrimSpace(record.Suspension.Reason) == "" {
+			return WorkflowRecord{}, fmt.Errorf("decode workflow: a suspension needs a reason")
+		}
+	case StatusTerminal:
+		if record.Terminal == nil || record.Suspension != nil {
+			return WorkflowRecord{}, fmt.Errorf("decode workflow: a terminal record needs a terminal and no suspension")
+		}
+		if err := ValidateTerminalShape(*record.Terminal); err != nil {
 			return WorkflowRecord{}, fmt.Errorf("decode workflow: %w", err)
 		}
+	default:
+		return WorkflowRecord{}, fmt.Errorf("decode workflow: status %q is not running, suspended or terminal", record.Status)
 	}
 	return record, nil
 }
 
-// recordWorkflow writes the canonical state. A write failure is a warning: the
-// journal remains authoritative, and a missing workflow record is honestly
-// "not recorded" rather than a guessed state.
-func recordWorkflow(planning planningRecord, step, instance, state string, attrs WorkflowAttrs, now func() time.Time) {
-	if err := writeWorkflowRecord(planning, step, instance, state, attrs, now); err != nil {
+// recordWorkflow writes the workflow snapshot. A write failure is a warning:
+// the journal remains authoritative, and a missing snapshot is honestly absent.
+func recordWorkflow(planning planningRecord, step, instance string, record WorkflowRecord, now func() time.Time) {
+	if err := writeWorkflowRecord(planning, step, instance, record, now); err != nil {
 		warnState("workflow record: %v", err)
 	}
 }
@@ -203,26 +305,7 @@ func workflowRecordPath(planning planningRecord) string {
 
 var workflowRecordMu sync.Mutex
 
-func writeWorkflowRecord(planning planningRecord, step, instance, state string, attrs WorkflowAttrs, now func() time.Time) error {
-	canonical, _, err := CanonicalWorkflowState(state)
-	if err != nil {
-		return err
-	}
-	if canonical == WorkflowAbandoned {
-		if err := ValidateAbandonment(attrs.AbandonedBy, attrs.AbandonReason, attrs.DecidedAt); err != nil {
-			return err
-		}
-	}
-	if canonical == WorkflowWaitingForDependency {
-		dependsOn, wakeWhen, err := ValidateDependency(attrs.DependsOn, attrs.WakeWhen)
-		if err != nil {
-			return err
-		}
-		if dependsOn == "" {
-			return fmt.Errorf("waiting-for-dependency needs dependsOn")
-		}
-		attrs.DependsOn, attrs.WakeWhen = dependsOn, wakeWhen
-	}
+func writeWorkflowRecord(planning planningRecord, step, instance string, record WorkflowRecord, now func() time.Time) error {
 	path := workflowRecordPath(planning)
 	if path == "" {
 		return nil
@@ -230,11 +313,12 @@ func writeWorkflowRecord(planning planningRecord, step, instance, state string, 
 	if now == nil {
 		now = time.Now
 	}
-	record := WorkflowRecord{
-		V: 1, TS: now().UTC().Format(time.RFC3339Nano),
-		Issue: planning.IssueRef, Run: planning.RunID,
-		Step: step, Instance: instance, State: canonical, WorkflowAttrs: attrs,
-	}
+	record.V = 2
+	record.TS = now().UTC().Format(time.RFC3339Nano)
+	record.Issue = planning.IssueRef
+	record.Run = planning.RunID
+	record.Step = step
+	record.Instance = instance
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		return err
@@ -266,8 +350,8 @@ func writeWorkflowRecord(planning planningRecord, step, instance, state string, 
 	return os.Rename(temp, path)
 }
 
-// readWorkflowRecord reads a workflow snapshot for status and tests. A missing
-// file is nil, not an error.
+// readWorkflowRecord reads a workflow snapshot for status and dependencies. A
+// missing file is nil, not an error.
 func readWorkflowRecord(planning planningRecord) (*WorkflowRecord, error) {
 	path := workflowRecordPath(planning)
 	if path == "" {
@@ -285,6 +369,310 @@ func readWorkflowRecord(planning planningRecord) (*WorkflowRecord, error) {
 		return nil, err
 	}
 	return &record, nil
+}
+
+// decisionRecordPath is the route's authorised decision record.
+func decisionRecordPath(planning planningRecord) string {
+	workflow := workflowRecordPath(planning)
+	if workflow == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(workflow), "decision.json")
+}
+
+func readDecisionRecord(path string) (*DecisionRecord, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var decision DecisionRecord
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decision); err != nil {
+		return nil, fmt.Errorf("decode decision: %w", err)
+	}
+	if err := ValidateDecision(&decision); err != nil {
+		return nil, err
+	}
+	return &decision, nil
+}
+
+func writeDecisionRecord(planning planningRecord, decision DecisionRecord) error {
+	path := decisionRecordPath(planning)
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(decision)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(encoded, '\n'), 0o600)
+}
+
+// suspensionForStop names the reason and payload of a stop. A question refusal
+// is a question suspension; a lease/runner failure is its own reason; every
+// other refusal is a decision for the holding path or the operator.
+func suspensionForStop(reason, failure, instanceDir string) Suspension {
+	suspension := Suspension{
+		Reason:  ReasonDecision,
+		Since:   time.Now().UTC().Format(time.RFC3339Nano),
+		Finding: reason,
+	}
+	lower := strings.ToLower(reason)
+	if strings.Contains(lower, "lease pending") {
+		suspension.Reason = ReasonLease
+		return suspension
+	}
+	if failure == failureInfrastructure {
+		suspension.Reason = ReasonFailure
+		return suspension
+	}
+	if question, ok := readStepQuestion(instanceDir); ok && question.Refused {
+		suspension.Reason = ReasonQuestion
+		suspension.Question = question.Question
+		suspension.Finding = question.Finding
+		suspension.DecisionRef = question.DecisionRef
+		return suspension
+	}
+	return suspension
+}
+
+// questionSuspension reports a refused question recorded beside the step. A
+// question the responder answered does not suspend the route.
+func questionSuspension(instanceDir string, decision *DecisionRecord, now func() time.Time) (Suspension, bool) {
+	question, ok := readStepQuestion(instanceDir)
+	if !ok || !question.Refused {
+		return Suspension{}, false
+	}
+	// A decision recorded after the question resolves it. A question asked
+	// after the decision is a new question and suspends again.
+	if decision != nil && decision.DecidedAt != "" && question.At != "" {
+		asked, askErr := time.Parse(time.RFC3339Nano, question.At)
+		decided, decideErr := time.Parse(time.RFC3339Nano, decision.DecidedAt)
+		if askErr == nil && decideErr == nil && !asked.After(decided) {
+			return Suspension{}, false
+		}
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return Suspension{
+		Reason: ReasonQuestion, Since: now().UTC().Format(time.RFC3339Nano),
+		Question: question.Question, Finding: question.Finding, DecisionRef: question.DecisionRef,
+	}, true
+}
+
+// suspensionSummary is the human-readable line recorded in the leaf and
+// journal. The technical cause stays in the journal decision column.
+func suspensionSummary(suspension Suspension) string {
+	if strings.TrimSpace(suspension.Question) != "" {
+		if strings.TrimSpace(suspension.Finding) != "" {
+			return suspension.Question + "\n" + suspension.Finding
+		}
+		return suspension.Question
+	}
+	if strings.TrimSpace(suspension.Finding) != "" {
+		return suspension.Finding
+	}
+	return suspension.Reason
+}
+
+// stateKindOf reads the machine's declared kind for one state. A missing or
+// unreadable machine is work: the stop record must still be written.
+func stateKindOf(planning planningRecord, state string) string {
+	m, err := machine.Load(planning.MachinePath)
+	if err != nil {
+		return machine.StateKindWork
+	}
+	kind, err := m.StateKind(state)
+	if err != nil {
+		return machine.StateKindWork
+	}
+	return kind
+}
+
+// stepQuestion is the question record Klipspringer writes beside a step.
+type stepQuestion struct {
+	Question    string
+	Finding     string
+	DecisionRef string
+	At          string
+	Refused     bool
+}
+
+// readStepQuestion reads Klipspringer's question records from the stopped
+// step's directory. A missing record is not an error.
+func readStepQuestion(instanceDir string) (stepQuestion, bool) {
+	if strings.TrimSpace(instanceDir) == "" {
+		return stepQuestion{}, false
+	}
+	questionPath := filepath.Join(instanceDir, "question.json")
+	responsePath := filepath.Join(instanceDir, "query.response.json")
+	var questionRecord struct {
+		At       string `json:"at"`
+		Question struct {
+			Questions []struct {
+				Question string `json:"question"`
+			} `json:"questions"`
+		} `json:"question"`
+	}
+	record := stepQuestion{}
+	if raw, err := os.ReadFile(questionPath); err == nil {
+		if json.Unmarshal(raw, &questionRecord) == nil {
+			parts := make([]string, 0, len(questionRecord.Question.Questions))
+			for _, item := range questionRecord.Question.Questions {
+				if strings.TrimSpace(item.Question) != "" {
+					parts = append(parts, strings.TrimSpace(item.Question))
+				}
+			}
+			record.Question = strings.Join(parts, "\n")
+			record.At = questionRecord.At
+		}
+	}
+	var response struct {
+		At       string `json:"at"`
+		Response struct {
+			Decision string `json:"decision"`
+			Reason   string `json:"reason"`
+			Owner    string `json:"owner"`
+		} `json:"response"`
+	}
+	record.Refused = record.Question != ""
+	if raw, err := os.ReadFile(responsePath); err == nil {
+		if json.Unmarshal(raw, &response) == nil {
+			record.Finding = strings.TrimSpace(response.Response.Reason)
+			record.DecisionRef = responsePath
+			record.At = response.At
+			record.Refused = response.Response.Decision != "answer"
+			if owner := strings.TrimSpace(response.Response.Owner); owner != "" {
+				if record.Finding == "" {
+					record.Finding = "owned by " + owner
+				} else {
+					record.Finding += "; owned by " + owner
+				}
+			}
+		}
+	}
+	if record.Question == "" && record.Finding == "" {
+		return stepQuestion{}, false
+	}
+	if record.Question == "" {
+		record.Question = "The route is suspended for an operator decision."
+	}
+	return record, true
+}
+
+// terminalCompletionFromEvidence reads the completion fields the terminal
+// state's agent persisted. The first artifact carrying an outcome wins.
+func terminalCompletionFromEvidence(records []EvidenceRecord) (TerminalCompletion, bool) {
+	for _, record := range records {
+		body, err := os.ReadFile(record.Artifact)
+		if err != nil {
+			continue
+		}
+		var terminal TerminalCompletion
+		if json.Unmarshal(body, &terminal) != nil {
+			continue
+		}
+		if terminal.Outcome != "" {
+			return terminal, true
+		}
+	}
+	return TerminalCompletion{}, false
+}
+
+// decisionLogSummary is the journal line for an accepted decision.
+func decisionLogSummary(decision *DecisionRecord) string {
+	if decision == nil {
+		return ""
+	}
+	parts := []string{"decision=" + decision.Decision}
+	if decision.Outcome != "" {
+		parts = append(parts, "outcome="+decision.Outcome)
+	}
+	if decision.AuthorizedBy != "" {
+		parts = append(parts, "authorizedBy="+decision.AuthorizedBy)
+	}
+	if decision.Answer != "" {
+		parts = append(parts, "answer="+decision.Answer)
+	}
+	return strings.Join(parts, " ")
+}
+
+// decisionFromEvidence reads the authorised disposition a holding state wrote
+// into its evidence. A route that decides to close in-run carries the decision
+// in that artifact; it does not have a separate --decision-file.
+func decisionFromEvidence(records []EvidenceRecord) *DecisionRecord {
+	for _, record := range records {
+		body, err := os.ReadFile(record.Artifact)
+		if err != nil {
+			continue
+		}
+		var document struct {
+			Outcome         string `json:"outcome"`
+			TerminalOutcome string `json:"terminalOutcome"`
+			AuthorizedBy    string `json:"authorizedBy"`
+			Reason          string `json:"reason"`
+			DecidedAt       string `json:"decidedAt"`
+		}
+		if json.Unmarshal(body, &document) != nil {
+			continue
+		}
+		if document.Outcome != "abandon" || document.TerminalOutcome == "" {
+			continue
+		}
+		decision := &DecisionRecord{
+			V: 1, Decision: "disposition", Outcome: document.TerminalOutcome,
+			AuthorizedBy: document.AuthorizedBy, Reason: document.Reason, DecidedAt: document.DecidedAt,
+		}
+		if ValidateDecision(decision) == nil {
+			return decision
+		}
+	}
+	return nil
+}
+
+// terminalCompletion reads and validates the completion the terminal state's
+// agent persisted. A route does not become terminal because its state name is
+// in terminalStates; it becomes terminal because this contract is satisfied.
+func terminalCompletion(records []EvidenceRecord, decision *DecisionRecord, state string) (TerminalCompletion, error) {
+	terminal, ok := terminalCompletionFromEvidence(records)
+	if !ok {
+		return TerminalCompletion{}, fmt.Errorf("%w: terminal state %q evidence does not declare an outcome", ErrExecution, state)
+	}
+	if !terminal.Delivered && decision != nil {
+		if terminal.AuthorizedBy == "" {
+			terminal.AuthorizedBy = decision.AuthorizedBy
+		}
+		if terminal.Reason == "" {
+			terminal.Reason = decision.Reason
+		}
+		if terminal.DecidedAt == "" {
+			terminal.DecidedAt = decision.DecidedAt
+		}
+	}
+	if err := ValidateTerminalCompletion(terminal, decision); err != nil {
+		return TerminalCompletion{}, fmt.Errorf("%w: terminal state %q: %v", ErrExecution, state, err)
+	}
+	return terminal, nil
+}
+
+// terminalSummary is the journal/@state line for a completion.
+func terminalSummary(terminal TerminalCompletion) string {
+	summary := "outcome=" + terminal.Outcome + fmt.Sprintf(" delivered=%t", terminal.Delivered)
+	if !terminal.Delivered && terminal.AuthorizedBy != "" {
+		summary += " authorizedBy=" + terminal.AuthorizedBy
+	}
+	return summary
 }
 
 // workflowHeldBy names the first holder a pending lease reports. A blocker with
@@ -326,88 +714,7 @@ func workflowExpiry(blockers []LeaseBlocker) string {
 	return earliest
 }
 
-// workflowForStop maps one recorded stop to the workflow state the writer must
-// publish. A lease deadline or an infrastructure failure is failed; every other
-// stop leaves a decision with the operator and is needs-human. A gate failure
-// is an attribute, never a state.
-func workflowForStop(reason, failure string) (string, WorkflowAttrs) {
-	lower := strings.ToLower(reason)
-	attrs := WorkflowAttrs{Finding: reason}
-	if strings.Contains(lower, "lease pending deadline expired") {
-		attrs.LastError = reason
-		attrs.Question = ""
-		return WorkflowFailed, attrs
-	}
-	if strings.Contains(lower, "lease pending canceled") {
-		attrs.Question = "The lease wait was canceled; continue, revise, or abandon?"
-		return WorkflowNeedsHuman, attrs
-	}
-	if failure == failureInfrastructure {
-		attrs.LastError = reason
-		attrs.Question = ""
-		return WorkflowFailed, attrs
-	}
-	if strings.Contains(lower, "api-check") || strings.Contains(lower, "infrastructure-check") {
-		attrs.Gate = reason
-		attrs.GateResult = "failed"
-	}
-	attrs.Question = "The route stopped and needs a decision: continue, revise, or abandon?"
-	return WorkflowNeedsHuman, attrs
-}
-
-// gateFromEvidence reads a gate artifact the step named. It returns a result only
-// when the artifact itself records passed/b, so a missing field is not a failure.
-func gateFromEvidence(records []EvidenceRecord) (gate, result, finding string) {
-	for _, record := range records {
-		lower := strings.ToLower(record.Name)
-		if !strings.Contains(lower, "api-check") && !strings.Contains(lower, "infrastructure-check") {
-			continue
-		}
-		body, err := os.ReadFile(record.Artifact)
-		if err != nil {
-			continue
-		}
-		var document map[string]any
-		if json.Unmarshal(body, &document) != nil {
-			continue
-		}
-		passed, ok := document["passed"].(bool)
-		if !ok {
-			passed, ok = document["b"].(bool)
-		}
-		if !ok {
-			continue
-		}
-		finding := record.Artifact
-		if !passed {
-			return record.Name, "failed", finding
-		}
-		return record.Name, "passed", finding
-	}
-	return "", "", ""
-}
-
-// terminalWorkflow maps the route's terminal to the workflow record. The
-// abandoned terminal is the only one that needs an authority decision.
-func terminalWorkflow(state string, options Options) (string, WorkflowAttrs) {
-	if strings.Contains(strings.ToLower(state), "abandon") {
-		attrs := WorkflowAttrs{
-			AbandonedBy: options.AbandonedBy, AbandonReason: options.AbandonReason,
-			DecidedAt: options.DecidedAt, Question: "The route reached abandoned without an authorized decision; confirm abandon.",
-			Finding: "terminal " + state,
-		}
-		if ValidateAbandonment(attrs.AbandonedBy, attrs.AbandonReason, attrs.DecidedAt) == nil {
-			attrs.Question = ""
-			return WorkflowAbandoned, attrs
-		}
-		return WorkflowNeedsHuman, attrs
-	}
-	return WorkflowCompleted, WorkflowAttrs{}
-}
-
 // ValidateDependency is the write-time shape of a declared dependency wait.
-// The dependency names another issue or route; wakeWhen is the terminal state it
-// must reach, normally completed.
 func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
 	dependsOn = strings.TrimSpace(dependsOn)
 	wakeWhen = strings.TrimSpace(wakeWhen)
@@ -418,19 +725,16 @@ func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
 		return "", "", nil
 	}
 	if wakeWhen == "" {
-		wakeWhen = WorkflowCompleted
+		wakeWhen = WakeWhenTerminal
 	}
-	if wakeWhen != WorkflowCompleted && wakeWhen != WorkflowAbandoned {
-		return "", "", fmt.Errorf("wakeWhen %q is not a terminal state (completed or abandoned)", wakeWhen)
+	if wakeWhen != WakeWhenTerminal && !validOutcome(wakeWhen) {
+		return "", "", fmt.Errorf("wakeWhen %q must be terminal or a completion outcome", wakeWhen)
 	}
 	return dependsOn, wakeWhen, nil
 }
 
-// dependencyWorkflowState reads the declared dependency's recorded workflow
-// state. A canonical issue reference resolves through the storage geometry; an
-// absolute path resolves the run or route directory's state dir. A missing or
-// unreadable record is unrecorded, never a guessed state.
-func dependencyWorkflowState(planning planningRecord, ref string) (string, bool) {
+// dependencyRecord reads the declared dependency's version-2 workflow record.
+func dependencyRecord(planning planningRecord, ref string) (*WorkflowRecord, bool) {
 	stateDir := ""
 	if strings.HasPrefix(ref, "/") {
 		directory := ref
@@ -450,41 +754,36 @@ func dependencyWorkflowState(planning planningRecord, ref string) (string, bool)
 		}
 	} else {
 		if strings.TrimSpace(planning.StorageRoot) == "" {
-			return "", false
+			return nil, false
 		}
 		repository, number, err := registry.ParseRef(ref)
 		if err != nil {
-			return "", false
+			return nil, false
 		}
 		layout, err := storage.Derive(planning.StorageRoot, repository, number)
 		if err != nil {
-			return "", false
+			return nil, false
 		}
 		stateDir = layout.StateDir
 	}
 	body, err := os.ReadFile(filepath.Join(stateDir, "workflow.json"))
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	record, err := DecodeWorkflowRecord(body)
 	if err != nil {
-		return "", false
+		return nil, false
 	}
-	return record.State, true
+	return &record, true
 }
 
-// dependencyDecision is what a declared dependency requires from the writer. An
-// empty state means the dependency is satisfied and the walk may proceed.
 type dependencyDecision struct {
 	state  string
-	attrs  WorkflowAttrs
+	attrs  Suspension
 	reason string
 }
 
-// evaluateDependency decides the workflow state for a declared dependency. The
-// dependency's terminal decides: its wake state lets the walk proceed, an
-// abandoned one asks for a decision, a failed one fails the run, and an
-// unrecorded or non-terminal one parks the run without inferring anything.
+// evaluateDependency decides the suspension state for a declared dependency.
 func evaluateDependency(planning planningRecord, dependsOn, wakeWhen string, now func() time.Time) (dependencyDecision, error) {
 	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
 	if err != nil {
@@ -493,37 +792,43 @@ func evaluateDependency(planning planningRecord, dependsOn, wakeWhen string, now
 	if dependsOn == "" {
 		return dependencyDecision{}, nil
 	}
-	attrs := WorkflowAttrs{DependsOn: dependsOn, WakeWhen: wakeWhen}
-	state, recorded := dependencyWorkflowState(planning, dependsOn)
-	switch {
-	case recorded && state == wakeWhen:
-		return dependencyDecision{}, nil
-	case recorded && state == WorkflowAbandoned:
-		attrs.Question = fmt.Sprintf("The dependency %s was abandoned; continue, revise, or abandon?", dependsOn)
-		attrs.Finding = fmt.Sprintf("dependency %s was abandoned and cannot satisfy the wait for %s", dependsOn, wakeWhen)
-		return dependencyDecision{state: WorkflowNeedsHuman, attrs: attrs, reason: attrs.Finding}, nil
-	case recorded && state == WorkflowFailed:
-		attrs.LastError = fmt.Sprintf("dependency %s failed", dependsOn)
-		return dependencyDecision{state: WorkflowFailed, attrs: attrs, reason: attrs.LastError}, nil
-	case recorded && state == WorkflowCompleted:
-		attrs.Question = fmt.Sprintf("The dependency %s completed but the wait requires %s; continue, revise, or abandon?", dependsOn, wakeWhen)
-		attrs.Finding = fmt.Sprintf("dependency %s completed but the wait requires %s", dependsOn, wakeWhen)
-		return dependencyDecision{state: WorkflowNeedsHuman, attrs: attrs, reason: attrs.Finding}, nil
-	default:
-		if now == nil {
-			now = time.Now
-		}
-		attrs.ParkedAt = now().UTC().Format(time.RFC3339Nano)
-		attrs.Finding = fmt.Sprintf("waiting for dependency %s to reach %s", dependsOn, wakeWhen)
-		return dependencyDecision{state: WorkflowWaitingForDependency, attrs: attrs, reason: attrs.Finding}, nil
+	if now == nil {
+		now = time.Now
 	}
+	since := now().UTC().Format(time.RFC3339Nano)
+	record, found := dependencyRecord(planning, dependsOn)
+	if found && record.Status == StatusTerminal && record.Terminal != nil {
+		if wakeWhen == WakeWhenTerminal || record.Terminal.Outcome == wakeWhen {
+			return dependencyDecision{}, nil
+		}
+		return dependencyDecision{
+			state: StatusSuspended,
+			attrs: Suspension{
+				Reason: ReasonDecision, Since: since,
+				Finding: fmt.Sprintf("dependency %s closed with outcome %s, not %s", dependsOn, record.Terminal.Outcome, wakeWhen),
+				Dependency: &DependencySuspension{
+					DependsOn: dependsOn, WakeWhen: wakeWhen,
+				},
+			},
+			reason: fmt.Sprintf("dependency %s closed with outcome %s", dependsOn, record.Terminal.Outcome),
+		}, nil
+	}
+	return dependencyDecision{
+		state: StatusSuspended,
+		attrs: Suspension{
+			Reason: ReasonDependency, Since: since,
+			Finding: fmt.Sprintf("waiting for dependency %s to reach %s", dependsOn, wakeWhen),
+			Dependency: &DependencySuspension{
+				DependsOn: dependsOn, WakeWhen: wakeWhen,
+			},
+		},
+		reason: fmt.Sprintf("waiting for dependency %s to reach %s", dependsOn, wakeWhen),
+	}, nil
 }
 
 // holdForDependency records a declared dependency wait and parks the run. The
-// journal row is not a visit: replay ignores it, so a resume after the
-// dependency completes starts where the run left off and the wait spends none
-// of the state's budget. It returns held=false when the dependency is satisfied.
-func holdForDependency(planning planningRecord, options Options, journal *Journal, runDir string, now func() time.Time) (string, bool, error) {
+// journal row is not a visit: replay ignores it.
+func holdForDependency(planning planningRecord, options Options, document *machine.Machine, journal *Journal, runDir, current string, now func() time.Time) (string, bool, error) {
 	decision, err := evaluateDependency(planning, options.DependsOn, options.WakeWhen, now)
 	if err != nil {
 		return "", false, err
@@ -537,9 +842,17 @@ func holdForDependency(planning planningRecord, options Options, journal *Journa
 	}); err != nil {
 		return "", false, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
-	recordWorkflow(planning, "", "", decision.state, decision.attrs, now)
+	kind := "work"
+	if current != "" {
+		if derived, kindErr := document.StateKind(current); kindErr == nil {
+			kind = derived
+		}
+	}
+	recordWorkflow(planning, "", "", WorkflowRecord{
+		State: current, StateKind: kind, Status: StatusSuspended, Suspension: &decision.attrs,
+	}, now)
 	if leaf, _, leafErr := resolveLeaf(planning, runDir, ""); leafErr == nil && leaf != "" {
-		markSuspended(planning, leaf)
+		markSuspended(planning, leaf, registryBucket(decision.attrs.Reason))
 	}
 	return decision.reason, true, nil
 }

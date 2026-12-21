@@ -212,7 +212,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 			fmt.Fprintf(os.Stderr, "hartebeest: registry link: %v\n", err)
 		}
 		defer func() {
-			if err := registrylink.ClearLive(options.RegistryRoot, options.RegistryLeaf); err != nil {
+			if err := registrylink.Clear(options.RegistryRoot, options.RegistryLeaf); err != nil {
 				fmt.Fprintf(os.Stderr, "hartebeest: registry link: %v\n", err)
 			}
 		}()
@@ -813,7 +813,7 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("- R3: entry is the machine's start state, every state in steps is declared by the machine, and every state in steps is reachable from entry through the edges you acknowledge. The route is the SUBGRAPH this change traverses, not the whole reachable graph: a branch the change does not take is simply left out, and its absence is the statement that this plan does not carry it.\n")
 	builder.WriteString("- R4: each state's agent is admitted by that state, is defined by the configuration, is not the special planner agent, and each objective is non-empty.\n")
 	builder.WriteString("- R5: every edge you write is \"<from>-><to>\", is a machine edge, and both ends have a step; an edge named twice is refused. Edges you do not write are not carried.\n")
-	builder.WriteString("- R6: terminal names machine terminal states, and at least one is reachable from entry.\n")
+	builder.WriteString("- R6: terminal names states in the machine's terminalStates list, and at least one is reachable from entry. A terminal route ends at a declared terminal; holding states are steps, never terminals.\n")
 	fmt.Fprintf(&builder, "- R7: the runtime allows at most %d visit(s) of any one state.\n", document.MaxVisits)
 	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
 	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n")

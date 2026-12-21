@@ -18,7 +18,7 @@ import (
 // The fixture machine branches on a verdict: a plan can be approved, sent back
 // for revision, or abandoned. A route over it is a graph, not a walk.
 const machineDocument = `{
-  "version": 1,
+  "version": 2,
   "id": "fixture",
   "start": "triage",
   "states": {
@@ -35,7 +35,7 @@ const machineDocument = `{
     "build": {"agents": ["implementer"], "next": ["done"], "exit": ["change.checkpointed"]},
     "done":  {"agents": ["router"], "next": [], "exit": ["delivered"]}
   },
-  "terminal": ["done"],
+  "terminalStates": ["done"],
   "maxVisits": 3
 }`
 
@@ -48,7 +48,7 @@ func fixture(t *testing.T) (*machine.Machine, string) {
 	body := `{
   "version": 2,
   "prompt": "Resolve issue #1",
-  "machine": {"id": "fixture", "version": 1, "sha256": "` + m.Digest + `"},
+  "machine": {"id": "fixture", "version": 2, "sha256": "` + m.Digest + `"},
   "entry": "triage",
   "steps": {
     "triage": {"agent": "router", "objective": "Confirm the issue"},
@@ -101,7 +101,7 @@ func TestParseRefusalArms(t *testing.T) {
 			return strings.Replace(s, m.Digest, strings.Repeat("0", 64), 1)
 		}, "R2"},
 		{"no steps", func(s string) string {
-			return `{"version":2,"prompt":"Resolve issue #1","machine":{"id":"fixture","version":1,"sha256":"` +
+			return `{"version":2,"prompt":"Resolve issue #1","machine":{"id":"fixture","version":2,"sha256":"` +
 				m.Digest + `"},"entry":"triage","steps":{},"edges":[],"rationale":"x"}`
 		}, "R3"},
 		{"wrong entry", func(s string) string { return strings.Replace(s, `"entry": "triage"`, `"entry": "plan"`, 1) }, "R3"},
@@ -172,7 +172,7 @@ func TestParseRefusesASubgraphThatCannotEnd(t *testing.T) {
 	m, _ := fixture(t)
 	doc := `{
   "version": 2, "prompt": "Resolve issue #1",
-  "machine": {"id": "fixture", "version": 1, "sha256": "` + m.Digest + `"},
+  "machine": {"id": "fixture", "version": 2, "sha256": "` + m.Digest + `"},
   "entry": "triage",
   "steps": {
     "triage": {"agent": "router", "objective": "x"},
@@ -189,7 +189,7 @@ func TestParseRefusesASubgraphThatCannotEnd(t *testing.T) {
 	// shape now: the plan carries one class of change and says so by its shape.
 	ok := `{
   "version": 2, "prompt": "Resolve issue #1",
-  "machine": {"id": "fixture", "version": 1, "sha256": "` + m.Digest + `"},
+  "machine": {"id": "fixture", "version": 2, "sha256": "` + m.Digest + `"},
   "entry": "triage",
   "steps": {
     "triage": {"agent": "router", "objective": "x"},
@@ -219,13 +219,13 @@ func TestParseRefusesMoreThanSixtyFourStates(t *testing.T) {
 		states = append(states, fmt.Sprintf(`%q: {"agents": ["router"], "next": %s, "exit": ["e"]}`, name, next))
 		steps = append(steps, fmt.Sprintf(`%q: {"agent": "router", "objective": "x"}`, name))
 	}
-	machineBody := `{"version":1,"id":"wide","start":"s00","states":{` + strings.Join(states, ",") +
-		`},"terminal":["s` + fmt.Sprintf("%02d", limit-1) + `"],"maxVisits":1}`
+	machineBody := `{"version":2,"id":"wide","start":"s00","states":{` + strings.Join(states, ",") +
+		`},"terminalStates":["s` + fmt.Sprintf("%02d", limit-1) + `"],"maxVisits":1}`
 	m, err := machine.Parse([]byte(machineBody))
 	if err != nil {
 		t.Fatalf("machine fixture: %v", err)
 	}
-	body := `{"version":2,"prompt":"p","machine":{"id":"wide","version":1,"sha256":"` + m.Digest +
+	body := `{"version":2,"prompt":"p","machine":{"id":"wide","version":2,"sha256":"` + m.Digest +
 		`"},"entry":"s00","steps":{` + strings.Join(steps, ",") + `},"edges":[` + strings.Join(edges, ",") + `],"rationale":"x"}`
 	_, err = Parse([]byte(body), m, Options{})
 	if !errors.Is(err, ErrRoute) || !strings.Contains(err.Error(), "R9") {

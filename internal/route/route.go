@@ -328,7 +328,7 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 	// names must be a terminal of the machine.
 	for _, name := range r.Terminal {
 		if !m.IsTerminal(name) {
-			return refuse("R6: terminal %q is not a terminal state of the machine (%s)", name, render(m.Terminal))
+			return refuse("R6: terminal %q is not a terminal state of the machine (%s)", name, render(m.TerminalStates))
 		}
 	}
 	if err := r.validateNodeLeases(m, options.Leases); err != nil {

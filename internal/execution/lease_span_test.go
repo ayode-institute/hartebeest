@@ -32,7 +32,7 @@ func TestResumeInsideASpanAcquiresTheLease(t *testing.T) {
 	client := &recordingLease{}
 	fixture := newFixtureWithSpans(t, []string{
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, []map[string]any{{
 		"fromNode": "selected", "throughNode": "implemented", "leases": []string{"build:global"},
 	}})
@@ -100,7 +100,7 @@ func TestSpanExitReleasesTheLeaseBeforeAnUnleasedStep(t *testing.T) {
 	fixture := newFixtureWithSpans(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, []map[string]any{{
 		"fromNode": "selected", "throughNode": "implemented", "leases": []string{"build:global"},
 	}})
@@ -117,7 +117,7 @@ func TestSpanExitReleasesTheLeaseBeforeAnUnleasedStep(t *testing.T) {
 	if len(acquires) != 1 || len(releases) != 1 {
 		t.Fatalf("acquires/releases = %d/%d, want one of each", len(acquires), len(releases))
 	}
-	if got := readyLeaseID(t, outcome.RunDir, "delivered-1"); got != "" {
+	if got := readyLeaseID(t, outcome.RunDir, "closed-1"); got != "" {
 		t.Fatalf("the unleased step was launched with lease %q", got)
 	}
 	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
@@ -222,9 +222,9 @@ func TestFailedReleaseIsJournaled(t *testing.T) {
 	fixture := newFixtureWithSpans(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, []map[string]any{{
-		"atNode": "delivered", "leases": []string{"build:global"},
+		"atNode": "closed", "leases": []string{"build:global"},
 	}})
 	client := &failingReleaseLease{recordingLease: &recordingLease{}}
 	options := fixture.options(fixture.planning)

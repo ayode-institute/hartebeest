@@ -115,18 +115,18 @@ func TestStateReaderSkipsSassabyMetadataTrailer(t *testing.T) {
 // A completion row names the edge the journal recorded; a terminal completion
 // names the terminal and sets terminal; a stop writes from == to.
 func TestStateRowsFromJournalReconstructEveryTransition(t *testing.T) {
-	document, err := machine.Parse([]byte(`{"version":1,"id":"m","start":"selected",
+	document, err := machine.Parse([]byte(`{"version":2,"id":"m","start":"selected",
       "states":{
         "selected":{"agents":["r"],"next":["delivered"],"exit":["e"]},
         "delivered":{"agents":["r"],"next":[],"exit":["f"]}},
-      "terminal":["delivered"],"maxVisits":1}`))
+      "terminalStates":["delivered"],"maxVisits":1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	entries := []Entry{
 		{Outcome: "completed", StepID: "selected-1", State: "selected", Agent: "router", Evidence: []EvidenceRecord{{Name: "e", Artifact: "/run/e.json"}}},
 		{Outcome: "routed", FromState: "selected", ToState: "delivered", Reason: `work.selected.outcome equals "selected"`},
-		{Outcome: "completed", StepID: "delivered-1", State: "delivered", Agent: "router"},
+		{Outcome: "completed", StepID: "closed-1", State: "delivered", Agent: "router"},
 	}
 	rows := stateRowsFromJournal(entries, document)
 	if len(rows) != 2 {
@@ -159,18 +159,18 @@ func TestReconcileStateFillsMissingRowsIdempotently(t *testing.T) {
 	runDir := t.TempDir()
 	planning := planningRecord{Version: 1, RunID: "run-1", RegistryRoot: registryRoot}
 	leaf := writeLeafRecord(t, runDir, registryRoot, "project", 1)
-	document, err := machine.Parse([]byte(`{"version":1,"id":"m","start":"selected",
+	document, err := machine.Parse([]byte(`{"version":2,"id":"m","start":"selected",
       "states":{
         "selected":{"agents":["r"],"next":["delivered"],"exit":["e"]},
         "delivered":{"agents":["r"],"next":[],"exit":["f"]}},
-      "terminal":["delivered"],"maxVisits":1}`))
+      "terminalStates":["delivered"],"maxVisits":1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	entries := []Entry{
 		{Outcome: "completed", StepID: "selected-1", State: "selected", Agent: "router", At: "2026-12-08T03:00:00Z"},
 		{Outcome: "routed", FromState: "selected", ToState: "delivered", Reason: "unconditional", At: "2026-12-08T03:00:00Z"},
-		{Outcome: "completed", StepID: "delivered-1", State: "delivered", Agent: "router", At: "2026-12-08T04:00:00Z"},
+		{Outcome: "completed", StepID: "closed-1", State: "delivered", Agent: "router", At: "2026-12-08T04:00:00Z"},
 	}
 	now := func() time.Time { return time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC) }
 	reconcileState(planning, runDir, entries, document, now)
@@ -186,7 +186,7 @@ func TestReconcileStateFillsMissingRowsIdempotently(t *testing.T) {
 		t.Fatalf("rows = %+v", rows)
 	}
 	latest, err := latestStateRow(leaf)
-	if err != nil || latest == nil || latest.Step != "delivered-1" {
+	if err != nil || latest == nil || latest.Step != "closed-1" {
 		t.Fatalf("latest = %+v %v", latest, err)
 	}
 }

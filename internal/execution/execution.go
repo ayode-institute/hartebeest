@@ -99,18 +99,17 @@ type Options struct {
 	// takes DefaultLeasePendingTimeout; a negative value disables the deadline.
 	LeasePendingTimeout time.Duration
 
-	// AbandonedBy, AbandonReason and DecidedAt are the operator's authorized
-	// decision for a route that reaches the negative terminal. Without them the
-	// writer records needs-human instead of claiming an abandonment no one
-	// authorized.
-	AbandonedBy   string
-	AbandonReason string
-	DecidedAt     string
+	// DecisionPath is the authorised decision record that resumes a suspended
+	// route or supplies a non-delivery completion. It is read once, validated,
+	// copied into the route state, and logged in the journal.
+	DecisionPath string
+	// Decision is the decoded decision record, populated by Run from DecisionPath.
+	Decision *DecisionRecord
 
 	// DependsOn names another issue or route this launch waits for, and WakeWhen
-	// is the terminal state that wakes it (completed by default). When the
-	// dependency has not reached it, the writer records waiting-for-dependency
-	// with the recorded attributes and parks the run instead of starting a step.
+	// is the terminal condition that wakes it: "terminal" (default) or a
+	// completion outcome. When the dependency has not reached it, the writer
+	// records a dependency suspension and parks the run.
 	DependsOn string
 	WakeWhen  string
 
@@ -238,8 +237,13 @@ type walk struct {
 	history  []router.Evidence
 	upstream []EvidenceRecord
 	handoff  *Handoff
-	visits   map[string]int
-	attempts map[string]int
+	// decision is the most recent authorised disposition a completed holding
+	// state recorded. It travels with the walk so a later terminal can close on
+	// it without a second --decision-file.
+	decision  *DecisionRecord
+	lastState string
+	visits    map[string]int
+	attempts  map[string]int
 	// visited is the states the walk actually entered, in order. It is what a
 	// resumed run replays into its lease-span schedule: the ledger knows the
 	// transitions, so it can tell whether a span was open at the stop and
@@ -299,6 +303,11 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 		case "steer":
 			// An intervention is recorded so a later investigation can see it; it
 			// moves neither the walk nor the visit counters.
+			continue
+		case "decision":
+			// The operator's authorised decision is logged for the record. It
+			// moves neither the walk nor the visit counters; the step it resumes
+			// re-enters at its own state.
 			continue
 		case "progress":
 			// A checkpoint records what an attempt had produced, not that it
@@ -396,6 +405,12 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 		position.visits[entry.State]++
 		position.upstream = entry.Evidence
 		position.handoff = entry.Handoff
+		position.lastState = entry.State
+		if m.IsHolding(entry.State) {
+			if recorded := decisionFromEvidence(entry.Evidence); recorded != nil {
+				position.decision = recorded
+			}
+		}
 		for _, record := range entry.Evidence {
 			position.history = append(position.history, router.Evidence{Name: record.Name, Path: record.Artifact})
 		}
@@ -447,6 +462,38 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	planning, err := loadPlanning(runDir)
 	if err != nil {
 		return nil, err
+	}
+	// The authorised decision is read once, validated, and copied into the
+	// route state. The journal records that it was accepted; the terminal agent
+	// and the writer read the copy, never the operator's source path.
+	if options.Decision == nil {
+		stored, storedErr := readDecisionRecord(decisionRecordPath(planning))
+		if storedErr != nil {
+			return nil, fmt.Errorf("%w: stored decision: %v", ErrExecution, storedErr)
+		}
+		options.Decision = stored
+	}
+	if strings.TrimSpace(options.DecisionPath) != "" {
+		decision, decisionErr := readDecisionRecord(options.DecisionPath)
+		if decisionErr != nil {
+			return nil, fmt.Errorf("%w: decision: %v", ErrExecution, decisionErr)
+		}
+		if decision == nil {
+			return nil, fmt.Errorf("%w: decision file %s is missing", ErrExecution, options.DecisionPath)
+		}
+		if decision.Route == "" {
+			decision.Route = planning.RunID
+		}
+		if decision.Issue == "" {
+			decision.Issue = planning.IssueRef
+		}
+		if decision.DecidedAt == "" {
+			decision.DecidedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+		if err := writeDecisionRecord(planning, *decision); err != nil {
+			return nil, fmt.Errorf("%w: decision record: %v", ErrExecution, err)
+		}
+		options.Decision = decision
 	}
 	// The plan freezes the tracker side effect. A route with an announcement
 	// never falls back to the process-wide hook.
@@ -504,6 +551,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	now := options.Now
 	if now == nil {
 		now = time.Now
+	}
+	if options.Decision != nil {
+		if entryErr := journal.Append(Entry{
+			RunID: planning.RunID, Outcome: "decision",
+			Decision: decisionLogSummary(options.Decision),
+			At:       now().UTC().Format(time.RFC3339Nano),
+		}); entryErr != nil {
+			return nil, fmt.Errorf("%w: log decision: %v", ErrExecution, entryErr)
+		}
 	}
 	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path(), Announcement: planning.Announcement}
 	store, err := resolveRunStorage(planning, runDir, options.StorageRoot)
@@ -563,7 +619,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// recorded as its own canonical state and journal outcome; it is not a stop
 	// and it spends none of the entry state's budget.
 	if options.DependsOn != "" {
-		reason, held, holdErr := holdForDependency(planning, options, journal, runDir, now)
+		reason, held, holdErr := holdForDependency(planning, options, machineDocument, journal, runDir, current, now)
 		if holdErr != nil {
 			return outcome, holdErr
 		}
@@ -571,7 +627,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			return outcome, fmt.Errorf("%w: %s", ErrExecution, reason)
 		}
 	}
-	workflowGate, workflowGateResult, workflowFinding := "", "", ""
 	for current != "" {
 		if ctx.Err() != nil {
 			return outcome, ctx.Err()
@@ -600,8 +655,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err := ensureDirectory(instanceDir); err != nil {
 			return outcome, err
 		}
-		recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
-			Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
+		kind, kindErr := machineDocument.StateKind(current)
+		if kindErr != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, kindErr)
+		}
+		recordWorkflow(planning, current, id, WorkflowRecord{
+			State: current, StateKind: kind, Status: StatusRunning,
 		}, now)
 		// Background is the material a phase reads once — the issue body and its
 		// thread — so only the entry state receives it; every other phase gets the
@@ -612,6 +671,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		priorArtifacts, priorDirectory := previousArtifacts(runDir, current, position.attempts[current]+1)
 		resume := resumeSection(current, priorArtifacts, priorDirectory)
+		if options.Decision != nil {
+			resume += decisionSection(options.Decision)
+		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
 			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
@@ -800,9 +862,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					pendingSince = now()
 				}
 				blockers := leaseBlockers(denied.Blockers)
-				recordWorkflow(planning, current, id, WorkflowWaitingForLease, WorkflowAttrs{
-					PendingLease: append([]string(nil), ensureKeys...), RetryCount: attempt,
-					HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
+				recordWorkflow(planning, current, id, WorkflowRecord{
+					State: current, StateKind: kind, Status: StatusSuspended,
+					Suspension: &Suspension{
+						Reason: ReasonLease, Since: pendingSince.UTC().Format(time.RFC3339Nano),
+						Lease: &LeaseSuspension{
+							Pending: append([]string(nil), ensureKeys...), RetryCount: attempt,
+							HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
+						},
+					},
 				}, now)
 				var deadline time.Time
 				if pendingTimeout > 0 {
@@ -842,9 +910,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
-			recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
-				Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
-				RetryCount: attempt,
+			recordWorkflow(planning, current, id, WorkflowRecord{
+				State: current, StateKind: kind, Status: StatusRunning,
 			}, now)
 			if spanMode {
 				schedule.held = ensureKeys
@@ -1078,6 +1145,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
+		// A refused question suspends the route at this state. The step does not
+		// advance: the operator's answer re-enters it. The evidence the agent
+		// produced is preserved beside the instance for the resume.
+		if suspension, ok := questionSuspension(instanceDir, options.Decision, now); ok {
+			return stopWithSuspension(outcome, journal, planning, now, current, step, position, id, instanceDir,
+				suspension, fmt.Errorf("question refused at state %s", current))
+		}
 		// This state's own evidence is part of the history the router reads.
 		for _, record := range records {
 			position.history = append(position.history, router.Evidence{Name: record.Name, Path: record.Artifact})
@@ -1095,10 +1169,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		decision := router.Decision{}
 		next := ""
 		convergenceReason := ""
+		var completion TerminalCompletion
 		if machineDocument.IsTerminal(current) {
 			if handoff != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 					fmt.Errorf("%w: terminal state %q leaves no handoff; there is no phase to address", ErrExecution, current))
+			}
+			decisionForClose := options.Decision
+			if decisionForClose == nil && machineDocument.IsHolding(position.lastState) {
+				decisionForClose = position.decision
+			}
+			if decisionForClose == nil && machineDocument.IsHolding(position.lastState) {
+				decisionForClose = decisionFromEvidence(position.upstream)
+			}
+			completion, err = terminalCompletion(records, decisionForClose, current)
+			if err != nil {
+				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 			}
 		} else {
 			decision, next, err = advance(machineDocument, position, current, position.history)
@@ -1123,11 +1209,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 			}
 		}
+		journalDecision := decisionSummary(records, journal.Entries())
+		if machineDocument.IsTerminal(current) {
+			journalDecision = terminalSummary(completion)
+		}
 		if err := journal.Append(Entry{
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			FromState: where.FromState, ToState: current, Outcome: "completed",
 			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
-			Decision:       decisionSummary(records, journal.Entries()),
+			Decision:       journalDecision,
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
@@ -1148,12 +1238,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if machineDocument.IsTerminal(current) {
 				// The walk is over. The address this visit launched with is the
 				// row's address; record the terminal row, then report the refusal.
+				summary := terminalSummary(completion)
 				appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
-					current, current, "", "state is terminal", records,
+					current, current, summary, summary, records,
 					now().Sub(instanceStarted).Milliseconds(), true, now)
-				markTerminal(planning, leaf, current, records)
-				workflowState, attrs := terminalWorkflow(current, options)
-				recordWorkflow(planning, current, id, workflowState, attrs, now)
+				markTerminal(planning, leaf, completion)
+				recordWorkflow(planning, current, id, WorkflowRecord{
+					State: current, StateKind: machine.StateKindTerminal,
+					Status: StatusTerminal, Terminal: &completion,
+				}, now)
 				return outcome, resolveErr
 			}
 			// The completion is journaled and the walk has already advanced. The
@@ -1172,37 +1265,35 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		position.attempts[current]++
 		position.upstream = records
 		position.handoff = handoff
+		position.lastState = current
+		if machineDocument.IsHolding(current) {
+			if recorded := decisionFromEvidence(records); recorded != nil {
+				position.decision = recorded
+			}
+		}
 		outcome.Steps = append(outcome.Steps, StepResult{
 			StepID: id, State: current, Agent: step.Agent, From: where.FromState, To: next,
 			Status: "completed", Evidence: records, InstanceRunDir: instanceDir,
 		})
-		if gate, result, finding := gateFromEvidence(records); result != "" {
-			if result == "passed" {
-				workflowGate, workflowGateResult, workflowFinding = "", "", ""
-			} else {
-				workflowGate, workflowGateResult, workflowFinding = gate, result, finding
-			}
-			recordWorkflow(planning, current, id, WorkflowActive, WorkflowAttrs{
-				Gate: workflowGate, GateResult: workflowGateResult, Finding: workflowFinding,
-			}, now)
-		}
 		if machineDocument.IsTerminal(current) {
 			// The journal holds the completion; @state now records the terminal
 			// row, whose `to` names the terminal the walk ended in.
+			summary := terminalSummary(completion)
 			appendCompletedState(planning, leaf, issueRef, id, step.Agent, instance,
-				current, current, "", "state is terminal", records,
+				current, current, summary, summary, records,
 				now().Sub(instanceStarted).Milliseconds(), true, now)
-			// The route ended: its terminal decides whether the issue is a
-			// completion awaiting acknowledgement or stays in the attention index.
-			markTerminal(planning, leaf, current, records)
+			// The route ended: its completion outcome decides the index.
+			markTerminal(planning, leaf, completion)
 			store.recordStep(id, records)
 			store.writeVerdict(Verdict{
 				Run: planning.RunID, Issue: issueRef, Terminal: true,
 				State: current, Step: id, Agent: step.Agent,
-				Outcome: "completed", Evidence: evidencePaths(records),
+				Outcome: completion.Outcome, Evidence: evidencePaths(records),
 			})
-			workflowState, attrs := terminalWorkflow(current, options)
-			recordWorkflow(planning, current, id, workflowState, attrs, now)
+			recordWorkflow(planning, current, id, WorkflowRecord{
+				State: current, StateKind: machine.StateKindTerminal,
+				Status: StatusTerminal, Terminal: &completion,
+			}, now)
 			outcome.Terminal = current
 			current = ""
 			break
@@ -1264,10 +1355,27 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if len(reason) > 4096 {
 		reason = reason[:4096]
 	}
+	suspension := suspensionForStop(reason, classifyFailure(cause), instanceDir)
+	return stopWithSuspension(outcome, journal, planning, now, state, step, position, id, instanceDir, suspension, cause)
+}
+
+// stopWithSuspension journals one suspension with a caller-supplied reason. A
+// question refusal uses this path to remain at the current state instead of
+// advancing the route.
+func stopWithSuspension(outcome *Outcome, journal *Journal, planning planningRecord, now func() time.Time, state string, step route.Step, position *walk, id, instanceDir string, suspension Suspension, cause error) (*Outcome, error) {
+	reason := cause.Error()
+	if len(reason) > 4096 {
+		reason = reason[:4096]
+	}
+	if suspension.Since == "" {
+		suspension.Since = now().UTC().Format(time.RFC3339Nano)
+	}
+	summary := suspensionSummary(suspension)
 	where := entryOf(state, step, position, id, instanceDir)
 	where.RunID = planning.RunID
 	where.Outcome = "stopped"
-	where.Reason = reason
+	where.Reason = summary
+	where.Decision = reason
 	where.Failure = classifyFailure(cause)
 	where.At = now().UTC().Format(time.RFC3339Nano)
 	if errors.Is(cause, errSteerUnanswered) {
@@ -1276,8 +1384,10 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if err := journal.Append(where); err != nil {
 		return outcome, fmt.Errorf("%w: %v (original: %v)", ErrExecution, err, cause)
 	}
-	workflowState, workflowAttrs := workflowForStop(reason, where.Failure)
-	recordWorkflow(planning, where.State, where.StepID, workflowState, workflowAttrs, now)
+	recordWorkflow(planning, where.State, where.StepID, WorkflowRecord{
+		State: where.State, StateKind: stateKindOf(planning, where.State),
+		Status: StatusSuspended, Suspension: &suspension,
+	}, now)
 	// The journal is committed; @state and the evidence mirror follow it and
 	// cannot fail the stop. The stopped row belongs to the leaf the run actually
 	// used. That may be the planning fallback rather than a recorded selection: a
@@ -1292,7 +1402,7 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	// operator resumes it, forgives the stop, repins the run or lets the route
 	// end. The index is enumeration; the stopped @state row is the fact.
 	if leafErr == nil && leaf != "" {
-		markSuspended(planning, leaf)
+		markSuspended(planning, leaf, registryBucket(suspension.Reason))
 	}
 	if outcome.storage.enabled() {
 		verdict := Verdict{

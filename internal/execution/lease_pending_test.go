@@ -89,7 +89,7 @@ func blockedFixture(t *testing.T, client lease.Client, retry, timeout time.Durat
 	fixture := newFixtureWithLocks(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, map[string][]string{"implemented": {"build:global"}})
 	runDir := filepath.Dir(fixture.planning)
 	planning, err := loadPlanning(runDir)
@@ -147,9 +147,11 @@ func TestAHeldLeaseIsRecordedAndRetriedWithoutStopping(t *testing.T) {
 		if err != nil || workflow == nil {
 			t.Fatalf("workflow pending: %+v %v", workflow, err)
 		}
-		if workflow.State != WorkflowWaitingForLease || workflow.RetryCount != 1 ||
-			len(workflow.PendingLease) != 1 || workflow.PendingLease[0] != "build:global" ||
-			!strings.Contains(workflow.HeldBy, "other/project#9") || workflow.ExpiresAt == "" {
+		if workflow.Status != StatusSuspended || workflow.Suspension == nil ||
+			workflow.Suspension.Reason != ReasonLease || workflow.Suspension.Lease == nil ||
+			workflow.Suspension.Lease.RetryCount != 1 ||
+			len(workflow.Suspension.Lease.Pending) != 1 || workflow.Suspension.Lease.Pending[0] != "build:global" ||
+			!strings.Contains(workflow.Suspension.Lease.HeldBy, "other/project#9") || workflow.Suspension.Lease.ExpiresAt == "" {
 			t.Fatalf("workflow wait = %+v", workflow)
 		}
 	}
@@ -290,11 +292,12 @@ func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
 		t.Fatalf("state = %q, want none after the stop", record.State)
 	}
 	workflow, workflowErr := readWorkflowRecord(planning)
-	if workflowErr != nil || workflow == nil || workflow.State != WorkflowFailed {
-		t.Fatalf("workflow = %+v %v, want failed", workflow, workflowErr)
+	if workflowErr != nil || workflow == nil || workflow.Status != StatusSuspended ||
+		workflow.Suspension == nil || workflow.Suspension.Reason != ReasonLease {
+		t.Fatalf("workflow = %+v %v, want a lease suspension", workflow, workflowErr)
 	}
-	if !strings.Contains(workflow.LastError, "deadline expired") {
-		t.Fatalf("workflow lastError = %q", workflow.LastError)
+	if !strings.Contains(workflow.Suspension.Finding, "deadline expired") {
+		t.Fatalf("workflow finding = %q", workflow.Suspension.Finding)
 	}
 	if got := client.attempts(); got < 2 {
 		t.Fatalf("acquisitions = %d, want at least two attempts", got)
@@ -321,8 +324,10 @@ func TestLeasePendingCancellationStopsWithTheBlocker(t *testing.T) {
 		}
 	}
 	workflow, workflowErr := readWorkflowRecord(planning)
-	if workflowErr != nil || workflow == nil || workflow.State != WorkflowNeedsHuman || workflow.Question == "" {
-		t.Fatalf("workflow = %+v %v, want needs-human with a question", workflow, workflowErr)
+	if workflowErr != nil || workflow == nil || workflow.Status != StatusSuspended ||
+		workflow.Suspension == nil || workflow.Suspension.Reason != ReasonLease ||
+		!strings.Contains(workflow.Suspension.Finding, "canceled") {
+		t.Fatalf("workflow = %+v %v, want a cancelled lease suspension", workflow, workflowErr)
 	}
 }
 

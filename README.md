@@ -274,7 +274,7 @@ is persisted in `<run>/registry-leaf.json`.
 | `issue`, `run`, `host` | canonical issue, Hartebeest run, and host |
 | `step`, `agent`, `instance`, `agentRun` | the visit and the Klipspringer instance that served it |
 | `from`, `to` | the route states the transition left and reached |
-| `outcome` | `completed` or `stopped`. A route that ends at a negative terminal records a `completed` row whose `to` names that terminal and whose `terminal` is true. |
+| `outcome` | `completed` or `stopped`. A route that ends at a declared terminal records a `completed` row whose `to` names that terminal and whose `terminal` is true. |
 | `decision`, `reason`, `durationMs` | the evidence value that selected the edge, why, and how long the visit took |
 | `evidence` | artifact paths the step produced |
 | `terminal` | true on the row that ends the route |
@@ -344,54 +344,76 @@ the stop as a bypassed release.
 
 ### `state/workflow.json`
 
-The writer also publishes the canonical workflow state beside the lease
-snapshot. This is separate from the route machine and from the liveness verdict:
+The writer also publishes the version-2 workflow snapshot beside the lease
+snapshot. It is separate from the route machine and from the liveness verdict.
+The machine declares `terminalStates` and `holdingStates`; the snapshot records
+the current state, its kind, and whether execution is running, suspended or
+terminal.
 
-| State | Meaning |
+```json
+{
+  "v": 2,
+  "state": "disposition",
+  "stateKind": "holding",
+  "status": "suspended",
+  "suspension": {
+    "reason": "decision",
+    "since": "2026-12-21T10:00:00Z",
+    "question": "...",
+    "finding": "...",
+    "decisionRef": "/run/state/decision.json"
+  }
+}
+```
+
+| Field | Meaning |
 |---|---|
-| `queued` | accepted by a writer; Hartebeest never writes this state itself |
-| `active` | executing, including fixing a failed gate |
-| `waiting-for-lease` | waiting on a named Kudu lease held elsewhere |
-| `waiting-for-dependency` | parked until another issue or route reaches a declared terminal state |
-| `needs-human` | parked for an authorized decision |
-| `failed` | the runner/environment could not proceed; resumable after repair |
-| `completed` | positive terminal |
-| `abandoned` | negative terminal with an authorized decision |
+| `state` | the declared machine state the route is in |
+| `stateKind` | `work`, `holding` or `terminal` |
+| `status` | `running`, `suspended` or `terminal` |
+| `suspension` | present only while suspended: `reason`, `since`, `question`, `finding`, `decisionRef`, and optional `lease`/`dependency` attributes |
+| `terminal` | present only when terminal: `outcome`, `delivered`, and `authorizedBy`/`reason`/`decidedAt` for authorised non-delivery |
 
-Attributes such as `phase`, `gate`, `gateResult`, `lastError`, `retryCount`,
-`pendingLease`, `heldBy`, `expiresAt`, `dependsOn`, `wakeWhen`, `parkedAt`,
-`question`, `finding`, `abandonedBy`, `abandonReason` and `decidedAt` travel
-with the state; they are never states themselves. A gate failure is
-`gateResult=failed` on `active` or `needs-human`, never `gate-failed`.
+`needs-human`, `failed`, `waiting-for-lease` and `waiting-for-dependency` are
+not states. They are suspension reasons: `question`, `decision`, `failure`,
+`lease` and `dependency`. A route suspended at a work state is `suspended`; a
+route in a declared holding state is both `holding` and, when halted, `suspended`.
 
-A lease denial records `waiting-for-lease` with the pending keys, holder, expiry
-and retry count. A deadline expiry records `failed` with `lastError`; a
-decision-required stop records `needs-human` with a question. A launch declared
-with `--depends-on REF` checks that dependency's workflow record before the
-first visit: it proceeds when the dependency has reached `--wake-when`
-(`completed` by default), records `needs-human` when the dependency was
-abandoned or completed short of the declared wake state, records `failed` when
-the dependency failed, and otherwise records `waiting-for-dependency` with
-`dependsOn`, `wakeWhen` and `parkedAt` and parks the run. The wait is journaled
-as `dependency-wait`, which replay ignores: it is not a visit and spends none of
-the entry state's budget. A dependency with no recorded workflow state is
-unrecorded, never assumed.
+The only terminal state is the machine's declared terminal (this repository uses
+`closed`). A route becomes terminal only when `delivered` is true or a
+non-delivery `outcome` is backed by an authorised `human:`/`policy:` decision.
+The terminal state's agent persists `route.closed` with `outcome` and
+`delivered`; the writer refuses a completion that has neither delivery nor
+authority. There is no `completed`, `abandoned` or `needs-human` workflow state.
 
-The negative terminal is written as `abandoned` only when `--abandoned-by` and
-`--abandon-reason` name an authorized `human:` or `policy:` actor and carry a
-`decidedAt`; otherwise the writer records `needs-human` and asks for the
-decision. Readers map the legacy `pending`, `starting`, `running`, `lease-pending`,
-`lease pending`, `done` and `cancelled` tokens, and refuse `gate-failed`,
-`suspended` and `blocked` by name; writers emit only the canonical values.
+A lease denial records a `lease` suspension with the pending keys, holder,
+expiry and retry count. A deadline expiry records a `lease` suspension with the
+blocking reason. A decision-required stop records a `decision` or `question`
+suspension. A launch declared with `--depends-on REF` checks that dependency's
+workflow record before the first visit: it proceeds when the dependency reaches
+`--wake-when` (`terminal` by default, or a completion outcome), records a
+`dependency` suspension while it waits, and records a `decision` suspension when
+the dependency closed short of the declared wake condition. The wait is
+journaled as `dependency-wait`, which replay ignores: it is not a visit and
+spends none of the entry state's budget. A dependency with no recorded workflow
+state is unrecorded, never assumed.
+
+`--decision-file` supplies the authorised decision record. It is validated,
+copied to `<state>/decision.json`, and logged in the journal before the route
+resumes. A question answer, a revision, a repair, or a non-delivery disposition
+all travel through that record; the terminal agent records the outcome and the
+writer checks it against the decision.
 
 ## The state machine
 
-A **machine** is the documented edge set: each state names the agents admitted to
-it, the states it may move to, and the evidence a step there must produce. A state
-with no exit evidence is refused (an ungated transition), one that cannot reach a
+A **machine** is version 2. It declares `terminalStates` and `holdingStates`; a
+state not named in either is a work state. No state name is special. A state with
+no exit evidence is refused (an ungated transition), one that cannot reach a
 terminal state is refused (a dead end), and one nothing reaches from `start` is
-refused (decoration). `maxVisits` bounds a loop, so a fix cycle is expressible
-without permitting an unbounded route.
+refused (decoration). `onExhausted` must name a holding state: a bound that is
+hit has not achieved the goal, so it escalates rather than closing. `maxVisits`
+bounds a loop, so a fix cycle is expressible without permitting an unbounded
+route.
 
 A **route** is one planned walk through that machine, produced by the
 configuration's special agent — the route planner. It is untrusted: strict

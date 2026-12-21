@@ -14,7 +14,7 @@ import (
 )
 
 const spanMachine = `{
-  "version": 1,
+  "version": 2,
   "id": "span-fixture",
   "start": "build",
   "states": {
@@ -22,7 +22,7 @@ const spanMachine = `{
     "test":  {"agents": ["tester"],  "next": ["merge"], "exit": ["verified"]},
     "merge": {"agents": ["merger"],  "next": [], "exit": ["merged"]}
   },
-  "terminal": ["merge"],
+  "terminalStates": ["merge"],
   "maxVisits": 3
 }`
 

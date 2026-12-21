@@ -96,7 +96,7 @@ func TestALockedStepOpensTheFleetLeaseStore(t *testing.T) {
 	fixture := newFixtureWithLocks(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, map[string][]string{"implemented": {"build:global"}})
 
 	opened := ""
@@ -127,7 +127,7 @@ func TestALockedStepRunsUnderALeaseAndGivesItBack(t *testing.T) {
 	fixture := newFixtureWithLocks(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, map[string][]string{"implemented": {"build:global", "stack:development/api/blue"}})
 
 	client := &recordingLease{}

@@ -22,12 +22,13 @@ import (
 )
 
 const convergenceMachine = `{
-  "version": 1,
+  "version": 2,
   "id": "convergence-fixture",
   "start": "reviewed",
-  "terminal": ["archived"],
+  "terminalStates": ["closed"],
+  "holdingStates": ["disposition"],
   "maxVisits": 6,
-  "onExhausted": "archived",
+  "onExhausted": "disposition",
   "states": {
     "reviewed": {
       "agents": ["router"],
@@ -39,8 +40,8 @@ const convergenceMachine = `{
       "convergence": {"evidence": "feature-review.verdict", "findings": "findings", "id": "id", "after": 2, "route": "disposition"}
     },
     "fixing": {"agents": ["implementer"], "next": ["reviewed"], "exit": ["findings.addressed"]},
-    "disposition": {"agents": ["router"], "next": ["archived"], "exit": ["findings.disposed"]},
-    "archived": {"agents": ["router"], "next": [], "exit": ["work.archived"]}
+    "disposition": {"agents": ["router"], "next": ["closed"], "exit": ["findings.disposed"]},
+    "closed": {"agents": ["router"], "next": [], "exit": ["route.closed"], "evidence": {"route.closed": {"outcome": "string", "delivered": "boolean"}}}
   }
 }`
 
@@ -58,10 +59,10 @@ func convergenceRouteDocument(t *testing.T, path string) []byte {
 			"reviewed":    map[string]any{"agent": "router", "objective": "Review the work"},
 			"fixing":      map[string]any{"agent": "implementer", "objective": "Fix the findings"},
 			"disposition": map[string]any{"agent": "router", "objective": "Disposition the repeated finding"},
-			"archived":    map[string]any{"agent": "router", "objective": "Record the archive"},
+			"closed":      map[string]any{"agent": "router", "objective": "Record the completion"},
 		},
-		"edges":     []string{"reviewed->fixing", "reviewed->disposition", "fixing->reviewed", "disposition->archived"},
-		"terminal":  []string{"archived"},
+		"edges":     []string{"reviewed->fixing", "reviewed->disposition", "fixing->reviewed", "disposition->closed"},
+		"terminal":  []string{"closed"},
 		"rationale": "A repeated finding leaves the fixing loop for disposition.",
 	}
 	encoded, err := json.MarshalIndent(route, "", "  ")
@@ -117,7 +118,7 @@ func TestRunRoutesARepeatedReviewToDisposition(t *testing.T) {
 		evidenceReply("fixing-1", "findings.addressed", "fix-1.json"),
 		evidenceReply("reviewed-2", "feature-review.verdict", "verdict-2.json"),
 		evidenceReply("disposition-1", "findings.disposed", "disposed.json"),
-		evidenceReply("archived-1", "work.archived", "archive.json"),
+		evidenceReply("closed-1", "route.closed", "archive.json"),
 	}
 	var calls int
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -141,7 +142,7 @@ func TestRunRoutesARepeatedReviewToDisposition(t *testing.T) {
 		"verdict-2.json": `{"verdict":"request_changes","findings":[{"id":"F2"},{"id":"F5"}]}`,
 		"fix-1.json":     `{"status":"done"}`,
 		"disposed.json":  `{"outcome":"decided"}`,
-		"archive.json":   `{"recorded":true}`,
+		"archive.json":   `{"outcome":"delivered","delivered":true}`,
 	} {
 		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -155,7 +156,7 @@ func TestRunRoutesARepeatedReviewToDisposition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if outcome.Terminal != "archived" || outcome.Stopped != "" {
+	if outcome.Terminal != "closed" || outcome.Stopped != "" {
 		t.Fatalf("outcome terminal=%q stopped=%q", outcome.Terminal, outcome.Stopped)
 	}
 	journal, err := OpenJournalRead(filepath.Join(filepath.Dir(routePath), "journal.jsonl"))

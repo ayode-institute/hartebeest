@@ -118,10 +118,47 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d characters each, at most %d artifact references. It is a brief, not a transcript.\n",
 			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryChars, maxHandoffReads)
 	}
-	builder.WriteString("- If the question tool refuses (it has no answer), record the blocker in your evidence and end the step; do not re-ask. The route's disposition handles it.\n")
+	builder.WriteString("- If the question tool refuses (it has no answer), record the blocker in your evidence and end the step; do not re-ask. Hartebeest will suspend the route at this step and the answer will return here.\n")
 	builder.WriteString("- No prose, no code fence, no second object.\n")
 	builder.WriteString("- That JSON object must be your FINAL assistant message. Do not end the step on a tool call: after the last tool result, send the JSON as your next and final message.")
 	return []byte(builder.String())
+}
+
+// decisionSection states the authorised decision the operator supplied. The
+// agent records it; it cannot invent authority beyond it.
+func decisionSection(decision *DecisionRecord) string {
+	if decision == nil {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("\n## Authorised decision\n\n")
+	fmt.Fprintf(&builder, "Decision: %s\n", decision.Decision)
+	if decision.Question != "" {
+		fmt.Fprintf(&builder, "Question: %s\n", decision.Question)
+	}
+	if decision.Answer != "" {
+		fmt.Fprintf(&builder, "Answer: %s\n", decision.Answer)
+	}
+	if decision.Outcome != "" {
+		fmt.Fprintf(&builder, "Outcome: %s\n", decision.Outcome)
+	}
+	if decision.AuthorizedBy != "" {
+		fmt.Fprintf(&builder, "Authorised by: %s\n", decision.AuthorizedBy)
+	}
+	if decision.Reason != "" {
+		fmt.Fprintf(&builder, "Reason: %s\n", decision.Reason)
+	}
+	if decision.DecidedAt != "" {
+		fmt.Fprintf(&builder, "Decided at: %s\n", decision.DecidedAt)
+	}
+	if decision.SupersededBy != "" {
+		fmt.Fprintf(&builder, "Superseded by: %s\n", decision.SupersededBy)
+	}
+	if decision.IssueStatus != "" {
+		fmt.Fprintf(&builder, "Issue status: %s\n", decision.IssueStatus)
+	}
+	builder.WriteString("\nRecord this decision in your evidence exactly as supplied. Do not widen it.\n")
+	return builder.String()
 }
 
 // renderGates states each entry precondition of one edge and whether it holds
