@@ -129,11 +129,18 @@ func SteerReadyFile(ctx context.Context, options SteerOptions) (*SteerResult, er
 	}
 	// A live plan has no planning receipt yet: it is written when the plan ends,
 	// which is exactly the interval in which the steer is needed. Delivery is
-	// still valid; only the journal record is absent.
-	planning, planningErr := loadPlanning(directory)
-	record := planningErr == nil
-	if !record {
-		planning = planningRecord{}
+	// still valid; only the journal record is absent. A receipt that exists but
+	// cannot be read is a real fault, not an absent one.
+	var planning planningRecord
+	record := false
+	if _, statErr := os.Stat(filepath.Join(directory, "planning.json")); statErr == nil {
+		loaded, err := loadPlanning(directory)
+		if err != nil {
+			return nil, err
+		}
+		planning, record = loaded, true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("%w: planning receipt: %v", ErrExecution, statErr)
 	}
 	return deliverSteer(ctx, options, directory, live, planning, record)
 }
@@ -160,12 +167,9 @@ func steerTarget(options SteerOptions) (string, instance, planningRecord, error)
 // readyInstance reads one ready file and names the instance it records. A ready
 // file at the run root belongs to the planner's conventional planning step.
 func readyInstance(path, stepID string) (instance, error) {
-	body, err := os.ReadFile(path)
+	body, err := readBounded(path, 64<<10)
 	if err != nil {
 		return instance{}, fmt.Errorf("%w: ready file: %v", ErrExecution, err)
-	}
-	if len(body) > 64<<10 {
-		return instance{}, fmt.Errorf("%w: ready file is too large", ErrExecution)
 	}
 	var ready struct {
 		URL       string `json:"url"`

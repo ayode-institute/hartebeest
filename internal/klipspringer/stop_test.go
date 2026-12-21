@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -19,8 +20,9 @@ import (
 // Klipspringer run.
 func TestIsSupervisorAndStop(t *testing.T) {
 	script := `trap 'exit 0' INT; while :; do sleep 0.1; done`
+	envelope := filepath.Join(t.TempDir(), "launch.json")
 	command := exec.Command("/bin/sh", "-c", script)
-	command.Args = []string{"klipspringer", "-c", script, "run"}
+	command.Args = []string{"klipspringer", "-c", script, "run", "--run-config", envelope}
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -28,9 +30,12 @@ func TestIsSupervisorAndStop(t *testing.T) {
 	go func() { finished <- command.Wait() }()
 	time.Sleep(200 * time.Millisecond)
 
-	if !IsSupervisor(command.Process.Pid) {
+	if !SupervisorFor(command.Process.Pid, envelope, "klipspringer") {
 		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", command.Process.Pid))
-		t.Fatalf("pid %d was not recognised as a Klipspringer run: %q", command.Process.Pid, raw)
+		t.Fatalf("pid %d was not recognised as the run for %s: %q", command.Process.Pid, envelope, raw)
+	}
+	if SupervisorFor(command.Process.Pid, envelope+".other", "klipspringer") {
+		t.Fatal("a different run-config was accepted")
 	}
 	outcome, message := Stop(command.Process.Pid, 3*time.Second, false)
 	if outcome != "stopped" {
@@ -52,7 +57,7 @@ func TestIsSupervisorRejectsAnOrdinaryProcess(t *testing.T) {
 		_ = command.Process.Kill()
 		_, _ = command.Process.Wait()
 	}()
-	if IsSupervisor(command.Process.Pid) {
+	if SupervisorFor(command.Process.Pid, "/run/launch.json", "klipspringer") {
 		t.Fatalf("pid %d was mistaken for a Klipspringer", command.Process.Pid)
 	}
 }

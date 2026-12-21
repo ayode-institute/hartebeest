@@ -266,3 +266,37 @@ func TestSteerReadyFileRecordsWhenTheRunHasAReceipt(t *testing.T) {
 		t.Fatalf("no steer row: %+v", journal.Entries())
 	}
 }
+
+// A receipt that exists but cannot be read is a fault, not a live plan: the
+// steer must be refused before delivery rather than silently downgraded.
+func TestSteerReadyFileRefusesACorruptReceipt(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(runDir, "ready.json")
+	ready, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_corrupt", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, ready, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte("{not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\necho '{\"sessionID\":\"ses_corrupt\",\"inboxID\":\"msg\",\"interrupted\":false}'\n"
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SteerReadyFile(context.Background(), SteerOptions{
+		RunDir: runDir, ReadyFile: readyPath, StepID: "planning-1", Text: "finish",
+		Klipspringer: binary,
+	}); err == nil {
+		t.Fatal("a corrupt receipt was accepted")
+	}
+	if _, err := os.Stat(argsPath); !os.IsNotExist(err) {
+		t.Fatalf("the steer was delivered before the refusal: %v", err)
+	}
+}

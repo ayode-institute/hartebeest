@@ -10,7 +10,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -235,6 +237,9 @@ func TestRunDirForReadyFileRecoversBothLayouts(t *testing.T) {
 	if err := os.MkdirAll(stepDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(stepDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stepReady := filepath.Join(stepDir, "ready.json")
 	if err := os.WriteFile(stepReady, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -275,5 +280,125 @@ func TestStopRefusesAProcessThatIsNotKlipspringer(t *testing.T) {
 	}
 	if report.PID != os.Getpid() || report.Outcome != "refused" {
 		t.Fatalf("report = %+v", report)
+	}
+}
+
+// waitForArgv waits until the kernel has published the child's exec-time argv,
+// so a process identity check does not race the fork's exec.
+func waitForArgv(t *testing.T, pid int, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		body, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err == nil && strings.Contains(strings.ReplaceAll(string(body), "\x00", " "), want) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("pid %d never carried %q", pid, want)
+}
+
+func startFakeKlipspringer(t *testing.T, runConfig string) *exec.Cmd {
+	t.Helper()
+	script := `trap 'exit 0' INT; while :; do sleep 0.1; done`
+	command := exec.Command("/bin/sh", "-c", script)
+	command.Args = []string{"klipspringer", "-c", script, "run", "--run-config", runConfig}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	})
+	waitForArgv(t, command.Process.Pid, runConfig)
+	return command
+}
+
+func stopFixture(t *testing.T) (readyPath, envelope string) {
+	t.Helper()
+	runDir := t.TempDir()
+	stepDir := filepath.Join(runDir, "steps", "planned-1")
+	if err := os.MkdirAll(stepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	envelope = filepath.Join(stepDir, "launch.json")
+	if err := os.WriteFile(envelope, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath = filepath.Join(stepDir, "ready.json")
+	return readyPath, envelope
+}
+
+func writeReady(t *testing.T, path string, pid int) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_stop", "pid": pid,
+	})
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stale ready file whose pid was reused by another Klipspringer run must not
+// signal that other run. The envelope is the identity, not the program name.
+func TestStopRefusesAReusedPidForAnotherRun(t *testing.T) {
+	readyPath, _ := stopFixture(t)
+	other := filepath.Join(t.TempDir(), "launch.json")
+	child := startFakeKlipspringer(t, other)
+	writeReady(t, readyPath, child.Process.Pid)
+
+	var stdout, stderr strings.Builder
+	if err := run([]string{"stop", "--ready-file", readyPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("stop: %v (%s)", err, stderr.String())
+	}
+	var report struct{ Outcome, Message string }
+	if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != "refused" {
+		t.Fatalf("report = %+v, want refused", report)
+	}
+	if err := syscall.Kill(child.Process.Pid, 0); err != nil {
+		t.Fatalf("the other run was signalled: %v", err)
+	}
+}
+
+func TestStopStopsTheRunTheReadyFileNames(t *testing.T) {
+	readyPath, envelope := stopFixture(t)
+	child := startFakeKlipspringer(t, envelope)
+	writeReady(t, readyPath, child.Process.Pid)
+
+	var stdout, stderr strings.Builder
+	if err := run([]string{"stop", "--ready-file", readyPath, "--timeout", "3s"}, &stdout, &stderr); err != nil {
+		t.Fatalf("stop: %v (%s)", err, stderr.String())
+	}
+	var report struct{ Outcome string }
+	if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != "stopped" {
+		t.Fatalf("report = %+v, want stopped", report)
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the matching run did not exit")
+	}
+}
+
+func TestRunDirForReadyFileRefusesAStepWithoutAnEnvelope(t *testing.T) {
+	run := t.TempDir()
+	stepDir := filepath.Join(run, "steps", "planned-1")
+	if err := os.MkdirAll(stepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(stepDir, "ready.json")
+	if err := os.WriteFile(ready, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runDirForReadyFile(ready); err == nil {
+		t.Fatal("a step directory without launch.json was accepted as a run")
 	}
 }

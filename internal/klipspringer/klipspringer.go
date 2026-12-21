@@ -553,28 +553,33 @@ func (s *Session) closeLog() {
 	}
 }
 
-// IsSupervisor reports whether pid is a Klipspringer run, the process a ready
-// file names. A ready file outlives its process, so existence alone is not
-// identity: the command line must still be a Klipspringer `run`.
-func IsSupervisor(pid int) bool {
-	if pid <= 1 {
+// SupervisorFor reports whether pid is the Klipspringer run whose envelope is
+// runConfig. A ready file outlives its process and a pid can be reused, so the
+// program and the exact run-config must both match the file being stopped; a
+// live Klipspringer running a different step is not this ready file's instance.
+func SupervisorFor(pid int, runConfig, binary string) bool {
+	if pid <= 1 || strings.TrimSpace(runConfig) == "" {
 		return false
 	}
+	expected := filepath.Clean(runConfig)
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil {
 		return false
 	}
 	args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
-	binary, run := false, false
-	for _, arg := range args {
-		if strings.EqualFold(filepath.Base(arg), "klipspringer") {
-			binary = true
-		}
-		if arg == "run" {
-			run = true
+	if len(args) == 0 {
+		return false
+	}
+	program := filepath.Base(defaultName(binary, "klipspringer"))
+	if !strings.EqualFold(filepath.Base(args[0]), program) && filepath.Clean(args[0]) != filepath.Clean(binary) {
+		return false
+	}
+	for index, arg := range args {
+		if arg == "--run-config" && index+1 < len(args) {
+			return filepath.Clean(args[index+1]) == expected
 		}
 	}
-	return binary && run
+	return false
 }
 
 // Stop signals the Klipspringer supervisor a ready file names and waits for it

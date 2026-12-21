@@ -264,6 +264,7 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	readyFile := set.String("ready-file", "", "the step ready file naming the Klipspringer to stop")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary; defaults to the runtime policy")
 	force := set.Bool("force", false, "send SIGKILL when SIGINT does not stop the process in time")
 	timeout := set.Duration("timeout", 30*time.Second, "how long to wait after SIGINT")
 	if err := set.Parse(args); err != nil {
@@ -278,21 +279,23 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 	if !filepath.IsAbs(*readyFile) || filepath.Clean(*readyFile) != *readyFile {
 		return fmt.Errorf("%w: --ready-file must be a clean absolute path", errUsage)
 	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	policy, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
+	binary := resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries)
 	report := stopReport{ReadyFile: *readyFile}
 	derived, err := runDirForReadyFile(*readyFile)
 	if err != nil {
 		return err
 	}
 	report.RunDir = derived
-	body, err := os.ReadFile(*readyFile)
+	body, err := readReadyFile(*readyFile)
 	if err != nil {
 		report.Outcome = "not-found"
 		report.Message = "ready file is unreadable: " + err.Error()
-		return printStopReport(stdout, report)
-	}
-	if len(body) > 64<<10 {
-		report.Outcome = "not-found"
-		report.Message = "ready file is too large"
 		return printStopReport(stdout, report)
 	}
 	var ready struct {
@@ -306,13 +309,32 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 		return printStopReport(stdout, report)
 	}
 	report.PID = ready.PID
-	if !klipspringer.IsSupervisor(ready.PID) {
+	envelope := filepath.Join(filepath.Dir(*readyFile), "launch.json")
+	if !klipspringer.SupervisorFor(ready.PID, envelope, binary) {
 		report.Outcome = "refused"
-		report.Message = fmt.Sprintf("pid %d is not a running Klipspringer process", ready.PID)
+		report.Message = fmt.Sprintf("pid %d is not the Klipspringer for %s", ready.PID, envelope)
 		return printStopReport(stdout, report)
 	}
 	report.Outcome, report.Message = klipspringer.Stop(ready.PID, *timeout, *force)
 	return printStopReport(stdout, report)
+}
+
+// readReadyFile bounds the read before it allocates: a ready file is a small
+// document, and a corrupt one must not be read into memory in full.
+func readReadyFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, 64<<10+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 64<<10 {
+		return nil, fmt.Errorf("ready file exceeds 64 KiB")
+	}
+	return body, nil
 }
 
 func printStopReport(stdout io.Writer, report stopReport) error {
@@ -744,13 +766,13 @@ func resolveKlipspringer(flag string, provided bool, binaries runtimeconfig.Bina
 // <run>/ready.json for a plan and <run>/steps/<step>/ready.json for a step.
 func runDirForReadyFile(readyFile string) (string, error) {
 	dir := filepath.Dir(readyFile)
+	if _, err := os.Stat(filepath.Join(dir, "launch.json")); err != nil {
+		return "", fmt.Errorf("ready file %q has no launch envelope in %s", readyFile, dir)
+	}
 	if filepath.Base(filepath.Dir(dir)) == "steps" {
 		return filepath.Dir(filepath.Dir(dir)), nil
 	}
-	if _, err := os.Stat(filepath.Join(dir, "launch.json")); err == nil {
-		return dir, nil
-	}
-	return "", fmt.Errorf("ready file %q is not inside a Hartebeest run", readyFile)
+	return dir, nil
 }
 
 // stepForReadyFile names the step a ready file belongs to. A plan's ready file
