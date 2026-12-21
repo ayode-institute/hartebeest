@@ -75,7 +75,7 @@ usage:
             [--klipspringer PATH] [--opencode PATH]
             [--blesbok PATH] [--provider-id blesbok|modelrouter]
             [--report PATH]
-  hartebeest run --route PATH              execute an accepted route, one instance per step,
+  hartebeest run --route PATH              execute an accepted route, one instance per visit,
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
@@ -87,6 +87,8 @@ usage:
             [--depends-on REF] [--wake-when completed|abandoned]
   hartebeest status --run DIR              print a run's route and journal
             [--storage-root DIR]             (reconcile the issue leaf's @state rows)
+  hartebeest archive --run DIR             write the run's archivist record
+            [--stop]                         (backfill a stop archive)
   hartebeest env --run DIR --step STEP      print the effective child environment for a step
             [--klipspringer PATH]            (no launch; the run-config decides)
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
@@ -102,8 +104,8 @@ usage:
   hartebeest help                          print this text
 
 A configuration is a Klipspringer agents.json document with the Hartebeest-owned
-"special-agents", "instructions" and "capabilities" nodes. See docs/design.md for
-the accepted shape and the refusals Hartebeest applies.
+"special-agents", "instructions", "capabilities" and optional "mcp" nodes. See
+docs/design.md for the accepted shape and the refusals Hartebeest applies.
 `
 
 func main() {
