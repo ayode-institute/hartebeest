@@ -553,6 +553,71 @@ func (s *Session) closeLog() {
 	}
 }
 
+// SupervisorFor reports whether pid is the Klipspringer run whose envelope is
+// runConfig. A ready file outlives its process and a pid can be reused, so the
+// program and the exact run-config must both match the file being stopped; a
+// live Klipspringer running a different step is not this ready file's instance.
+func SupervisorFor(pid int, runConfig, binary string) bool {
+	if pid <= 1 || strings.TrimSpace(runConfig) == "" {
+		return false
+	}
+	expected := filepath.Clean(runConfig)
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
+	if len(args) == 0 {
+		return false
+	}
+	program := filepath.Base(defaultName(binary, "klipspringer"))
+	if !strings.EqualFold(filepath.Base(args[0]), program) && filepath.Clean(args[0]) != filepath.Clean(binary) {
+		return false
+	}
+	for index, arg := range args {
+		if arg == "--run-config" && index+1 < len(args) {
+			return filepath.Clean(args[index+1]) == expected
+		}
+	}
+	return false
+}
+
+// Stop signals the Klipspringer supervisor a ready file names and waits for it
+// to exit. The caller verifies the process is a Klipspringer first; this only
+// performs the stop and reports one of stopped, forced, timeout or error.
+func Stop(pid int, timeout time.Duration, force bool) (string, string) {
+	if pid <= 1 {
+		return "error", fmt.Sprintf("pid %d is not a process", pid)
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if err := syscall.Kill(pid, syscall.SIGINT); err != nil {
+		return "error", err.Error()
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !anyAlive([]int{pid}) {
+			return "stopped", ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !force {
+		return "timeout", fmt.Sprintf("pid %d is still running after %s", pid, timeout)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		return "error", err.Error()
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !anyAlive([]int{pid}) {
+			return "forced", ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return "timeout", fmt.Sprintf("pid %d survived SIGKILL", pid)
+}
+
 // RandomSecret returns a 256-bit hex secret for the child's environment.
 func RandomSecret() string {
 	b := make([]byte, 32)

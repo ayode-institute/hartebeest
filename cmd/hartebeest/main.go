@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -92,8 +93,11 @@ usage:
   hartebeest env --run DIR --step STEP      print the effective child environment for a step
             [--klipspringer PATH]            (no launch; the run-config decides)
   hartebeest steer --run DIR --text TEXT   deliver one instruction into the run's live instance
+                   [--ready-file PATH]      (recover the run from a step ready file)
                    [--interrupt]           interrupt the current turn and deliver immediately
                    [--klipspringer PATH]
+  hartebeest stop --ready-file PATH         stop the Klipspringer a step ready file names
+                   [--force] [--timeout D]  (SIGKILL after the wait; default 30s)
   hartebeest forgive --run DIR --step ID   stop charging a state for a stop the harness caused
                     --reason TEXT          (the stop stays in the journal; the reason is recorded)
   hartebeest repin --run DIR --reason TEXT re-record the digests of inputs an operator changed
@@ -161,6 +165,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return archiveCommand(args[1:], stdout, stderr)
 	case "steer":
 		return steerCommand(args[1:], stdout, stderr)
+	case "stop":
+		return stopCommand(args[1:], stdout, stderr)
 	case "forgive":
 		return forgiveCommand(args[1:], stdout, stderr)
 	case "repin":
@@ -187,29 +193,157 @@ func steerCommand(args []string, stdout, stderr io.Writer) error {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	runDir := set.String("run", "", "the run to steer")
+	readyFile := set.String("ready-file", "", "the step ready file to steer; the run is recovered from it")
 	text := set.String("text", "", "the instruction to deliver")
 	interrupt := set.Bool("interrupt", false, "interrupt the running turn and deliver immediately")
-	klipspringer := set.String("klipspringer", "", "path to the klipspringer binary")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
 	if set.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
 	}
-	if strings.TrimSpace(*runDir) == "" {
-		return fmt.Errorf("%w: --run is required", errUsage)
-	}
 	if strings.TrimSpace(*text) == "" {
 		return fmt.Errorf("%w: --text is required", errUsage)
 	}
-	result, err := execution.Steer(context.Background(), execution.SteerOptions{
-		RunDir: *runDir, Text: *text, Interrupt: *interrupt, Klipspringer: *klipspringer,
-	})
+	if (strings.TrimSpace(*runDir) == "") == (strings.TrimSpace(*readyFile) == "") {
+		return fmt.Errorf("%w: steer takes exactly one of --run or --ready-file", errUsage)
+	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	policy, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
+	options := execution.SteerOptions{
+		RunDir: *runDir, Text: *text, Interrupt: *interrupt,
+		Klipspringer: resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries),
+	}
+	if strings.TrimSpace(*readyFile) != "" {
+		if !filepath.IsAbs(*readyFile) || filepath.Clean(*readyFile) != *readyFile {
+			return fmt.Errorf("%w: --ready-file must be a clean absolute path", errUsage)
+		}
+		derived, err := runDirForReadyFile(*readyFile)
+		if err != nil {
+			return err
+		}
+		options.RunDir = derived
+		options.ReadyFile = *readyFile
+		options.StepID = stepForReadyFile(*readyFile)
+	}
+	var result *execution.SteerResult
+	var err error
+	if options.ReadyFile != "" {
+		result, err = execution.SteerReadyFile(context.Background(), options)
+	} else {
+		result, err = execution.Steer(context.Background(), options)
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "steer %s %s %s interrupted=%t\n", result.StepID, result.SessionID, result.InboxID, result.Interrupted)
+	recorded := result.Recorded
+	if recorded == "" {
+		recorded = "unrecorded"
+	}
+	fmt.Fprintf(stdout, "steer %s %s %s interrupted=%t recorded=%s\n", result.StepID, result.SessionID, result.InboxID, result.Interrupted, recorded)
 	return nil
+}
+
+// stopReport is the machine-readable result of one stop. An expected refusal is
+// a result, not a command failure: the caller records the outcome it asked for.
+type stopReport struct {
+	PID       int    `json:"pid"`
+	ReadyFile string `json:"readyFile"`
+	RunDir    string `json:"runDir,omitempty"`
+	Outcome   string `json:"outcome"`
+	Message   string `json:"message,omitempty"`
+}
+
+func stopCommand(args []string, stdout, stderr io.Writer) error {
+	set := flag.NewFlagSet("stop", flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	readyFile := set.String("ready-file", "", "the step ready file naming the Klipspringer to stop")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary; defaults to the runtime policy")
+	force := set.Bool("force", false, "send SIGKILL when SIGINT does not stop the process in time")
+	timeout := set.Duration("timeout", 30*time.Second, "how long to wait after SIGINT")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if strings.TrimSpace(*readyFile) == "" {
+		return fmt.Errorf("%w: --ready-file is required", errUsage)
+	}
+	if !filepath.IsAbs(*readyFile) || filepath.Clean(*readyFile) != *readyFile {
+		return fmt.Errorf("%w: --ready-file must be a clean absolute path", errUsage)
+	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	policy, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
+	binary := resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries)
+	report := stopReport{ReadyFile: *readyFile}
+	derived, err := runDirForReadyFile(*readyFile)
+	if err != nil {
+		return err
+	}
+	report.RunDir = derived
+	body, err := readReadyFile(*readyFile)
+	if err != nil {
+		report.Outcome = "not-found"
+		report.Message = "ready file is unreadable: " + err.Error()
+		return printStopReport(stdout, report)
+	}
+	var ready struct {
+		URL       string `json:"url"`
+		SessionID string `json:"sessionID"`
+		PID       int    `json:"pid"`
+	}
+	if json.Unmarshal(body, &ready) != nil || ready.PID <= 0 || ready.URL == "" || ready.SessionID == "" {
+		report.Outcome = "not-found"
+		report.Message = "ready file names no live instance"
+		return printStopReport(stdout, report)
+	}
+	report.PID = ready.PID
+	envelope := filepath.Join(filepath.Dir(*readyFile), "launch.json")
+	if !klipspringer.SupervisorFor(ready.PID, envelope, binary) {
+		report.Outcome = "refused"
+		report.Message = fmt.Sprintf("pid %d is not the Klipspringer for %s", ready.PID, envelope)
+		return printStopReport(stdout, report)
+	}
+	report.Outcome, report.Message = klipspringer.Stop(ready.PID, *timeout, *force)
+	return printStopReport(stdout, report)
+}
+
+// readReadyFile bounds the read before it allocates: a ready file is a small
+// document, and a corrupt one must not be read into memory in full.
+func readReadyFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, 64<<10+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 64<<10 {
+		return nil, fmt.Errorf("ready file exceeds 64 KiB")
+	}
+	return body, nil
+}
+
+func printStopReport(stdout io.Writer, report stopReport) error {
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, string(encoded))
+	return err
 }
 
 func validate(args []string, stdout, stderr io.Writer) error {
@@ -475,7 +609,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	prompt := set.String("prompt", "", "the operator prompt, recorded byte for byte")
 	contextPath := set.String("context", "", "request data (issue, scope, head, fleet state) supplied to the planner, not quoted in the route")
 	surfaceManifest := set.String("surface-manifest", "", "the harness's surface corpus and selector proposal; frozen into the plan for R12 (issue #8474)")
-	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary")
 	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
 	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
@@ -565,6 +699,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if policyErr != nil {
 		return policyErr
 	}
+	*klipspringerBinary = resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries)
 	selection := launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok}, provided, policy.Binaries)
 	outcome, err := planner.Plan(context.Background(), planner.Options{
 		ConfigPath: *configPath, MachinePath: *machinePath, Cwd: *cwd,
@@ -612,6 +747,44 @@ func launchDefaults(flags launchSelection, provided map[string]bool, binaries ru
 	return flags
 }
 
+// resolveKlipspringer applies the host policy to a --klipspringer flag that was
+// not given. An explicit flag wins; an absent policy entry keeps the built-in
+// name.
+func resolveKlipspringer(flag string, provided bool, binaries runtimeconfig.Binaries) string {
+	if !provided && strings.TrimSpace(binaries.Klipspringer) != "" {
+		return binaries.Klipspringer
+	}
+	if strings.TrimSpace(flag) != "" {
+		return flag
+	}
+	return "klipspringer"
+}
+
+// runDirForReadyFile recovers the Hartebeest run from a step ready path. The
+// planning receipt is not usable here: it is written when the plan ends, which
+// is exactly when a live plan can no longer be steered. The layout is
+// <run>/ready.json for a plan and <run>/steps/<step>/ready.json for a step.
+func runDirForReadyFile(readyFile string) (string, error) {
+	dir := filepath.Dir(readyFile)
+	if _, err := os.Stat(filepath.Join(dir, "launch.json")); err != nil {
+		return "", fmt.Errorf("ready file %q has no launch envelope in %s", readyFile, dir)
+	}
+	if filepath.Base(filepath.Dir(dir)) == "steps" {
+		return filepath.Dir(filepath.Dir(dir)), nil
+	}
+	return dir, nil
+}
+
+// stepForReadyFile names the step a ready file belongs to. A plan's ready file
+// sits at the run root; its step is the planner's conventional planning-1.
+func stepForReadyFile(readyFile string) string {
+	dir := filepath.Dir(readyFile)
+	if filepath.Base(filepath.Dir(dir)) == "steps" {
+		return filepath.Base(dir)
+	}
+	return "planning-1"
+}
+
 // withRecorded overlays the selection the plan recorded on the flags the operator
 // did not give. An explicit flag always wins: an operator may be deliberately
 // resuming against a replacement runtime, and a resume must be able to say so.
@@ -646,7 +819,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	runDir := set.String("run", "", "path to the run directory (resume)")
 	accept := set.String("accept", "", "the operator's acceptance: evidence")
 	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
-	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary")
 	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
 	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
@@ -717,6 +890,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if policyErr != nil {
 		return policyErr
 	}
+	*klipspringerBinary = resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries)
 	selection := withRecorded(launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, policy.Binaries), provided, recorded)
 	*opencode, *blesbok, *provider, *report = selection.openCode, selection.blesbok, selection.provider, selection.report
 	options := execution.Options{
@@ -797,7 +971,7 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	runDir := set.String("run", "", "path to the run directory")
 	stop := set.Bool("stop", false, "archive a stopped run before it is parked; requires the launch flags or the recorded launch")
 	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
-	klipspringerBinary := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary")
 	opencode := set.String("opencode", "opencode", "the native runtime Klipspringer drives")
 	blesbok := set.String("blesbok", "blesbok", "the Blesbok binary Klipspringer starts")
 	provider := set.String("provider-id", "blesbok", "the provider Klipspringer selects (blesbok or modelrouter)")
@@ -837,6 +1011,7 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	if policyErr != nil {
 		return policyErr
 	}
+	*klipspringerBinary = resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries)
 	selection := withRecorded(launchDefaults(launchSelection{openCode: *opencode, blesbok: *blesbok, provider: *provider, report: *report}, provided, policy.Binaries), provided, recorded)
 	options := execution.Options{
 		RoutePath: filepath.Join(absolute, "route.accepted.json"), AcceptEvidence: true,
@@ -875,18 +1050,25 @@ func envCommand(args []string, stdout, stderr io.Writer) error {
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	runDir := set.String("run", "", "path to the run directory")
 	step := set.String("step", "", "step id")
-	klipspringer := set.String("klipspringer", "klipspringer", "the Klipspringer binary")
+	klipspringer := set.String("klipspringer", "", "the Klipspringer binary")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
 	if strings.TrimSpace(*runDir) == "" || strings.TrimSpace(*step) == "" {
 		return fmt.Errorf("%w: env requires --run and --step", errUsage)
 	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	policy, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
+	binary := resolveKlipspringer(*klipspringer, provided["klipspringer"], policy.Binaries)
 	envelope := filepath.Join(*runDir, "steps", *step, "launch.json")
 	if _, err := os.Stat(envelope); err != nil {
 		return fmt.Errorf("env: no launch envelope for step %q: %w", *step, err)
 	}
-	command := exec.Command(*klipspringer, "env", "--run-config", envelope)
+	command := exec.Command(binary, "env", "--run-config", envelope)
 	command.Stdout = stdout
 	command.Stderr = stderr
 	return command.Run()

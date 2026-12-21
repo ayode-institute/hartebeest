@@ -81,9 +81,20 @@ bin/hartebeest resume --run <run> --accept evidence --storage-root ~/eland
 bin/hartebeest archive --run <run> [--stop]
 bin/hartebeest env --run <run> --step <step>
 bin/hartebeest steer --run <run> --text "<instruction>" [--interrupt]
+bin/hartebeest steer --ready-file <step>/ready.json --text "<instruction>"
+bin/hartebeest stop --ready-file <step>/ready.json [--force] [--timeout 30s]
 bin/hartebeest forgive --run <run> --step <step> --reason "<why>"
 bin/hartebeest repin --run <run> --reason "<why>"
 ```
+
+`steer --ready-file` recovers the run from the ready path (`<run>/ready.json`
+for a plan, `<run>/steps/<step>/ready.json` for a route step), so a caller that
+observes a live instance does not have to know the run directory. `stop
+--ready-file` verifies the pid is the Klipspringer for that step's own
+`launch.json` (a stale ready file whose pid was reused by another run is
+refused), sends SIGINT, waits, optionally SIGKILLs, and prints a JSON result
+with `pid`, `readyFile`, `runDir`, `outcome` and `message`; an expected refusal
+is a result, not a command failure.
 
 `hartebeest help` lists the command surface. `bin/hc` (`utilities/hc`) is the
 repository's own instruction compiler: `make hc` builds it,
@@ -527,20 +538,23 @@ to the configuration file.
 | `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
 | `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
 
-The local runtime policy is read by `plan`, `run`, `resume` and `archive`;
-`HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is compiled into every
-Klipspringer launch as `tmpdir-root` and `child-environment`. Its `binaries`
-block names the programs that launch hands to Klipspringer:
+The local runtime policy is read by `plan`, `run`, `resume`, `archive`, `env`,
+`steer` and `stop`; `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is
+compiled into every Klipspringer launch as `tmpdir-root` and
+`child-environment`. Its `binaries` block names the Klipspringer that performs
+the step, and the programs that launch hands to it:
 
 ```json
 {"version": 1,
- "binaries": {"blesbok": "/home/operator/projects/blesbok/bin/blesbok",
+ "binaries": {"klipspringer": "/home/operator/projects/klipspringer/bin/klipspringer",
+              "blesbok": "/home/operator/projects/blesbok/bin/blesbok",
               "opencode": "/usr/local/bin/opencode"}}
 ```
 
-A binary path must be absolute and executable. An explicit `--blesbok` or
-`--opencode` flag wins over the policy; a resume with neither flag keeps the
-selection its plan recorded, because the plan was validated against that
+A binary path must be absolute and executable. An explicit `--klipspringer`,
+`--blesbok` or `--opencode` flag wins over the policy; a resume with neither
+`--blesbok` nor `--opencode` keeps the selection its plan recorded, because the
+plan was validated against that
 runtime. With no policy entry, Hartebeest's built-in name applies.
 
 A `${path:key}` reference is resolved when the local file loads. Only files

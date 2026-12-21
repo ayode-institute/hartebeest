@@ -194,3 +194,109 @@ func TestSteerRecordsBesideTheJournalWhenTheRunHoldsIt(t *testing.T) {
 		t.Fatalf("the sidecar is not a journal entry: %s", body)
 	}
 }
+
+// A live plan has no planning receipt yet; a steer by ready file must still be
+// delivered, and it says the delivery is unrecorded rather than inventing one.
+func TestSteerReadyFileDeliversBeforeThePlanningReceiptExists(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(runDir, "ready.json")
+	ready, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_plan", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, ready, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\necho '{\"sessionID\":\"ses_plan\",\"inboxID\":\"msg_plan\",\"interrupted\":false}'\n"
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	result, err := SteerReadyFile(context.Background(), SteerOptions{
+		RunDir: runDir, ReadyFile: readyPath, StepID: "planning-1", Text: "finish the route",
+		Klipspringer: binary,
+	})
+	if err != nil {
+		t.Fatalf("steer refused: %v", err)
+	}
+	if result.StepID != "planning-1" || result.InboxID != "msg_plan" || result.Recorded != "" {
+		t.Fatalf("result: %+v", result)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args), "--ready-file\n"+readyPath+"\n") {
+		t.Fatalf("klipspringer args = %q", args)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "journal.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("a live plan gained a journal: %v", err)
+	}
+}
+
+// Once the run has a planning receipt, the same ready-file path records the
+// steer exactly as the run-scoped command does.
+func TestSteerReadyFileRecordsWhenTheRunHasAReceipt(t *testing.T) {
+	runDir, binary := steerRun(t)
+	readyPath := filepath.Join(runDir, "steps", "planned-1", "ready.json")
+	result, err := SteerReadyFile(context.Background(), SteerOptions{
+		RunDir: runDir, ReadyFile: readyPath, StepID: "planned-1", Text: "write the plan now",
+		Klipspringer: binary,
+	})
+	if err != nil {
+		t.Fatalf("steer refused: %v", err)
+	}
+	if result.Recorded == "" {
+		t.Fatalf("result was not recorded: %+v", result)
+	}
+	journal, err := OpenJournalRead(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range journal.Entries() {
+		if entry.Outcome == "steer" && entry.StepID == "planned-1" && entry.Steer != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no steer row: %+v", journal.Entries())
+	}
+}
+
+// A receipt that exists but cannot be read is a fault, not a live plan: the
+// steer must be refused before delivery rather than silently downgraded.
+func TestSteerReadyFileRefusesACorruptReceipt(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(runDir, "ready.json")
+	ready, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_corrupt", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, ready, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte("{not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\necho '{\"sessionID\":\"ses_corrupt\",\"inboxID\":\"msg\",\"interrupted\":false}'\n"
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SteerReadyFile(context.Background(), SteerOptions{
+		RunDir: runDir, ReadyFile: readyPath, StepID: "planning-1", Text: "finish",
+		Klipspringer: binary,
+	}); err == nil {
+		t.Fatal("a corrupt receipt was accepted")
+	}
+	if _, err := os.Stat(argsPath); !os.IsNotExist(err) {
+		t.Fatalf("the steer was delivered before the refusal: %v", err)
+	}
+}

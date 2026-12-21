@@ -37,13 +37,15 @@ type Entry struct {
 	Value string `json:"value,omitempty"`
 }
 
-// Binaries names the programs a launch hands to Klipspringer. Each value is an
-// absolute path: this is host policy, and a bare name would defer the choice to
-// the child's PATH, which is not the host the policy describes. An absent value
-// leaves Hartebeest's built-in name in place.
+// Binaries names the programs a launch hands to Klipspringer, and the
+// Klipspringer that performs a step operation. Each value is an absolute path:
+// this is host policy, and a bare name would defer the choice to the child's
+// PATH, which is not the host the policy describes. An absent value leaves
+// Hartebeest's built-in name in place.
 type Binaries struct {
-	Blesbok  string `json:"blesbok,omitempty"`
-	Opencode string `json:"opencode,omitempty"`
+	Klipspringer string `json:"klipspringer,omitempty"`
+	Blesbok      string `json:"blesbok,omitempty"`
+	Opencode     string `json:"opencode,omitempty"`
 }
 
 // Config is the local runtime policy.
@@ -96,6 +98,7 @@ func Load(path string) (Config, error) {
 		name string
 		path string
 	}{
+		{"binaries.klipspringer", config.Binaries.Klipspringer},
 		{"binaries.blesbok", config.Binaries.Blesbok},
 		{"binaries.opencode", config.Binaries.Opencode},
 	} {

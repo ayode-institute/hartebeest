@@ -55,6 +55,8 @@ type SteerRecord struct {
 // SteerOptions is one steer invocation.
 type SteerOptions struct {
 	RunDir       string
+	ReadyFile    string
+	StepID       string
 	Text         string
 	Interrupt    bool
 	Klipspringer string
@@ -94,21 +96,109 @@ const steerExcerpt = 4096
 // run. It is the only lever that does not begin by discarding the step's work:
 // stopping and retrying throws away everything the attempt has produced.
 func Steer(ctx context.Context, options SteerOptions) (*SteerResult, error) {
+	directory, live, planning, err := steerTarget(options)
+	if err != nil {
+		return nil, err
+	}
+	return deliverSteer(ctx, options, directory, live, planning, true)
+}
+
+// SteerReadyFile delivers an instruction to the instance named by a ready file,
+// which may be a route step (<run>/steps/<step>/ready.json) or a plan's launch
+// (<run>/ready.json). The run is recovered from the path by the caller, so Eland
+// never has to know it. When the run already has a planning receipt the delivery
+// is recorded; a plan still being authored has no receipt yet, and its caller's
+// own record is the trace.
+func SteerReadyFile(ctx context.Context, options SteerOptions) (*SteerResult, error) {
 	if strings.TrimSpace(options.Text) == "" {
 		return nil, fmt.Errorf("%w: steer needs text", ErrExecution)
+	}
+	if strings.TrimSpace(options.ReadyFile) == "" {
+		return nil, fmt.Errorf("%w: steer needs a ready file", ErrExecution)
+	}
+	if !filepath.IsAbs(options.ReadyFile) || filepath.Clean(options.ReadyFile) != options.ReadyFile {
+		return nil, fmt.Errorf("%w: ready file %q must be a clean absolute path", ErrExecution, options.ReadyFile)
+	}
+	live, err := readyInstance(options.ReadyFile, options.StepID)
+	if err != nil {
+		return nil, err
 	}
 	directory, err := filepath.Abs(options.RunDir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
+	// A live plan has no planning receipt yet: it is written when the plan ends,
+	// which is exactly the interval in which the steer is needed. Delivery is
+	// still valid; only the journal record is absent. A receipt that exists but
+	// cannot be read is a real fault, not an absent one.
+	var planning planningRecord
+	record := false
+	if _, statErr := os.Stat(filepath.Join(directory, "planning.json")); statErr == nil {
+		loaded, err := loadPlanning(directory)
+		if err != nil {
+			return nil, err
+		}
+		planning, record = loaded, true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("%w: planning receipt: %v", ErrExecution, statErr)
+	}
+	return deliverSteer(ctx, options, directory, live, planning, record)
+}
+
+func steerTarget(options SteerOptions) (string, instance, planningRecord, error) {
+	if strings.TrimSpace(options.Text) == "" {
+		return "", instance{}, planningRecord{}, fmt.Errorf("%w: steer needs text", ErrExecution)
+	}
+	directory, err := filepath.Abs(options.RunDir)
+	if err != nil {
+		return "", instance{}, planningRecord{}, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
 	planning, err := loadPlanning(directory)
 	if err != nil {
-		return nil, err
+		return "", instance{}, planningRecord{}, err
 	}
 	live, err := liveInstance(directory)
 	if err != nil {
-		return nil, err
+		return "", instance{}, planningRecord{}, err
 	}
+	return directory, live, planning, nil
+}
+
+// readyInstance reads one ready file and names the instance it records. A ready
+// file at the run root belongs to the planner's conventional planning step.
+func readyInstance(path, stepID string) (instance, error) {
+	body, err := readBounded(path, 64<<10)
+	if err != nil {
+		return instance{}, fmt.Errorf("%w: ready file: %v", ErrExecution, err)
+	}
+	var ready struct {
+		URL       string `json:"url"`
+		SessionID string `json:"sessionID"`
+		PID       int    `json:"pid"`
+	}
+	if err := json.Unmarshal(body, &ready); err != nil || ready.URL == "" || ready.SessionID == "" || ready.PID <= 0 {
+		return instance{}, fmt.Errorf("%w: ready file %q has no url, sessionID and pid", ErrExecution, path)
+	}
+	if strings.TrimSpace(stepID) == "" {
+		dir := filepath.Dir(path)
+		if filepath.Base(filepath.Dir(dir)) == "steps" {
+			stepID = filepath.Base(dir)
+		} else {
+			stepID = "planning-1"
+		}
+	}
+	state := stepID
+	if index := strings.LastIndex(stepID, "-"); index > 0 {
+		state = stepID[:index]
+	}
+	started := time.Time{}
+	if info, err := os.Stat(path); err == nil {
+		started = info.ModTime()
+	}
+	return instance{StepID: stepID, State: state, ReadyFile: path, SessionID: ready.SessionID, PID: ready.PID, Started: started}, nil
+}
+
+func deliverSteer(ctx context.Context, options SteerOptions, directory string, live instance, planning planningRecord, record bool) (*SteerResult, error) {
 	binary := defaultName(options.Klipspringer, "klipspringer")
 	arguments := []string{"steer", "--ready-file", live.ReadyFile, "--text", options.Text}
 	if options.Interrupt {
@@ -145,23 +235,25 @@ func Steer(ctx context.Context, options SteerOptions) (*SteerResult, error) {
 	if inboxID == "" {
 		return nil, fmt.Errorf("%w: klipspringer steer did not name the inbox item", ErrExecution)
 	}
-
+	result := &SteerResult{
+		StepID: live.StepID, Instance: filepath.Base(filepath.Dir(live.ReadyFile)),
+		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
+	}
+	if !record {
+		return result, nil
+	}
 	text, excerpt := capText(options.Text, steerExcerpt)
 	sum := sha256.Sum256([]byte(options.Text))
-	record := SteerRecord{
+	steerRecord := SteerRecord{
 		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
 		TextDigest: hex.EncodeToString(sum[:]), Text: text, Excerpt: excerpt,
 	}
 	entry := Entry{
 		RunID: planning.RunID, StepID: live.StepID, State: live.State, Agent: "",
-		Outcome: "steer", Steer: &record,
+		Outcome: "steer", Steer: &steerRecord,
 		At: time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	result := &SteerResult{
-		StepID: live.StepID, Instance: filepath.Base(filepath.Dir(live.ReadyFile)),
-		SessionID: live.SessionID, InboxID: inboxID, Interrupted: response.Interrupted,
-		Recorded: filepath.Join(directory, "journal.jsonl"),
-	}
+	result.Recorded = filepath.Join(directory, "journal.jsonl")
 	journal, err := OpenJournal(filepath.Join(directory, "journal.jsonl"))
 	if err == nil {
 		defer journal.Close()
