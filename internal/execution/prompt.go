@@ -133,6 +133,9 @@ func decisionSection(decision *DecisionRecord) string {
 	var builder strings.Builder
 	builder.WriteString("\n## Authorised decision\n\n")
 	fmt.Fprintf(&builder, "Decision: %s\n", decision.Decision)
+	if decision.CorrelationID != "" {
+		fmt.Fprintf(&builder, "Correlation: %s\n", decision.CorrelationID)
+	}
 	if decision.Question != "" {
 		fmt.Fprintf(&builder, "Question: %s\n", decision.Question)
 	}
