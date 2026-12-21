@@ -46,6 +46,12 @@ func main() {
 		// can prove the route published it rather than assuming it did.
 		"leaseId":       os.Getenv("KUDU_LEASE_ID"),
 		"configuration": map[string]any{},
+		// The arbiter's read-only contract is passed in the child environment;
+		// recording it lets a test prove the launch actually carried it.
+		"arbiter":          os.Getenv("KLIP_ARBITER"),
+		"questionDisabled": os.Getenv("KLIP_QUESTION_DISABLED"),
+		"questionSocket":   os.Getenv("KLIP_HARTEBEEST_SOCKET"),
+		"readPaths":        os.Getenv("KLIP_ARBITER_READ_PATHS"),
 	})
 	if err != nil {
 		os.Exit(4)

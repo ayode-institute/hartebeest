@@ -718,8 +718,20 @@ func newFixtureWithStorage(t *testing.T, replies []string, storageRoot string) *
 // the route is planned, so a test can exercise a bound the example does not set.
 func newFixtureWithMachine(t *testing.T, replies []string, storageRoot, machine string) *runFixture {
 	t.Helper()
+	return newFixtureWithPrepare(t, replies, storageRoot, machine, nil)
+}
+
+// newFixtureWithPrepare is the fixture seam for a test that must change the
+// configuration before the route is planned. The plan records the config hash,
+// so a change after planning is correctly refused by Run.
+func newFixtureWithPrepare(t *testing.T, replies []string, storageRoot, machine string,
+	prepare func(*testing.T, string, string)) *runFixture {
+	t.Helper()
 	root := t.TempDir()
 	config := copyExamples(t, root)
+	if prepare != nil {
+		prepare(t, root, config)
+	}
 	fixture := &runFixture{config: config, machine: filepath.Join(root, "machine.json"), target: t.TempDir(), sassaby: t.TempDir(), fake: fakeBinary(t), storageRoot: storageRoot}
 	if machine != "" {
 		if err := os.WriteFile(fixture.machine, []byte(machine), 0600); err != nil {

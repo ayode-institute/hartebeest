@@ -517,6 +517,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A configured arbiter gets a callback endpoint before the first step can
+	// ask. Without an arbiter no listener is opened and the question tool
+	// escalates directly.
+	questionBroker, err := newQuestionBroker(configuration, options, planning, runDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+	}
+	if questionBroker != nil {
+		defer questionBroker.Close()
+	}
 	data, err := request.Parse([]byte(planning.Context))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
@@ -725,6 +735,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if outcome.IssueRef == "" {
 			outcome.IssueRef = issueRef
 		}
+		if questionBroker != nil {
+			questionBroker.SetStep(questionStep{
+				ID: id, State: current, Agent: step.Agent,
+				InstanceDir: instanceDir, Leaf: leaf, IssueRef: issueRef,
+			})
+		}
 		// The step names the MCP servers it requires; the declaration is written
 		// beside the prompt so the launch carries a complete, inspectable record
 		// of what will be started from the worktree.
@@ -742,6 +758,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		stepEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
 		stepEnv = append(stepEnv, leaseEnvironment(planning.SassabyRoot)...)
 		stepEnv = append(stepEnv, attributionEnvironment(issueRef, planning.RunID)...)
+		if questionBroker != nil {
+			stepEnv = append(stepEnv,
+				"KLIP_HARTEBEEST_SOCKET="+questionBroker.SocketPath(),
+				"KLIP_HARTEBEEST_TOKEN="+questionBroker.Token(),
+				"KLIP_QUESTION_TIMEOUT_MS=330000")
+		}
 		// In span mode the step's keys are whatever spans are open here, and the run
 		// holds ONE lease, taken when the first span opens. It cannot be widened once
 		// taken and a key a later span needs cannot be handed back, so the set is the
