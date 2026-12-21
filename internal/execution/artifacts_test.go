@@ -165,7 +165,7 @@ func TestAProgressRecordDoesNotDisturbResume(t *testing.T) {
 	fixture := newFixture(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	})
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err != nil {

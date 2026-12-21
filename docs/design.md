@@ -256,7 +256,7 @@ single-document shape).
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "id": "issue-delivery",
   "start": "triaged",
   "states": {
@@ -264,7 +264,7 @@ single-document shape).
       "agents": ["dispatcher"],
       "next": [
         {"to": "planned", "when": [{"evidence": "issue.selected", "field": "selected", "equals": true}]},
-        {"to": "abandoned", "when": [{"evidence": "issue.selected", "field": "selected", "equals": false}]}
+        {"to": "disposition", "when": [{"evidence": "issue.selected", "field": "selected", "equals": false}]}
       ],
       "exit": ["issue.selected"]
     },
@@ -279,14 +279,16 @@ single-document shape).
       "exit": ["plan-review.verdict"]
     }
   },
-  "terminal": ["closed", "abandoned"],
+  "terminalStates": ["closed"],
+  "holdingStates": ["disposition"],
+  "onExhausted": "disposition",
   "maxVisits": 3
 }
 ```
 
 Rules:
 
-- `start` and every edge target are declared states; `terminal` states declare no
+- `start` and every edge target are declared states; `terminalStates` states declare no
   transitions; every declared state is reachable from `start`; every state can
   reach a terminal state (no dead ends).
 - `agents` is the set of configuration agents a state admits. The machine
@@ -339,15 +341,15 @@ produced its evidence.
 {
   "version": 2,
   "prompt": "Resolve issue #42 from repo",
-  "machine": {"id": "issue-delivery", "version": 1, "sha256": "…"},
+  "machine": {"id": "issue-delivery", "version": 2, "sha256": "…"},
   "entry": "triaged",
   "steps": {
     "triaged": {"agent": "dispatcher", "objective": "Confirm #42 is open and not already fixed"},
     "planned": {"agent": "agent-planning", "objective": "Plan the change against the code as it is"},
     "plan-reviewed": {"agent": "agent-plan-reviewer", "objective": "Judge the plan's feasibility"}
   },
-  "edges": ["triaged->planned", "triaged->abandoned", "plan-reviewed->implemented", "plan-reviewed->planned"],
-  "terminal": ["closed", "abandoned"],
+  "edges": ["triaged->planned", "triaged->disposition", "plan-reviewed->implemented", "plan-reviewed->planned"],
+  "terminal": ["closed"],
   "rationale": "The plan's verdict decides whether the change proceeds."
 }
 ```

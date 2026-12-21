@@ -6,10 +6,10 @@
 
 // Package registrylink maintains the fleet's registry link indexes.
 //
-// The run writer owns them: `_live` while a step runs, `_suspended` or
-// `_succeeded` once the route leaves the live set. The links are enumeration
-// only — the leaf's `@state` rows remain the authority — so a stale link cannot
-// fake a status.
+// The run writer owns them: `_live` while a step runs; exactly one of
+// `_attention`, `_waiting`, `_succeeded` or `_closed` once the route leaves the
+// live set. The links are enumeration only — the leaf's rows remain the
+// authority — so a stale link cannot fake a status.
 package registrylink
 
 import (
@@ -23,76 +23,87 @@ import (
 const (
 	// LiveDirectory holds one relative link per leaf with a running step.
 	LiveDirectory = "_live"
-	// SuspendedDirectory holds one relative link per route that stopped or
-	// reached the machine's negative terminal.
-	SuspendedDirectory = "_suspended"
-	// SucceededDirectory holds one relative link per route that completed.
+	// AttentionDirectory holds suspended routes that need a decision.
+	AttentionDirectory = "_attention"
+	// WaitingDirectory holds suspended routes waiting on a lease or dependency.
+	WaitingDirectory = "_waiting"
+	// SucceededDirectory holds terminal routes whose outcome is delivered.
 	SucceededDirectory = "_succeeded"
-	// AbandonedTerminal is the machine's negative terminal. A route that ends
-	// there did not succeed, so it stays in the attention index.
-	AbandonedTerminal = "abandoned"
+	// ClosedDirectory holds terminal routes with an authorised non-delivery
+	// outcome.
+	ClosedDirectory = "_closed"
 )
+
+// Bucket is one finished or suspended index.
+type Bucket string
+
+const (
+	BucketAttention Bucket = AttentionDirectory
+	BucketWaiting   Bucket = WaitingDirectory
+	BucketSucceeded Bucket = SucceededDirectory
+	BucketClosed    Bucket = ClosedDirectory
+)
+
+func (b Bucket) valid() bool {
+	switch b {
+	case BucketAttention, BucketWaiting, BucketSucceeded, BucketClosed:
+		return true
+	}
+	return false
+}
 
 // Live publishes the leaf as live for the step that is starting.
 func Live(root, leaf string) error {
-	return write(root, leaf, LiveDirectory)
+	return place(root, leaf, LiveDirectory)
 }
 
-// ClearLive removes the leaf's live mark.
-func ClearLive(root, leaf string) error {
-	return remove(root, leaf, LiveDirectory)
+// Suspend moves the leaf to the attention or waiting index.
+func Suspend(root, leaf string, bucket Bucket) error {
+	if bucket != BucketAttention && bucket != BucketWaiting {
+		return errors.New("suspend bucket must be attention or waiting")
+	}
+	return place(root, leaf, string(bucket))
 }
 
-// Suspended moves the leaf to the attention index: a stop, or the negative
-// terminal. The live and succeeded marks are cleared, so the leaf is in exactly
-// one place.
-func Suspended(root, leaf string) error {
-	if err := ClearLive(root, leaf); err != nil {
-		return err
+// Finish moves the leaf to the terminal index its outcome names.
+func Finish(root, leaf string, bucket Bucket) error {
+	if bucket != BucketSucceeded && bucket != BucketClosed {
+		return errors.New("finish bucket must be succeeded or closed")
 	}
-	if err := remove(root, leaf, SucceededDirectory); err != nil {
-		return err
-	}
-	return write(root, leaf, SuspendedDirectory)
+	return place(root, leaf, string(bucket))
 }
 
-// Succeeded moves the leaf to the completed index. The live and suspended marks
-// are cleared.
-func Succeeded(root, leaf string) error {
-	if err := ClearLive(root, leaf); err != nil {
-		return err
+// Clear removes every link for the leaf.
+func Clear(root, leaf string) error {
+	for _, directory := range []string{LiveDirectory, AttentionDirectory, WaitingDirectory, SucceededDirectory, ClosedDirectory} {
+		if err := remove(root, leaf, directory); err != nil {
+			return err
+		}
 	}
-	if err := remove(root, leaf, SuspendedDirectory); err != nil {
-		return err
-	}
-	return write(root, leaf, SucceededDirectory)
+	return nil
 }
 
-// Terminal moves the leaf to the finished index its terminal names: the negative
-// terminal stays in the attention index, every other terminal is a completion.
-func Terminal(root, leaf, state string) error {
-	if state == AbandonedTerminal {
-		return Suspended(root, leaf)
+// place clears every other index and writes the chosen one, so the leaf is in
+// exactly one place.
+func place(root, leaf, directory string) error {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(leaf) == "" {
+		return nil
 	}
-	return Succeeded(root, leaf)
-}
-
-// ClearFinished removes both finished marks. A resume or a new run is the
-// operator acting on the issue, which is the acknowledgement.
-func ClearFinished(root, leaf string) error {
-	if err := remove(root, leaf, SuspendedDirectory); err != nil {
-		return err
+	for _, other := range []string{LiveDirectory, AttentionDirectory, WaitingDirectory, SucceededDirectory, ClosedDirectory} {
+		if other == directory {
+			continue
+		}
+		if err := remove(root, leaf, other); err != nil {
+			return err
+		}
 	}
-	return remove(root, leaf, SucceededDirectory)
+	return write(root, leaf, directory)
 }
 
 // write records the leaf in one index. The target is relative so a mount
 // survives being remounted elsewhere, and the link is named for the leaf so the
 // key is the address.
 func write(root, leaf, directory string) error {
-	if strings.TrimSpace(root) == "" || strings.TrimSpace(leaf) == "" {
-		return nil
-	}
 	index := filepath.Join(root, directory)
 	if err := os.MkdirAll(index, 0o700); err != nil {
 		return err
@@ -110,13 +121,13 @@ func write(root, leaf, directory string) error {
 	return os.Symlink(target, link)
 }
 
-// remove clears one index entry.
+// remove deletes the leaf's link from one index. A missing link is not an error.
 func remove(root, leaf, directory string) error {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(leaf) == "" {
 		return nil
 	}
-	link := filepath.Join(root, directory, filepath.Base(leaf))
-	if err := os.Remove(link); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	err := os.Remove(filepath.Join(root, directory, filepath.Base(leaf)))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil

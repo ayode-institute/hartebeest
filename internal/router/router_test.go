@@ -19,7 +19,7 @@ import (
 )
 
 const reviewMachine = `{
-  "version": 1,
+  "version": 2,
   "id": "review",
   "start": "planned",
   "states": {
@@ -34,7 +34,7 @@ const reviewMachine = `{
     },
     "implemented": {"agents": ["implementer"], "next": [], "exit": ["change.checkpointed"]}
   },
-  "terminal": ["implemented"],
+  "terminalStates": ["implemented"],
   "maxVisits": 3
 }`
 
@@ -125,7 +125,7 @@ func TestGuardReadErrorNamesTheQualifiedAbsentField(t *testing.T) {
 
 func TestSelectRefusesAnAmbiguousMachine(t *testing.T) {
 	m := loadMachine(t, `{
-      "version": 1, "id": "ambiguous", "start": "a",
+      "version": 2, "id": "ambiguous", "start": "a",
       "states": {
         "a": {"agents": ["x"], "next": [
           {"to": "b", "when": [{"evidence": "e", "field": "v", "in": ["yes", "no"]}]},
@@ -134,7 +134,7 @@ func TestSelectRefusesAnAmbiguousMachine(t *testing.T) {
         "b": {"agents": ["x"], "next": [], "exit": ["f"]},
         "c": {"agents": ["x"], "next": [], "exit": ["g"]}
       },
-      "terminal": ["b", "c"], "maxVisits": 1
+      "terminalStates": ["b", "c"], "maxVisits": 1
     }`)
 	history := []Evidence{{Name: "e", Path: artifact(t, `{"v":"yes"}`)}}
 	_, err := Select(Input{Machine: m, From: "a", History: history})

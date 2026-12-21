@@ -306,11 +306,15 @@ func routeDocument(t *testing.T, machinePath, prompt string) []byte {
 		"steps": map[string]any{
 			"selected":    map[string]any{"agent": "router", "objective": "Confirm the work is selected"},
 			"implemented": map[string]any{"agent": "implementer", "objective": "Deliver the change"},
-			"delivered":   map[string]any{"agent": "router", "objective": "Record delivery"},
-			"abandoned":   map[string]any{"agent": "router", "objective": "Record abandonment"},
+			"disposition": map[string]any{"agent": "router", "objective": "Decide how to proceed"},
+			"closed":      map[string]any{"agent": "router", "objective": "Record completion"},
 		},
-		"edges":     []string{"selected->implemented", "selected->abandoned", "implemented->delivered", "implemented->selected"},
-		"terminal":  []string{"delivered", "abandoned"},
+		"edges": []string{
+			"selected->implemented", "selected->disposition",
+			"implemented->closed", "implemented->selected",
+			"disposition->selected", "disposition->implemented", "disposition->closed",
+		},
+		"terminal":  []string{"closed"},
 		"rationale": "The selected outcome decides whether the change is implemented.",
 	}
 	encoded, err := json.MarshalIndent(route, "", "  ")

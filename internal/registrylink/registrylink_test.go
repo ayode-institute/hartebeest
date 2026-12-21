@@ -24,73 +24,84 @@ func linkTarget(t *testing.T, link string) string {
 	return filepath.Clean(filepath.Join(filepath.Dir(link), target))
 }
 
-func TestIndexesMoveTheLeafBetweenBuckets(t *testing.T) {
+func TestIndexesMoveTheLeafBetweenExactlyOneBucket(t *testing.T) {
 	root := t.TempDir()
 	leaf := filepath.Join(root, "proj", "00", "00", "00", "01", "proj-00000001")
 	if err := os.MkdirAll(leaf, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	live := filepath.Join(root, LiveDirectory, "proj-00000001")
-	suspended := filepath.Join(root, SuspendedDirectory, "proj-00000001")
-	succeeded := filepath.Join(root, SucceededDirectory, "proj-00000001")
+	key := filepath.Base(leaf)
+	links := map[string]string{
+		"live":      filepath.Join(root, LiveDirectory, key),
+		"attention": filepath.Join(root, AttentionDirectory, key),
+		"waiting":   filepath.Join(root, WaitingDirectory, key),
+		"succeeded": filepath.Join(root, SucceededDirectory, key),
+		"closed":    filepath.Join(root, ClosedDirectory, key),
+	}
+	only := func(want string) {
+		t.Helper()
+		for name, link := range links {
+			_, err := os.Lstat(link)
+			if name == want {
+				if err != nil {
+					t.Fatalf("%s link missing: %v", name, err)
+				}
+				if got := linkTarget(t, link); got != leaf {
+					t.Fatalf("%s target = %q, want %q", name, got, leaf)
+				}
+				continue
+			}
+			if !os.IsNotExist(err) {
+				t.Fatalf("%s link survived while %s was expected: %v", name, want, err)
+			}
+		}
+	}
 
 	if err := Live(root, leaf); err != nil {
 		t.Fatal(err)
 	}
-	if got := linkTarget(t, live); got != leaf {
-		t.Fatalf("live target = %q, want %q", got, leaf)
-	}
+	only("live")
 
-	if err := Suspended(root, leaf); err != nil {
+	if err := Suspend(root, leaf, BucketAttention); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(live); !os.IsNotExist(err) {
-		t.Fatalf("a stopped route kept its live link: %v", err)
-	}
-	if got := linkTarget(t, suspended); got != leaf {
-		t.Fatalf("suspended target = %q, want %q", got, leaf)
-	}
+	only("attention")
 
-	if err := Succeeded(root, leaf); err != nil {
+	if err := Suspend(root, leaf, BucketWaiting); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(suspended); !os.IsNotExist(err) {
-		t.Fatalf("a completed route stayed suspended: %v", err)
-	}
-	if got := linkTarget(t, succeeded); got != leaf {
-		t.Fatalf("succeeded target = %q, want %q", got, leaf)
-	}
+	only("waiting")
 
-	if err := ClearFinished(root, leaf); err != nil {
+	if err := Finish(root, leaf, BucketSucceeded); err != nil {
 		t.Fatal(err)
 	}
-	for _, link := range []string{suspended, succeeded} {
+	only("succeeded")
+
+	if err := Finish(root, leaf, BucketClosed); err != nil {
+		t.Fatal(err)
+	}
+	only("closed")
+
+	if err := Clear(root, leaf); err != nil {
+		t.Fatal(err)
+	}
+	for name, link := range links {
 		if _, err := os.Lstat(link); !os.IsNotExist(err) {
-			t.Fatalf("clear left %s: %v", link, err)
+			t.Fatalf("clear left %s: %v", name, err)
 		}
 	}
 }
 
-func TestAbandonedTerminalStaysInTheAttentionIndex(t *testing.T) {
+func TestSuspensionAndFinishRefuseTheWrongBucket(t *testing.T) {
 	root := t.TempDir()
 	leaf := filepath.Join(root, "proj", "proj-00000001")
 	if err := os.MkdirAll(leaf, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Terminal(root, leaf, AbandonedTerminal); err != nil {
-		t.Fatal(err)
+	if err := Suspend(root, leaf, BucketSucceeded); err == nil {
+		t.Fatal("a suspension was accepted into the succeeded index")
 	}
-	if _, err := os.Lstat(filepath.Join(root, SuspendedDirectory, "proj-00000001")); err != nil {
-		t.Fatalf("an abandoned route is not in the attention index: %v", err)
-	}
-	other := filepath.Join(root, "proj2", "proj2-00000002")
-	if err := os.MkdirAll(other, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := Terminal(root, other, "delivered"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(filepath.Join(root, SucceededDirectory, "proj2-00000002")); err != nil {
-		t.Fatalf("a delivered route is not in the completed index: %v", err)
+	if err := Finish(root, leaf, BucketAttention); err == nil {
+		t.Fatal("a terminal was accepted into the attention index")
 	}
 }

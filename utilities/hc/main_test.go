@@ -47,75 +47,292 @@ const testAgents = `{
 }`
 
 const testMachine = `{
-  "version": 1,
+  "version": 2,
   "id": "repository-change",
   "start": "planned",
   "states": {
     "planned": {
-      "agents": ["planner"],
-      "next": [
-        {"to": "plan-reviewed", "when": [{"evidence": "plan.accepted", "field": "status", "equals": "accepted"}]},
-        {"to": "needs-human", "when": [{"evidence": "plan.accepted", "field": "status", "equals": "refused"}]}
+      "agents": [
+        "planner"
       ],
-      "exit": ["plan.accepted"],
-      "evidence": {"plan.accepted": {"status": "string", "plan": "string"}}
+      "next": [
+        {
+          "to": "plan-reviewed",
+          "when": [
+            {
+              "evidence": "plan.accepted",
+              "field": "status",
+              "equals": "accepted"
+            }
+          ]
+        },
+        {
+          "to": "disposition",
+          "when": [
+            {
+              "evidence": "plan.accepted",
+              "field": "status",
+              "equals": "refused"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "plan.accepted"
+      ],
+      "evidence": {
+        "plan.accepted": {
+          "status": "string",
+          "plan": "string"
+        }
+      }
     },
     "plan-reviewed": {
-      "agents": ["plan-reviewer"],
-      "next": [
-        {"to": "implemented", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "approve"}]},
-        {"to": "planned", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "revise"}]},
-        {"to": "needs-human", "when": [{"evidence": "plan-review.verdict", "field": "routing", "equals": "blocked"}]}
+      "agents": [
+        "plan-reviewer"
       ],
-      "exit": ["plan-review.verdict"],
-      "evidence": {"plan-review.verdict": {"routing": "string", "findings": "array"}}
+      "next": [
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "approve"
+            }
+          ]
+        },
+        {
+          "to": "planned",
+          "when": [
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "revise"
+            }
+          ]
+        },
+        {
+          "to": "disposition",
+          "when": [
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "blocked"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "plan-review.verdict"
+      ],
+      "evidence": {
+        "plan-review.verdict": {
+          "routing": "string",
+          "findings": "array"
+        }
+      }
     },
     "implemented": {
-      "agents": ["implementer"],
-      "next": [
-        {"to": "reviewed", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "complete"}]},
-        {"to": "planned", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "replan"}]},
-        {"to": "needs-human", "when": [{"evidence": "change.checkpointed", "field": "status", "equals": "refused"}]}
+      "agents": [
+        "implementer"
       ],
-      "exit": ["change.checkpointed"],
-      "evidence": {"change.checkpointed": {"status": "string", "commit": "string", "check": "string"}}
+      "next": [
+        {
+          "to": "reviewed",
+          "when": [
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "complete"
+            }
+          ]
+        },
+        {
+          "to": "planned",
+          "when": [
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "replan"
+            }
+          ]
+        },
+        {
+          "to": "disposition",
+          "when": [
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "refused"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "change.checkpointed"
+      ],
+      "evidence": {
+        "change.checkpointed": {
+          "status": "string",
+          "commit": "string",
+          "check": "string"
+        }
+      }
     },
     "reviewed": {
-      "agents": ["reviewer"],
-      "next": [
-        {"to": "merged", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "approve"}]},
-        {"to": "implemented", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "request_changes"}]},
-        {"to": "needs-human", "when": [{"evidence": "change-review.verdict", "field": "verdict", "equals": "blocked"}]}
+      "agents": [
+        "reviewer"
       ],
-      "exit": ["change-review.verdict"],
-      "evidence": {"change-review.verdict": {"verdict": "string", "findings": "array"}}
+      "next": [
+        {
+          "to": "merged",
+          "when": [
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "approve"
+            }
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "request_changes"
+            }
+          ]
+        },
+        {
+          "to": "disposition",
+          "when": [
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "blocked"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "change-review.verdict"
+      ],
+      "evidence": {
+        "change-review.verdict": {
+          "verdict": "string",
+          "findings": "array"
+        }
+      }
     },
     "merged": {
-      "agents": ["merger"],
-      "next": [
-        {"to": "succeeded", "when": [{"evidence": "change.merged", "field": "status", "equals": "merged"}]},
-        {"to": "needs-human", "when": [{"evidence": "change.merged", "field": "status", "equals": "refused"}]}
+      "agents": [
+        "merger"
       ],
-      "exit": ["change.merged"],
-      "evidence": {"change.merged": {"status": "string", "commit": "string"}}
+      "next": [
+        {
+          "to": "closed",
+          "when": [
+            {
+              "evidence": "change.merged",
+              "field": "status",
+              "equals": "merged"
+            }
+          ]
+        },
+        {
+          "to": "disposition",
+          "when": [
+            {
+              "evidence": "change.merged",
+              "field": "status",
+              "equals": "refused"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "change.merged"
+      ],
+      "evidence": {
+        "change.merged": {
+          "status": "string",
+          "commit": "string"
+        }
+      }
     },
-    "succeeded": {
-      "agents": ["merger"],
-      "next": [],
-      "exit": ["route.succeeded"],
-      "evidence": {"route.succeeded": {"status": "string"}}
+    "disposition": {
+      "agents": [
+        "planner"
+      ],
+      "next": [
+        {
+          "to": "planned",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "revise"
+            }
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "resume"
+            }
+          ]
+        },
+        {
+          "to": "closed",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "close"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "work.disposition"
+      ],
+      "evidence": {
+        "work.disposition": {
+          "outcome": "string"
+        }
+      }
     },
-    "needs-human": {
-      "agents": ["planner"],
+    "closed": {
+      "agents": [
+        "planner"
+      ],
       "next": [],
-      "exit": ["work.needs-human"],
-      "evidence": {"work.needs-human": {"reason": "string"}}
+      "exit": [
+        "route.closed"
+      ],
+      "evidence": {
+        "route.closed": {
+          "outcome": "string",
+          "delivered": "boolean"
+        }
+      }
     }
   },
-  "terminal": ["succeeded", "needs-human"],
+  "terminalStates": [
+    "closed"
+  ],
+  "holdingStates": [
+    "disposition"
+  ],
   "maxVisits": 4,
-  "onExhausted": "needs-human"
-}`
+  "onExhausted": "disposition"
+}
+`
 
 func fixture(t *testing.T) string {
 	t.Helper()
@@ -158,7 +375,7 @@ func TestValidateAcceptsRepositoryWorkflow(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("validate = %d; stderr:\n%s", code, stderr)
 	}
-	if !strings.Contains(stdout, "6 agents") || !strings.Contains(stdout, "succeeded, needs-human") {
+	if !strings.Contains(stdout, "6 agents") || !strings.Contains(stdout, "closed") {
 		t.Fatalf("unexpected summary: %q", stdout)
 	}
 }
@@ -167,9 +384,14 @@ func TestValidateRejectsMergedTerminal(t *testing.T) {
 	root := fixture(t)
 	doc := readMachine(t, root)
 	states := doc["states"].(map[string]any)
-	delete(states, "succeeded")
+	delete(states, "closed")
+	states["disposition"].(map[string]any)["next"] = []any{
+		map[string]any{"to": "merged", "when": []any{map[string]any{"evidence": "work.disposition", "field": "outcome", "equals": "close"}}},
+	}
 	states["merged"].(map[string]any)["next"] = []any{}
-	doc["terminal"] = []any{"merged", "needs-human"}
+	doc["terminalStates"] = []any{"merged"}
+	delete(doc, "holdingStates")
+	delete(doc, "onExhausted")
 	writeMachine(t, root, doc)
 
 	code, _, stderr := runHC(t, "validate", "--root", root)
@@ -183,7 +405,7 @@ func TestValidateRejectsMergedTerminal(t *testing.T) {
 
 func TestValidateRejectsUnknownTerminal(t *testing.T) {
 	root := fixture(t)
-	body := strings.ReplaceAll(testMachine, "needs-human", "archived")
+	body := strings.ReplaceAll(testMachine, "\"closed\"", "\"archived\"")
 	writeFile(t, filepath.Join(root, agentsDirectory, machineFile), body)
 	code, _, stderr := runHC(t, "validate", "--root", root)
 	if code == 0 {
@@ -306,7 +528,15 @@ func boardEdges() map[string]any {
 		"implemented->planned":       map[string]any{"status": "Sprint Selected"},
 		"reviewed->merged":           map[string]any{"status": "Ready for Development Deployment"},
 		"reviewed->implemented":      map[string]any{"status": "Development"},
-		"merged->succeeded":          map[string]any{},
+		"merged->closed":             map[string]any{},
+		"planned->disposition":       map[string]any{"status": "Sprint Selected"},
+		"plan-reviewed->disposition": map[string]any{"status": "Development"},
+		"implemented->disposition":   map[string]any{"status": "Development"},
+		"reviewed->disposition":      map[string]any{"status": "Development"},
+		"merged->disposition":        map[string]any{"status": "Ready for Development Deployment"},
+		"disposition->planned":       map[string]any{"status": "Sprint Selected"},
+		"disposition->implemented":   map[string]any{"status": "Development"},
+		"disposition->closed":        map[string]any{},
 	}
 }
 
@@ -340,7 +570,7 @@ func writeBoard(t *testing.T, root string, enabled bool, edges map[string]any) s
 		"edges":          edges,
 		"stops": map[string]any{
 			"removeEntrainedLabel": true,
-			"terminalStates":       []any{"needs-human"},
+			"terminalStates":       []any{"closed"},
 		},
 	}
 	writeJSONFile(t, filepath.Join(dir, "transition-map.json"), document)

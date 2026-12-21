@@ -402,3 +402,15 @@ func TestRunDirForReadyFileRefusesAStepWithoutAnEnvelope(t *testing.T) {
 		t.Fatal("a step directory without launch.json was accepted as a run")
 	}
 }
+
+func TestUsageAdvertisesTheCurrentDependencyAndDecisionFlags(t *testing.T) {
+	if strings.Contains(usage, "completed|abandoned") {
+		t.Fatal("usage advertises the retired completed/abandoned wake tokens")
+	}
+	if !strings.Contains(usage, "--wake-when terminal|outcome") {
+		t.Fatal("usage does not advertise the current wake condition")
+	}
+	if !strings.Contains(usage, "--decision-file PATH") {
+		t.Fatal("usage does not advertise the decision file")
+	}
+}

@@ -23,11 +23,12 @@ import (
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/planner"
+	"github.com/ayode-institute/hartebeest/internal/registrylink"
 	"github.com/ayode-institute/hartebeest/internal/route"
 )
 
 func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
-	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json"), evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"), evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json")})
+	fixture := newFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json"), evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"), evidenceReply("closed-1", "route.closed", "artifact-closed.json")})
 	freezeWorkflowStateDir(t, fixture)
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err != nil {
@@ -51,7 +52,7 @@ func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 	if len(journal.Entries()) != 5 {
 		t.Fatalf("journal should record each routing decision too: %d entries", len(journal.Entries()))
 	}
-	if workflow, err := readWorkflowRecord(planningFromFixture(t, fixture)); err != nil || workflow == nil || workflow.State != WorkflowCompleted {
+	if workflow, err := readWorkflowRecord(planningFromFixture(t, fixture)); err != nil || workflow == nil || workflow.Status != StatusTerminal || workflow.Terminal == nil || workflow.Terminal.Outcome != OutcomeDelivered {
 		t.Fatalf("workflow = %+v %v, want completed", workflow, err)
 	}
 	// The writer lock is held for the process's lifetime, so a test that reads the
@@ -94,31 +95,32 @@ func TestRunCompletesEveryStepAndResumesWithoutRepeating(t *testing.T) {
 // instance and its own evidence.
 // The revision bound is a backstop: an exhausted loop leaves for the declared
 // terminal, so the run ends in a terminal with a reason instead of halting.
-func TestAdvanceSendsAnExhaustedLoopToTheDeclaredTerminal(t *testing.T) {
-	m, err := machine.Parse([]byte(`{"version":1,"id":"loop","start":"a",
+func TestAdvanceSendsAnExhaustedLoopToTheDeclaredHoldingState(t *testing.T) {
+	m, err := machine.Parse([]byte(`{"version":2,"id":"loop","start":"a",
       "states":{
         "a":{"agents":["r"],"next":["b"],"exit":["e"]},
-        "b":{"agents":["r"],"next":["stop"],"exit":["f"]},
-        "stop":{"agents":["r"],"next":[],"exit":["g"]}},
-      "terminal":["stop"],"maxVisits":3,"onExhausted":"stop"}`))
+        "b":{"agents":["r"],"next":["hold","done"],"exit":["f"]},
+        "hold":{"agents":["r"],"next":["done"],"exit":["g"]},
+        "done":{"agents":["r"],"next":[],"exit":["h"]}},
+      "terminalStates":["done"],"holdingStates":["hold"],"maxVisits":3,"onExhausted":"hold"}`))
 	if err != nil {
 		t.Fatalf("machine: %v", err)
 	}
 	position := newWalk()
 	position.visits["b"] = 3
-	if _, next, err := advance(m, position, "a", nil); err != nil || next != "stop" {
-		t.Fatalf("next = %q, %v; want stop", next, err)
+	if _, next, err := advance(m, position, "a", nil); err != nil || next != "hold" {
+		t.Fatalf("next = %q, %v; want hold", next, err)
 	}
 }
 
 // Without a declared exhaustion terminal the bound still only stops the walk;
 // it never silently takes a different edge.
 func TestAdvanceLeavesTheEdgeAloneWithoutAnExhaustionTerminal(t *testing.T) {
-	m, err := machine.Parse([]byte(`{"version":1,"id":"loop","start":"a",
+	m, err := machine.Parse([]byte(`{"version":2,"id":"loop","start":"a",
       "states":{
         "a":{"agents":["r"],"next":["b"],"exit":["e"]},
         "b":{"agents":["r"],"next":[],"exit":["f"]}},
-      "terminal":["b"],"maxVisits":3}`))
+      "terminalStates":["b"],"maxVisits":3}`))
 	if err != nil {
 		t.Fatalf("machine: %v", err)
 	}
@@ -134,13 +136,15 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 		evidenceReply("selected-1", "work.selected", "loop-selected-1.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "loop-implemented-1.json"),
 		evidenceReply("selected-2", "work.selected", "loop-selected-2.json"),
-		evidenceReply("abandoned-1", "work.abandoned", "loop-abandoned-1.json"),
+		evidenceReply("disposition-1", "work.disposition", "loop-disposition-1.json"),
+		evidenceReply("closed-1", "route.closed", "loop-closed-1.json"),
 	})
 	for name, body := range map[string]string{
 		"loop-selected-1.json":    `{"outcome":"selected"}`,
 		"loop-implemented-1.json": `{"outcome":"retry"}`,
 		"loop-selected-2.json":    `{"outcome":"rejected"}`,
-		"loop-abandoned-1.json":   `{"outcome":"abandoned"}`,
+		"loop-disposition-1.json": `{"outcome":"close"}`,
+		"loop-closed-1.json":      `{"outcome":"delivered","delivered":true}`,
 	} {
 		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -151,14 +155,14 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if outcome.Terminal != "abandoned" {
-		t.Fatalf("terminal = %q; want abandoned", outcome.Terminal)
+	if outcome.Terminal != "closed" {
+		t.Fatalf("terminal = %q; want closed", outcome.Terminal)
 	}
 	got := make([]string, 0, len(outcome.Steps))
 	for _, step := range outcome.Steps {
 		got = append(got, step.StepID+"->"+step.To)
 	}
-	want := []string{"selected-1->implemented", "implemented-1->selected", "selected-2->abandoned", "abandoned-1->"}
+	want := []string{"selected-1->implemented", "implemented-1->selected", "selected-2->disposition", "disposition-1->closed", "closed-1->"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("walk = %v; want %v", got, want)
 	}
@@ -167,8 +171,8 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	workflow, err := readWorkflowRecord(planning)
-	if err != nil || workflow == nil || workflow.State != WorkflowNeedsHuman || workflow.Question == "" {
-		t.Fatalf("unauthorized abandon workflow = %+v %v, want needs-human", workflow, err)
+	if err != nil || workflow == nil || workflow.Status != StatusTerminal || workflow.Terminal == nil || workflow.Terminal.Outcome != OutcomeDelivered {
+		t.Fatalf("terminal workflow = %+v %v, want delivered", workflow, err)
 	}
 	journal, err := OpenJournal(filepath.Join(outcome.RunDir, "journal.jsonl"))
 	if err != nil {
@@ -181,7 +185,9 @@ func TestRunFollowsAnEdgeBackAndForwardsAgain(t *testing.T) {
 			reasons = append(reasons, entry.FromState+"->"+entry.ToState+" ("+entry.Reason+")")
 		}
 	}
-	if len(reasons) != 3 || !strings.Contains(reasons[1], "change.checkpointed.outcome equals \"retry\"") {
+	if len(reasons) != 4 || !strings.Contains(reasons[1], "change.checkpointed.outcome equals \"retry\"") ||
+		!strings.Contains(reasons[2], "work.selected.outcome equals \"rejected\"") ||
+		!strings.Contains(reasons[3], "work.disposition.outcome equals \"close\"") {
 		t.Fatalf("routing records = %v", reasons)
 	}
 }
@@ -193,8 +199,8 @@ func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
 		handoffReply("selected-1", "work.selected", "artifact-selected.json",
 			`{"to":"implemented","for":"implementer","summary":"The work is selected; implement it.","must":["leave a checkpoint commit"],"mustNot":["reopen the selection"]}`),
 		handoffReply("implemented-1", "change.checkpointed", "artifact-implemented.json",
-			`{"to":"delivered","for":"router","summary":"Implemented and checkpointed.","read":[{"artifact":"artifact-implemented.json","why":"the checkpoint","range":"1-1"}]}`),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+			`{"to":"closed","for":"router","summary":"Implemented and checkpointed.","read":[{"artifact":"artifact-implemented.json","why":"the checkpoint","range":"1-1"}]}`),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	})
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err != nil {
@@ -231,7 +237,7 @@ func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
 	if !strings.Contains(string(implemented), "no coordinator MCP server") {
 		t.Fatal("the prompt does not state what the run supplies")
 	}
-	delivered := mustRead(t, filepath.Join(outcome.RunDir, "steps", "delivered-1", "prompt.txt"))
+	delivered := mustRead(t, filepath.Join(outcome.RunDir, "steps", "closed-1", "prompt.txt"))
 	if !strings.Contains(string(delivered), "Implemented and checkpointed.") {
 		t.Fatal("the second brief was not delivered")
 	}
@@ -249,7 +255,7 @@ func TestRunReachesTheExhaustionTerminalPastAClosedEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	document["maxVisits"] = 2
-	document["onExhausted"] = "abandoned"
+	document["onExhausted"] = "disposition"
 	bounded, err := json.Marshal(document)
 	if err != nil {
 		t.Fatal(err)
@@ -260,23 +266,30 @@ func TestRunReachesTheExhaustionTerminalPastAClosedEdge(t *testing.T) {
 		evidenceReply("selected-2", "work.selected", "artifact-selected.json"),
 		handoffReply("implemented-2", "change.checkpointed", "artifact-retry.json",
 			`{"to":"selected","for":"router","summary":"Re-plan with the reviewer's findings."}`),
-		evidenceReply("abandoned-1", "work.abandoned", "artifact-selected.json"),
+		evidenceReply("disposition-1", "work.disposition", "artifact-disposition.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, "", string(bounded))
-	if err := os.WriteFile(filepath.Join(fixture.target, "artifact-retry.json"), []byte("{\"outcome\":\"retry\"}\n"), 0600); err != nil {
-		t.Fatal(err)
+	for name, body := range map[string]string{
+		"artifact-retry.json":       `{"outcome":"retry"}`,
+		"artifact-disposition.json": `{"outcome":"close"}`,
+		"artifact-closed.json":      `{"outcome":"delivered","delivered":true}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	leaf := writeLeafRecord(t, filepath.Dir(fixture.planning), fixture.registryRoot, "project", 1)
 	outcome, runErr := Run(context.Background(), fixture.options(fixture.planning))
 	if runErr != nil {
 		t.Fatalf("the exhaustion terminal was refused: %v", runErr)
 	}
-	if outcome.Terminal != "abandoned" {
-		t.Fatalf("terminal = %q, want abandoned", outcome.Terminal)
+	if outcome.Terminal != "closed" {
+		t.Fatalf("terminal = %q, want closed", outcome.Terminal)
 	}
-	if _, linkErr := os.Readlink(filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))); linkErr != nil {
-		t.Fatalf("an abandoned terminal left no attention link: %v", linkErr)
+	if _, linkErr := os.Readlink(filepath.Join(fixture.registryRoot, "_succeeded", filepath.Base(leaf))); linkErr != nil {
+		t.Fatalf("a delivered terminal left no success link: %v", linkErr)
 	}
-	prompt := string(mustRead(t, filepath.Join(outcome.RunDir, "steps", "abandoned-1", "prompt.txt")))
+	prompt := string(mustRead(t, filepath.Join(outcome.RunDir, "steps", "closed-1", "prompt.txt")))
 	if strings.Contains(prompt, "Re-plan with the reviewer's findings.") || strings.Contains(prompt, "## Brief from the previous phase") {
 		t.Fatal("the exhaustion terminal received the closed edge's brief")
 	}
@@ -305,7 +318,7 @@ func TestBudgetStopDoesNotSpendTheBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	document["maxVisits"] = 1
-	document["onExhausted"] = "abandoned"
+	document["onExhausted"] = "disposition"
 	bounded, err := json.Marshal(document)
 	if err != nil {
 		t.Fatal(err)
@@ -448,7 +461,7 @@ func TestRequireBriefArms(t *testing.T) {
 func TestRunRefusesABriefForAPhaseItDoesNotRouteTo(t *testing.T) {
 	fixture := newFixture(t, []string{
 		handoffReply("selected-1", "work.selected", "artifact-selected.json",
-			`{"to":"delivered","for":"router","summary":"addressed to a phase this evidence never reaches"}`),
+			`{"to":"closed","for":"router","summary":"addressed to a phase this evidence never reaches"}`),
 	})
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
 	if err == nil || !strings.Contains(err.Error(), "handoff addresses") {
@@ -486,9 +499,9 @@ func TestRunRefusesABriefFromATerminalState(t *testing.T) {
 		handoffReply("selected-1", "work.selected", "artifact-selected.json",
 			`{"to":"implemented","for":"implementer","summary":"selected"}`),
 		handoffReply("implemented-1", "change.checkpointed", "artifact-implemented.json",
-			`{"to":"delivered","for":"router","summary":"implemented"}`),
-		handoffReply("delivered-1", "delivery.recorded", "artifact-delivered.json",
-			`{"to":"delivered","for":"router","summary":"a terminal step owes nobody a brief"}`),
+			`{"to":"closed","for":"router","summary":"implemented"}`),
+		handoffReply("closed-1", "route.closed", "artifact-closed.json",
+			`{"to":"closed","for":"router","summary":"a terminal step owes nobody a brief"}`),
 	})
 	if _, err := Run(context.Background(), fixture.options(fixture.planning)); err == nil || !strings.Contains(err.Error(), "terminal state") {
 		t.Fatalf("a terminal step's brief was accepted: %v", err)
@@ -639,7 +652,7 @@ func newFixtureWithLockedSteps(t *testing.T, replies []string, storageRoot strin
 	for name, outcome := range map[string]string{
 		"artifact-selected.json":    `{"outcome":"selected"}`,
 		"artifact-implemented.json": `{"outcome":"complete"}`,
-		"artifact-delivered.json":   `{"outcome":"delivered"}`,
+		"artifact-closed.json":      `{"outcome":"delivered","delivered":true}`,
 	} {
 		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(outcome+"\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -732,7 +745,7 @@ func newFixtureWithMachine(t *testing.T, replies []string, storageRoot, machine 
 	for name, outcome := range map[string]string{
 		"artifact-selected.json":    `{"outcome":"selected"}`,
 		"artifact-implemented.json": `{"outcome":"complete"}`,
-		"artifact-delivered.json":   `{"outcome":"delivered"}`,
+		"artifact-closed.json":      `{"outcome":"delivered","delivered":true}`,
 	} {
 		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(outcome+"\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -841,8 +854,8 @@ func routeDocumentWith(t *testing.T, machinePath string, locks map[string][]stri
 			steps := map[string]any{
 				"selected":    map[string]any{"agent": "router", "objective": "Select the work"},
 				"implemented": map[string]any{"agent": "implementer", "objective": "Implement the change"},
-				"delivered":   map[string]any{"agent": "router", "objective": "Record delivery"},
-				"abandoned":   map[string]any{"agent": "router", "objective": "Record abandonment"},
+				"disposition": map[string]any{"agent": "router", "objective": "Decide how to proceed"},
+				"closed":      map[string]any{"agent": "router", "objective": "Record completion"},
 			}
 			for state, keys := range locks {
 				step, ok := steps[state].(map[string]any)
@@ -853,8 +866,12 @@ func routeDocumentWith(t *testing.T, machinePath string, locks map[string][]stri
 			}
 			return steps
 		}(),
-		"edges":     []string{"selected->implemented", "selected->abandoned", "implemented->delivered", "implemented->selected"},
-		"terminal":  []string{"delivered", "abandoned"},
+		"edges": []string{
+			"selected->implemented", "selected->disposition",
+			"implemented->closed", "implemented->selected",
+			"disposition->selected", "disposition->implemented", "disposition->closed",
+		},
+		"terminal":  []string{"closed"},
 		"rationale": "The selected outcome decides whether the change is implemented.",
 	}
 	if len(spans) > 0 {
@@ -985,7 +1002,7 @@ func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
 	fixture := newFixtureWithStorage(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	}, t.TempDir())
 	runDir := filepath.Dir(fixture.planning)
 	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
@@ -994,7 +1011,7 @@ func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if outcome.Terminal != "delivered" {
+	if outcome.Terminal != "closed" {
 		t.Fatalf("terminal = %q", outcome.Terminal)
 	}
 	rows, err := readStateRows(leaf)
@@ -1007,10 +1024,10 @@ func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
 	if rows[0].From != "selected" || rows[0].To != "implemented" || rows[0].Decision != "selected" {
 		t.Fatalf("first row = %+v", rows[0])
 	}
-	if rows[1].From != "implemented" || rows[1].To != "delivered" || rows[1].Decision != "complete" {
+	if rows[1].From != "implemented" || rows[1].To != "closed" || rows[1].Decision != "complete" {
 		t.Fatalf("second row = %+v", rows[1])
 	}
-	if !rows[2].Terminal || rows[2].From != "delivered" || rows[2].To != "delivered" {
+	if !rows[2].Terminal || rows[2].From != "closed" || rows[2].To != "closed" {
 		t.Fatalf("terminal row = %+v", rows[2])
 	}
 	for index, row := range rows {
@@ -1042,7 +1059,7 @@ func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
 	if err := json.Unmarshal(raw, &verdict); err != nil {
 		t.Fatal(err)
 	}
-	if !verdict.Terminal || verdict.State != "delivered" || verdict.Outcome != "completed" {
+	if !verdict.Terminal || verdict.State != "closed" || verdict.Outcome != "delivered" {
 		t.Fatalf("verdict = %+v", verdict)
 	}
 
@@ -1055,7 +1072,7 @@ func TestRunUnderStorageRootWritesStateMirrorsAndReconciles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if report.State == nil || !report.State.Terminal || report.State.Step != "delivered-1" {
+	if report.State == nil || !report.State.Terminal || report.State.Step != "closed-1" {
 		t.Fatalf("status state = %+v", report.State)
 	}
 	reconciled, err := readStateRows(leaf)
@@ -1097,16 +1114,16 @@ func TestRunWritesAStoppedStateRow(t *testing.T) {
 		t.Fatalf("the completion row = %+v", rows[0])
 	}
 	// The stop also parks the leaf in the suspension index, with a relative target.
-	link := filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))
+	link := filepath.Join(fixture.registryRoot, "_attention", filepath.Base(leaf))
 	target, linkErr := os.Readlink(link)
 	if linkErr != nil {
-		t.Fatalf("the stop left no suspension link: %v", linkErr)
+		t.Fatalf("the stop left no attention link: %v", linkErr)
 	}
 	if filepath.IsAbs(target) {
-		t.Fatalf("suspension target is absolute: %q", target)
+		t.Fatalf("attention target is absolute: %q", target)
 	}
 	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != filepath.Clean(leaf) {
-		t.Fatalf("suspension target = %q, want the leaf %q", resolved, leaf)
+		t.Fatalf("attention target = %q, want the leaf %q", resolved, leaf)
 	}
 	if _, liveErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(liveErr) {
 		t.Fatalf("a stopped route kept its live link: %v", liveErr)
@@ -1118,18 +1135,18 @@ func TestRunMarksASucceededTerminal(t *testing.T) {
 	fixture := newFixture(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
-		evidenceReply("delivered-1", "delivery.recorded", "artifact-delivered.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	})
 	runDir := filepath.Dir(fixture.planning)
 	leaf := writeLeafRecord(t, runDir, fixture.registryRoot, "project", 1)
 	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
-	if err != nil || outcome.Terminal != "delivered" {
+	if err != nil || outcome.Terminal != "closed" {
 		t.Fatalf("terminal = %q err = %v", outcome.Terminal, err)
 	}
 	if _, linkErr := os.Readlink(filepath.Join(fixture.registryRoot, "_succeeded", filepath.Base(leaf))); linkErr != nil {
 		t.Fatalf("a completed route left no success link: %v", linkErr)
 	}
-	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_suspended", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
+	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_attention", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
 		t.Fatalf("a completed route is marked suspended: %v", linkErr)
 	}
 	if _, linkErr := os.Lstat(filepath.Join(fixture.registryRoot, "_live", filepath.Base(leaf))); !os.IsNotExist(linkErr) {
@@ -1146,20 +1163,20 @@ func TestFinishedIndexesMarkOneBucketPerLeaf(t *testing.T) {
 		t.Fatal(err)
 	}
 	planning := planningRecord{RegistryRoot: root}
-	suspended := filepath.Join(root, "_suspended", "proj-00000001")
+	attention := filepath.Join(root, "_attention", "proj-00000001")
 	succeeded := filepath.Join(root, "_succeeded", "proj-00000001")
 
-	markSuspended(planning, leaf)
-	if _, err := os.Readlink(suspended); err != nil {
-		t.Fatalf("no suspension link: %v", err)
+	markSuspended(planning, leaf, registrylink.BucketAttention)
+	if _, err := os.Readlink(attention); err != nil {
+		t.Fatalf("no attention link: %v", err)
 	}
 	if _, err := os.Lstat(succeeded); !os.IsNotExist(err) {
 		t.Fatalf("a suspended leaf is also in the succeeded index: %v", err)
 	}
 
-	markSucceeded(planning, leaf)
-	if _, err := os.Lstat(suspended); !os.IsNotExist(err) {
-		t.Fatalf("the suspension link survived success: %v", err)
+	markTerminal(planning, leaf, TerminalCompletion{Outcome: OutcomeDelivered, Delivered: true})
+	if _, err := os.Lstat(attention); !os.IsNotExist(err) {
+		t.Fatalf("the attention link survived completion: %v", err)
 	}
 	target, err := os.Readlink(succeeded)
 	if err != nil {
@@ -1260,40 +1277,99 @@ func TestRunMarksTheLeafLiveWhileItsStepRuns(t *testing.T) {
 	}
 }
 
-// A negative terminal is abandoned only when the operator's authorized decision
-// is present. Without it the writer parks the workflow at needs-human.
-func TestRunRecordsAnAuthorizedAbandonedTerminal(t *testing.T) {
+// A non-delivery terminal is recorded only when the route's authorised decision
+// is present. The route closes at its declared terminal with the outcome.
+func TestRunRecordsAnAuthorisedNonDeliveryTerminal(t *testing.T) {
 	fixture := newFixture(t, []string{
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
 		evidenceReply("selected-2", "work.selected", "artifact-selected-2.json"),
-		evidenceReply("abandoned-1", "work.abandoned", "artifact-abandoned.json"),
+		evidenceReply("disposition-1", "work.disposition", "artifact-disposition.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
 	})
 	for name, body := range map[string]string{
 		"artifact-selected.json":    `{"outcome":"selected"}`,
 		"artifact-implemented.json": `{"outcome":"retry"}`,
 		"artifact-selected-2.json":  `{"outcome":"rejected"}`,
-		"artifact-abandoned.json":   `{"outcome":"abandoned"}`,
+		"artifact-disposition.json": `{"outcome":"close"}`,
+		"artifact-closed.json":      `{"outcome":"withdrawn","delivered":false,"authorizedBy":"human:operator","reason":"scope withdrawn","decidedAt":"2026-12-18T20:00:00Z"}`,
 	} {
 		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	freezeWorkflowStateDir(t, fixture)
+	decisionPath := filepath.Join(t.TempDir(), "decision.json")
+	decision := `{"v":1,"decision":"disposition","outcome":"withdrawn","authorizedBy":"human:operator","reason":"scope withdrawn","decidedAt":"2026-12-18T20:00:00Z"}`
+	if err := os.WriteFile(decisionPath, []byte(decision), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	options := fixture.options(fixture.planning)
-	options.AbandonedBy = "human:operator"
-	options.AbandonReason = "scope withdrawn"
-	options.DecidedAt = "2026-12-18T20:00:00Z"
+	options.DecisionPath = decisionPath
 	outcome, err := Run(context.Background(), options)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if outcome.Terminal != "abandoned" {
-		t.Fatalf("terminal = %q, want abandoned", outcome.Terminal)
+	if outcome.Terminal != "closed" {
+		t.Fatalf("terminal = %q, want closed", outcome.Terminal)
 	}
 	workflow, err := readWorkflowRecord(planningFromFixture(t, fixture))
-	if err != nil || workflow == nil || workflow.State != WorkflowAbandoned ||
-		workflow.AbandonedBy != "human:operator" || workflow.AbandonReason != "scope withdrawn" {
+	if err != nil || workflow == nil || workflow.Status != StatusTerminal ||
+		workflow.Terminal == nil || workflow.Terminal.Outcome != OutcomeWithdrawn ||
+		workflow.Terminal.AuthorizedBy != "human:operator" || workflow.Terminal.Reason != "scope withdrawn" {
 		t.Fatalf("workflow = %+v %v", workflow, err)
+	}
+}
+
+// A holding state's authorised abandon is the route decision: it closes in the
+// same run, without a separate --decision-file, and the archivist copies it.
+func TestAHoldingDecisionClosesInTheSameRun(t *testing.T) {
+	const holdingMachine = `{
+  "version": 2, "id": "holding-close", "start": "selected",
+  "states": {
+    "selected": {"agents": ["router"], "next": [
+      {"to": "implemented", "when": [{"evidence": "work.selected", "field": "outcome", "equals": "selected"}]},
+      {"to": "disposition", "when": [{"evidence": "work.selected", "field": "outcome", "equals": "rejected"}]}
+    ], "exit": ["work.selected"]},
+    "implemented": {"agents": ["implementer"], "next": [
+      {"to": "closed", "when": [{"evidence": "change.checkpointed", "field": "outcome", "equals": "complete"}]},
+      {"to": "selected", "when": [{"evidence": "change.checkpointed", "field": "outcome", "equals": "retry"}]}
+    ], "exit": ["change.checkpointed"]},
+    "disposition": {"agents": ["router"], "next": [
+      {"to": "selected", "when": [{"evidence": "findings.disposed", "field": "outcome", "equals": "revise"}]},
+      {"to": "implemented", "when": [{"evidence": "findings.disposed", "field": "outcome", "equals": "resume"}]},
+      {"to": "closed", "when": [{"evidence": "findings.disposed", "field": "outcome", "equals": "abandon"}]}
+    ], "exit": ["findings.disposed"]},
+    "closed": {"agents": ["router"], "next": [], "exit": ["route.closed"]}
+  },
+  "terminalStates": ["closed"], "holdingStates": ["disposition"], "maxVisits": 4, "onExhausted": "disposition"
+}`
+	fixture := newFixtureWithMachine(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected-rejected.json"),
+		evidenceReply("disposition-1", "findings.disposed", "artifact-disposition.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
+	}, "", holdingMachine)
+	freezeWorkflowStateDir(t, fixture)
+	for name, body := range map[string]string{
+		"artifact-selected-rejected.json": `{"outcome":"rejected"}`,
+		"artifact-disposition.json":       `{"outcome":"abandon","findings":[],"terminalOutcome":"withdrawn","authorizedBy":"human:operator","reason":"scope withdrawn","decidedAt":"2026-12-21T10:00:00Z"}`,
+		"artifact-closed.json":            `{"outcome":"withdrawn","delivered":false,"authorizedBy":"human:operator","reason":"scope withdrawn","decidedAt":"2026-12-21T10:00:00Z","steps":[]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(fixture.target, name), []byte(body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Terminal != "closed" {
+		t.Fatalf("terminal = %q, want closed", outcome.Terminal)
+	}
+	workflow, err := readWorkflowRecord(planningFromFixture(t, fixture))
+	if err != nil || workflow == nil || workflow.Status != StatusTerminal ||
+		workflow.Terminal == nil || workflow.Terminal.Outcome != OutcomeWithdrawn ||
+		workflow.Terminal.AuthorizedBy != "human:operator" {
+		t.Fatalf("workflow = %+v err = %v, want the in-run authorised close", workflow, err)
 	}
 }

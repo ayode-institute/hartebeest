@@ -66,9 +66,9 @@ const (
 	boardAdaptorFile  = "transition-adaptor.py"
 	boardHookFile     = "enqueue-transition.sh"
 
-	routePlannerAgent  = "route-planner"
-	succeededTerminal  = "succeeded"
-	needsHumanTerminal = "needs-human"
+	routePlannerAgent = "route-planner"
+	closedTerminal    = "closed"
+	dispositionState  = "disposition"
 )
 
 // roleFiles are the four files every repository role must declare, in the
@@ -85,11 +85,10 @@ var roleFiles = []string{
 var agentName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 // terminalNames are the only names a repository machine may use for a
-// terminal state. A successful walk ends at succeeded; an outcome that needs
-// an operator ends at needs-human. "merged" is a step, never a terminal.
+// terminal state. This repository has one terminal, closed; the holding state
+// is disposition. "merged" is a step, never a terminal.
 var terminalNames = map[string]bool{
-	succeededTerminal:  true,
-	needsHumanTerminal: true,
+	closedTerminal: true,
 }
 
 // source is the validated repository workflow hc reads.
@@ -179,7 +178,7 @@ func validateCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "valid %s: %d agents, %d states, terminals %s\n",
-		absolute, len(src.agents), len(src.machine.States), strings.Join(src.machine.Terminal, ", "))
+		absolute, len(src.agents), len(src.machine.States), strings.Join(src.machine.TerminalStates, ", "))
 	return 0
 }
 
@@ -222,7 +221,7 @@ func compileCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "compiled %s: %d agents, %d states, terminals %s\n",
-		destination, len(src.agents), len(src.machine.States), strings.Join(src.machine.Terminal, ", "))
+		destination, len(src.agents), len(src.machine.States), strings.Join(src.machine.TerminalStates, ", "))
 	return 0
 }
 
@@ -531,25 +530,26 @@ func validateMachine(m *machine.Machine, agents map[string]json.RawMessage) []er
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
 	terminals := map[string]bool{}
-	for _, terminal := range m.Terminal {
+	for _, terminal := range m.TerminalStates {
 		terminals[terminal] = true
 		if terminal == "merged" {
-			fail("%s/%s: %q is a step, not a terminal; end a successful walk at %q and an operator decision at %q",
-				agentsDirectory, machineFile, terminal, succeededTerminal, needsHumanTerminal)
+			fail("%s/%s: %q is a step, not a terminal; end every route at %q",
+				agentsDirectory, machineFile, terminal, closedTerminal)
 			continue
 		}
 		if !terminalNames[terminal] {
-			fail("%s/%s: terminal %q is not allowed; terminals are %q or %q",
-				agentsDirectory, machineFile, terminal, succeededTerminal, needsHumanTerminal)
+			fail("%s/%s: terminal %q is not allowed; the only terminal is %q",
+				agentsDirectory, machineFile, terminal, closedTerminal)
 		}
 	}
-	if len(m.Terminal) == 0 {
+	if len(m.TerminalStates) == 0 {
 		fail("%s/%s: machine declares no terminal", agentsDirectory, machineFile)
 	}
-	for _, required := range []string{succeededTerminal, needsHumanTerminal} {
-		if !terminals[required] {
-			fail("%s/%s: machine must declare terminal %q", agentsDirectory, machineFile, required)
-		}
+	if !terminals[closedTerminal] {
+		fail("%s/%s: machine must declare terminal %q", agentsDirectory, machineFile, closedTerminal)
+	}
+	if !m.IsHolding(dispositionState) {
+		fail("%s/%s: machine must declare %q as a holding state", agentsDirectory, machineFile, dispositionState)
 	}
 	for name, state := range m.States {
 		for _, agent := range state.Agents {
@@ -564,8 +564,8 @@ func validateMachine(m *machine.Machine, agents map[string]json.RawMessage) []er
 			}
 		}
 	}
-	if m.OnExhausted != "" && !terminals[m.OnExhausted] {
-		fail("%s/%s: onExhausted %q is not a declared terminal", agentsDirectory, machineFile, m.OnExhausted)
+	if m.OnExhausted != "" && !m.IsHolding(m.OnExhausted) {
+		fail("%s/%s: onExhausted %q must name a declared holding state", agentsDirectory, machineFile, m.OnExhausted)
 	}
 	return errs
 }
@@ -575,11 +575,11 @@ func validate(src *source) []error {
 	if src.machine == nil {
 		return errs
 	}
-	if _, ok := src.machine.States[succeededTerminal]; !ok {
-		errs = append(errs, fmt.Errorf("%s/%s: terminal %q is declared but has no state", agentsDirectory, machineFile, succeededTerminal))
+	if _, ok := src.machine.States[closedTerminal]; !ok {
+		errs = append(errs, fmt.Errorf("%s/%s: terminal %q is declared but has no state", agentsDirectory, machineFile, closedTerminal))
 	}
-	if _, ok := src.machine.States[needsHumanTerminal]; !ok {
-		errs = append(errs, fmt.Errorf("%s/%s: terminal %q is declared but has no state", agentsDirectory, machineFile, needsHumanTerminal))
+	if _, ok := src.machine.States[dispositionState]; !ok {
+		errs = append(errs, fmt.Errorf("%s/%s: holding state %q is declared but has no state", agentsDirectory, machineFile, dispositionState))
 	}
 	// The catalog enforces the role mission and the contract triple, and its
 	// digest view is the one the compiled configuration must match.
@@ -721,7 +721,7 @@ func validateBoard(src *source) []error {
 		fail("%s: enabled board project must declare owner, number, id, statusFieldId and statusOptions", where(boardMapFile))
 	}
 	terminals := map[string]bool{}
-	for _, terminal := range src.machine.Terminal {
+	for _, terminal := range src.machine.TerminalStates {
 		terminals[terminal] = true
 	}
 	stops := map[string]bool{}

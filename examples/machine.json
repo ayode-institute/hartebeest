@@ -1,58 +1,136 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "example-delivery",
   "start": "selected",
   "states": {
     "selected": {
-      "agents": ["router"],
+      "agents": [
+        "router"
+      ],
       "next": [
         {
           "to": "implemented",
           "when": [
-            {"evidence": "work.selected", "field": "outcome", "equals": "selected"}
+            {
+              "evidence": "work.selected",
+              "field": "outcome",
+              "equals": "selected"
+            }
           ],
           "requires": [
-            {"condition": "implementer:P2", "check": "checkout-present"}
+            {
+              "condition": "implementer:P2",
+              "check": "checkout-present"
+            }
           ]
         },
         {
-          "to": "abandoned",
+          "to": "disposition",
           "when": [
-            {"evidence": "work.selected", "field": "outcome", "equals": "rejected"}
+            {
+              "evidence": "work.selected",
+              "field": "outcome",
+              "equals": "rejected"
+            }
           ]
         }
       ],
-      "exit": ["work.selected"]
+      "exit": [
+        "work.selected"
+      ]
     },
     "implemented": {
-      "agents": ["implementer"],
+      "agents": [
+        "implementer"
+      ],
       "next": [
         {
-          "to": "delivered",
+          "to": "closed",
           "when": [
-            {"evidence": "change.checkpointed", "field": "outcome", "equals": "complete"}
+            {
+              "evidence": "change.checkpointed",
+              "field": "outcome",
+              "equals": "complete"
+            }
           ]
         },
         {
           "to": "selected",
           "when": [
-            {"evidence": "change.checkpointed", "field": "outcome", "equals": "retry"}
+            {
+              "evidence": "change.checkpointed",
+              "field": "outcome",
+              "equals": "retry"
+            }
           ]
         }
       ],
-      "exit": ["change.checkpointed"]
+      "exit": [
+        "change.checkpointed"
+      ]
     },
-    "delivered": {
-      "agents": ["router"],
-      "next": [],
-      "exit": ["delivery.recorded"]
+    "disposition": {
+      "agents": [
+        "router"
+      ],
+      "next": [
+        {
+          "to": "selected",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "revise"
+            }
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "resume"
+            }
+          ]
+        },
+        {
+          "to": "closed",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "close"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "work.disposition"
+      ]
     },
-    "abandoned": {
-      "agents": ["router"],
+    "closed": {
+      "agents": [
+        "router"
+      ],
       "next": [],
-      "exit": ["work.abandoned"]
+      "exit": [
+        "route.closed"
+      ],
+      "evidence": {
+        "route.closed": {
+          "outcome": "string",
+          "delivered": "boolean"
+        }
+      }
     }
   },
-  "terminal": ["delivered", "abandoned"],
-  "maxVisits": 2
+  "terminalStates": [
+    "closed"
+  ],
+  "holdingStates": [
+    "disposition"
+  ],
+  "maxVisits": 2,
+  "onExhausted": "disposition"
 }

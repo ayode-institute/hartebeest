@@ -80,12 +80,12 @@ usage:
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
-            [--depends-on REF] [--wake-when completed|abandoned]
+            [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
   hartebeest resume --run DIR              continue a run at its first incomplete step,
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
-            [--depends-on REF] [--wake-when completed|abandoned]
+            [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
   hartebeest status --run DIR              print a run's route and journal
             [--storage-root DIR]             (reconcile the issue leaf's @state rows)
   hartebeest archive --run DIR             write the run's archivist record
@@ -466,7 +466,8 @@ func machineCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "valid machine %s v%d\n", m.ID, m.Version)
 	fmt.Fprintf(stdout, "states %d %s\n", len(m.States), strings.Join(sortedKeys(m.States), " "))
-	fmt.Fprintf(stdout, "terminal %s\n", strings.Join(m.Terminal, " "))
+	fmt.Fprintf(stdout, "terminalStates %s\n", strings.Join(m.TerminalStates, " "))
+	fmt.Fprintf(stdout, "holdingStates %s\n", strings.Join(m.HoldingStates, " "))
 	fmt.Fprintf(stdout, "edges %d\n", countEdges(m))
 	fmt.Fprintf(stdout, "digest %s\n", m.Digest)
 	return nil
@@ -832,14 +833,12 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		"how long a blocked lease acquisition waits before retrying (backs off exponentially)")
 	leasePendingTimeout := set.Duration("lease-pending-timeout", execution.DefaultLeasePendingTimeout,
 		"how long a route may wait for a held lease before stopping (negative disables the deadline)")
-	abandonedBy := set.String("abandoned-by", "",
-		"authorized actor for an abandoned terminal (human:<identity> or policy:<name>)")
-	abandonReason := set.String("abandon-reason", "", "the authorized reason for an abandoned terminal")
-	decidedAt := set.String("decided-at", "", "RFC3339 decision time for an abandoned terminal (defaults to now)")
+	decisionFile := set.String("decision-file", "",
+		"the authorised decision record that resumes a suspended route or closes it with a non-delivery outcome")
 	dependsOn := set.String("depends-on", "",
 		"another issue or route this launch waits for (owner/repository#number or an absolute run/route path)")
 	wakeWhen := set.String("wake-when", "",
-		"the terminal state the dependency must reach: completed (default) or abandoned")
+		"the dependency terminal condition: terminal (default) or a completion outcome")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
@@ -848,17 +847,6 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	}
 	if *accept != "evidence" {
 		return fmt.Errorf("%w: --accept evidence is required", errUsage)
-	}
-	if *abandonedBy != "" || *abandonReason != "" {
-		if *abandonedBy == "" || *abandonReason == "" {
-			return fmt.Errorf("%w: --abandoned-by and --abandon-reason are required together", errUsage)
-		}
-		if *decidedAt == "" {
-			*decidedAt = time.Now().UTC().Format(time.RFC3339)
-		}
-		if err := execution.ValidateAbandonment(*abandonedBy, *abandonReason, *decidedAt); err != nil {
-			return fmt.Errorf("%w: %v", errUsage, err)
-		}
 	}
 	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
 		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
@@ -898,8 +886,8 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
 		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
-		AbandonedBy: *abandonedBy, AbandonReason: *abandonReason, DecidedAt: *decidedAt,
-		DependsOn: *dependsOn, WakeWhen: *wakeWhen,
+		DecisionPath: *decisionFile,
+		DependsOn:    *dependsOn, WakeWhen: *wakeWhen,
 		StorageRoot: *storageRoot, TmpRoot: policy.TmpRoot, ChildEnvironment: policy.Encoded(),
 	}
 	// A stop by signal is a normal route stop, not a process abort: execution

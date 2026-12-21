@@ -86,20 +86,20 @@ func TestTheTerminalEvidenceDecidesTheRegistryIndex(t *testing.T) {
 		return path
 	}
 
-	delivered, declared := terminalDelivery([]EvidenceRecord{{Artifact: write("a.json", `{"delivered":true}`)}})
-	if !declared || !delivered {
-		t.Fatalf("a delivered terminal read as declared=%v delivered=%v", declared, delivered)
+	delivered, declared := terminalCompletionFromEvidence([]EvidenceRecord{{Artifact: write("a.json", `{"outcome":"delivered","delivered":true}`)}})
+	if !declared || !delivered.Delivered || delivered.Outcome != OutcomeDelivered {
+		t.Fatalf("a delivered terminal read as declared=%v terminal=%+v", declared, delivered)
 	}
-	delivered, declared = terminalDelivery([]EvidenceRecord{{Artifact: write("b.json", `{"delivered":false,"reason":"blocked"}`)}})
-	if !declared || delivered {
-		t.Fatalf("a blocked terminal read as declared=%v delivered=%v", declared, delivered)
+	blocked, declared := terminalCompletionFromEvidence([]EvidenceRecord{{Artifact: write("b.json", `{"outcome":"withdrawn","delivered":false,"authorizedBy":"human:operator","reason":"superseded","decidedAt":"2026-12-21T10:00:00Z"}`)}})
+	if !declared || blocked.Delivered || blocked.Outcome != OutcomeWithdrawn {
+		t.Fatalf("a non-delivered terminal read as declared=%v terminal=%+v", declared, blocked)
 	}
-	// A terminal that declares nothing keeps the name-based classification.
-	if _, declared := terminalDelivery([]EvidenceRecord{{Artifact: write("c.json", `{"class":"instruction"}`)}}); declared {
-		t.Fatal("an undeclared terminal was reported as declaring a delivery")
+	// A terminal that declares no outcome is not a completion.
+	if _, declared := terminalCompletionFromEvidence([]EvidenceRecord{{Artifact: write("c.json", `{"class":"instruction"}`)}}); declared {
+		t.Fatal("an undeclared terminal was reported as a completion")
 	}
-	if _, declared := terminalDelivery(nil); declared {
-		t.Fatal("no evidence was reported as declaring a delivery")
+	if _, declared := terminalCompletionFromEvidence(nil); declared {
+		t.Fatal("no evidence was reported as a completion")
 	}
 }
 
