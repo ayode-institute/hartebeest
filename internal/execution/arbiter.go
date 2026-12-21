@@ -129,6 +129,13 @@ func runArbiter(ctx context.Context, configuration *config.Config, options Optio
 		launch.StorageRoot = planning.StorageRoot
 		launch.StateDir = filepath.Join(directory, "state")
 		launch.LogDir = filepath.Join(directory, "telemetry")
+	} else {
+		// A legacy run has no storage root. The arbiter still gets its own
+		// local state tree so its supervision and telemetry never overwrite the
+		// step's issue state.
+		launch.StorageRoot = filepath.Join(directory, "storage")
+		launch.StateDir = filepath.Join(directory, "state")
+		launch.LogDir = filepath.Join(directory, "telemetry")
 	}
 	envelope, err := klipspringer.Encode(launch)
 	if err != nil {
