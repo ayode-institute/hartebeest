@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ayode-institute/hartebeest/internal/announcement"
 	"github.com/ayode-institute/hartebeest/internal/config"
@@ -421,6 +422,11 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if reason, refused := plannerRefusal(object); refused {
 		return refusal(directory, paths, "planner-refused", "", "", reason, replyInput, now)
 	}
+	acceptedObject, err := injectPrompt(object, options.Prompt)
+	if err != nil {
+		return refusal(directory, paths, "malformed-reply", "", "", err.Error(), replyInput, now)
+	}
+	object = acceptedObject
 	routeOptions := route.Options{Agents: configuration.Agents(), SpecialAgent: plannerAgent, Prompt: options.Prompt, MCP: configuration.MCPPermitted(), Leases: configuration.LeasePermitted(), Surface: options.Surface}
 	parsed, err := route.Parse(object, machineDocument, routeOptions)
 	if err != nil {
@@ -511,6 +517,90 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		mirror(paths, filepath.Join(directory.Path(), planningPrompt.Path), paths.PlanDir, "planning.prompt")
 	}
 	return &Outcome{RunDir: directory.Path(), RoutePath: routePath, Route: parsed}, nil
+}
+
+// injectPrompt replaces only the top-level prompt value spans in a reply
+// object. The untouched reply remains the evidence; this copy is what validation
+// and the accepted-route record consume.
+func injectPrompt(document []byte, prompt string) ([]byte, error) {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(prompt); err != nil {
+		return nil, fmt.Errorf("encode operator prompt: %v", err)
+	}
+	encodedPrompt := bytes.TrimSuffix(encoded.Bytes(), []byte("\n"))
+
+	decoder := json.NewDecoder(bytes.NewReader(document))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid planner object: %v", err)
+	}
+	opening, ok := token.(json.Delim)
+	if !ok || opening != '{' {
+		return nil, errors.New("planner reply is not an object")
+	}
+	insertion := decoder.InputOffset()
+	type replacement struct {
+		start int64
+		end   int64
+	}
+	var replacements []replacement
+	members := 0
+	for decoder.More() {
+		token, err = decoder.Token()
+		if err != nil {
+			return nil, fmt.Errorf("invalid planner object key: %v", err)
+		}
+		key, ok := token.(string)
+		if !ok {
+			return nil, errors.New("planner object key is not a string")
+		}
+		var raw json.RawMessage
+		if err = decoder.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("invalid planner object value: %v", err)
+		}
+		members++
+		if key == "prompt" {
+			end := decoder.InputOffset()
+			replacements = append(replacements, replacement{start: end - int64(len(raw)), end: end})
+		}
+	}
+	token, err = decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid planner object: %v", err)
+	}
+	closing, ok := token.(json.Delim)
+	if !ok || closing != '}' {
+		return nil, errors.New("planner reply object is not closed")
+	}
+	if err = decoder.Decode(new(any)); err == nil {
+		return nil, errors.New("trailing content after the planner object")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("invalid content after the planner object: %v", err)
+	}
+
+	if len(replacements) == 0 {
+		result := make([]byte, 0, len(document)+len(encodedPrompt)+len(`"prompt":,`))
+		result = append(result, document[:insertion]...)
+		result = append(result, `"prompt":`...)
+		result = append(result, encodedPrompt...)
+		if members != 0 {
+			result = append(result, ',')
+		}
+		result = append(result, document[insertion:]...)
+		return result, nil
+	}
+
+	result := make([]byte, 0, len(document)+len(encodedPrompt))
+	cursor := int64(0)
+	for _, replacement := range replacements {
+		result = append(result, document[cursor:replacement.start]...)
+		result = append(result, encodedPrompt...)
+		cursor = replacement.end
+	}
+	result = append(result, document[cursor:]...)
+	return result, nil
 }
 
 func refusal(directory *run.Dir, paths *storage.Paths, kind, rule, step, message string, reply run.Input, now func() time.Time) (*Outcome, error) {
@@ -667,6 +757,9 @@ func validate(options Options) error {
 	if strings.TrimSpace(options.Prompt) == "" {
 		return fmt.Errorf("%w: an operator prompt is required", ErrPlanner)
 	}
+	if !utf8.ValidString(options.Prompt) {
+		return fmt.Errorf("%w: operator prompt must be valid UTF-8", ErrPlanner)
+	}
 	if options.IdleTimeout < 0 || options.ReadyTimeout < 0 {
 		return fmt.Errorf("%w: timeouts cannot be negative", ErrPlanner)
 	}
@@ -714,13 +807,12 @@ func defaultName(value, fallback string) string {
 // the answer's shape.
 func composePrompt(operator string, data request.Data, machineBytes, catalogBytes []byte, document *machine.Machine, servers map[string]config.MCPServer, permitted map[string][]string) []byte {
 	var builder strings.Builder
-	// The operator prompt is labelled, because R8 requires the route to quote it
-	// byte for byte and a planner that cannot find its boundaries refuses rather
-	// than guess. Three live planning runs refused for exactly that reason.
+	// The operator prompt is labelled so its boundary is unambiguous. The
+	// harness, not the planner, supplies the route's prompt member from it.
 	sum := sha256.Sum256([]byte(operator))
 	fmt.Fprintf(&builder, "## Operator prompt (exactly %d bytes, sha256 %x)\n\n", len(operator), sum)
 	builder.WriteString(operator)
-	builder.WriteString("\n\n<!-- end of operator prompt; copy the %d bytes above verbatim -->\n\n---\n\n")
+	builder.WriteString("\n\n<!-- end of operator prompt; the harness writes the prompt member -->\n\n---\n\n")
 	if background := strings.TrimSpace(data.Background); background != "" {
 		builder.WriteString("## Background (read once)\n\n")
 		builder.WriteString(background)
@@ -798,7 +890,8 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	}
 	builder.WriteString("## Route schema\n\n")
 	builder.WriteString("Return exactly one JSON object with these members and no others:\n\n")
-	builder.WriteString("```json\n{\n  \"version\": 2,\n  \"prompt\": \"<the text under ## Operator prompt, byte for byte, without that heading>\",\n")
+	fmt.Fprintf(&builder, "The harness writes the route's \"prompt\" member from the %d bytes above, before validation; omit it, or leave anything you like there — it is replaced.\n\n", len(operator))
+	builder.WriteString("```json\n{\n  \"version\": 2,\n")
 	builder.WriteString("  \"machine\": {\"id\": \"<machine id>\", \"version\": <machine version>, \"sha256\": \"<machine digest>\"},\n")
 	builder.WriteString("  \"entry\": \"<the machine's start state>\",\n")
 	builder.WriteString("  \"steps\": {\"<state>\": {\"agent\": \"<an agent the state admits>\", \"objective\": \"<what a visit to this state achieves>\", \"mcp\": [\"<a server this agent may declare>\"]}},\n")
@@ -815,7 +908,7 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 	builder.WriteString("- R5: every edge you write is \"<from>-><to>\", is a machine edge, and both ends have a step; an edge named twice is refused. Edges you do not write are not carried.\n")
 	builder.WriteString("- R6: terminal names states in the machine's terminalStates list, and at least one is reachable from entry. A terminal route ends at a declared terminal; holding states are steps, never terminals.\n")
 	fmt.Fprintf(&builder, "- R7: the runtime allows at most %d visit(s) of any one state.\n", document.MaxVisits)
-	fmt.Fprintf(&builder, "- R8: prompt quotes, byte for byte, exactly the %d bytes under ## Operator prompt (sha256 %x), ending at the end-of-operator-prompt marker. The heading, the marker, the background, the facts and the catalog are not part of it.\n", len(operator), sum)
+	fmt.Fprintf(&builder, "- R8: the harness fills \"prompt\" with exactly the %d bytes under ## Operator prompt (sha256 %x) before the route is validated. You are not asked to reproduce it: omit the member, or leave it; it is replaced. An externally supplied route is still refused when its prompt does not equal the operator prompt.\n", len(operator), sum)
 	builder.WriteString("- R9: at most 64 states and at most 1 MiB.\n")
 	builder.WriteString("- R10: a step's mcp list names only servers its agent may declare; the configuration defines them, and a step may not invent or repeat one.\n")
 	builder.WriteString("- R12 (issue #8474): a step's `spec` freezes an api-check selection and is checked against the request's surface corpus. Every suite and scenario in it must exist in that corpus, every scenario is `<suite file>#<scenario name>` from a suite the selection lists, and a listed suite must select at least one scenario. `escalation.to` may only be `corpus`, and then the selection must equal the corpus exactly. `digest` must be the sha256 the selector printed for exactly this object. The selection must contain every suite and scenario of the request's PROPOSAL: widen, never narrow. A step with a spec must declare the api-check server. Include a spec only when the request carries a proposal; never invent one.\n")
