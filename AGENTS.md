@@ -61,12 +61,18 @@ network; a test that needs an agent session constructs a loopback fixture.
 
 ## Code retrieval
 
-`.puku.json` selects the curated documentation and source paths for puku. When
-puku is available, build or refresh the index (`puku index build` or
-`puku index refresh`) and use its code-graph and search commands (`puku query
+`.puku.json` selects the curated documentation and source paths for puku. A fresh
+worktree has no index: run `./prepare-worktree.sh` to build or refresh it before
+code retrieval, and `./prepare-worktree.sh --check` to verify it. When puku is
+available, use its code-graph and search commands (`puku query
 callers|affected|symbol|references|explain`, `lexical|exact|semantic|hybrid`)
 to inspect callers and documentation. Verify cited files before relying on an
 answer; puku is a static index, not proof of behaviour.
+
+`.agents/agents.json` declares the `puku` MCP server and permits it for `planner`,
+`plan-reviewer`, `implementer` and `reviewer`; a step may declare that permitted
+server. Preparation also reports stack-graph readiness or unavailability. This
+repository has no stack-graph provider, so puku provider status reports none.
 
 ## Workflow
 

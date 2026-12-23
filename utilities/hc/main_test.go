@@ -472,6 +472,47 @@ func TestValidateRejectsMissingRoleFile(t *testing.T) {
 	}
 }
 
+func TestRepositoryDeclaresLaunchablePukuMCP(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "compiled")
+	code, _, stderr := runHC(t, "compile", "--root", root, "--output", out)
+	if code != 0 {
+		t.Fatalf("compile = %d; stderr:\n%s", code, stderr)
+	}
+	cfg, err := config.Load(filepath.Join(out, compiledAgents))
+	if err != nil {
+		t.Fatalf("compiled configuration is not loadable: %v", err)
+	}
+	server, ok := cfg.MCPServers()["puku"]
+	if !ok {
+		t.Fatal("compiled configuration has no puku MCP server")
+	}
+	if server.Path != "utilities/puku-mcp" || len(server.Build) == 0 || server.Ready != "/" {
+		t.Fatalf("puku MCP server = %+v, want launchable wrapper with readiness at /", server)
+	}
+	for _, agent := range []string{"planner", "plan-reviewer", "implementer", "reviewer"} {
+		permitted := cfg.MCPPermittedFor(agent)
+		found := false
+		for _, name := range permitted {
+			found = found || name == "puku"
+		}
+		if !found {
+			t.Errorf("agent %q is not permitted to use puku", agent)
+		}
+	}
+	for _, agent := range []string{"merger", "route-planner"} {
+		if permitted := cfg.MCPPermittedFor(agent); len(permitted) != 0 {
+			t.Errorf("agent %q has MCP permissions %q, want none", agent, permitted)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "utilities", "puku-mcp", "main.go")); err != nil {
+		t.Fatalf("puku MCP wrapper: %v", err)
+	}
+}
+
 func TestCompileWritesLoadableConfiguration(t *testing.T) {
 	root := fixture(t)
 	out := filepath.Join(t.TempDir(), "compiled")
