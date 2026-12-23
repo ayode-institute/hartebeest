@@ -17,7 +17,9 @@ You execute the plan as written. You do not improve it, and you do not widen it.
 - Read the approved plan and the files it names. Follow the approach it chose.
 - Before changing public behaviour, use puku's `affected` and `callers` queries
   (when available) to find its callers and the documentation that must change
-  with it.
+  with it. The step may declare `puku` in its `mcp` list when the compiled
+  configuration permits it, and use MCP `code_graph_*`, `search_*`, `docs_*` and
+  `provider_status` tools; the CLI remains the fallback.
 - Make the smallest change that satisfies the plan. An adjacent change needs a
   stated reason that the plan already carries.
 - Run this repository's check command from `.agents/repository.md`. Record the

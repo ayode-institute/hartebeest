@@ -87,6 +87,15 @@
       }
     }
   },
+  "mcp": {
+    "servers": {
+      "puku": {
+        "path": "utilities/puku-mcp",
+        "build": ["go", "build", "-o", ".build/puku-mcp", "."],
+        "ready": "/"
+      }
+    }
+  },
   "agents": {
     "route-planner": {
       "selection": "preferred",
@@ -112,7 +121,8 @@
           "provider": "openrouter",
           "model": "deepseek-flash-high"
         }
-      ]
+      ],
+      "mcp": ["puku"]
     },
     "plan-reviewer": {
       "selection": "preferred",
@@ -125,7 +135,8 @@
           "provider": "openrouter",
           "model": "claude-haiku-high"
         }
-      ]
+      ],
+      "mcp": ["puku"]
     },
     "implementer": {
       "selection": "preferred",
@@ -138,7 +149,8 @@
           "provider": "openrouter",
           "model": "kimi-k3.1-pro-high"
         }
-      ]
+      ],
+      "mcp": ["puku"]
     },
     "reviewer": {
       "selection": "preferred",
@@ -151,7 +163,8 @@
           "provider": "openrouter",
           "model": "gpt-luna-high"
         }
-      ]
+      ],
+      "mcp": ["puku"]
     },
     "merger": {
       "selection": "preferred",

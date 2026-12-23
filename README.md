@@ -502,8 +502,16 @@ removes all of them, leaving `providers` and each agent's `selection`/`choices`.
   },
   "mcp": {
     "servers": {
-      "api-check": {"path": "tools/api-check", "build": ["make", "build"], "args": ["--mcp"]}
+      "api-check": {"path": "tools/api-check", "build": ["make", "build"], "args": ["--mcp"]},
+      "puku": {
+        "path": "utilities/puku-mcp",
+        "build": ["go", "build", "-o", ".build/puku-mcp", "."],
+        "ready": "/"
+      }
     }
+  },
+  "agents": {
+    "planner": {"mcp": ["puku"]}
   }
 }
 ```
@@ -532,6 +540,15 @@ none gets none. Hartebeest writes `mcp.worktree.json` in the visit's instance
 directory and passes it to Klipspringer as `--mcp-worktree`; Klipspringer builds
 each server from the worktree's committed HEAD, starts it on loopback and stops
 it with the step. R10 refuses an unknown or unpermitted server name.
+
+This repository declares `puku` and permits it for `planner`, `plan-reviewer`,
+`implementer` and `reviewer`. A fresh worktree first runs
+`./prepare-worktree.sh` to build or refresh its puku index and report provider
+readiness; `./prepare-worktree.sh --check` verifies it without building. The
+`utilities/puku-mcp` wrapper execs the installed puku selected by `PATH` or
+`PUKU_BIN`, pinned to the worktree root, and Klipspringer appends the loopback
+`--listen` argument. This repository has no stack-graph provider, so preparation
+reports it unavailable and puku provider status reports an empty provider set.
 
 ### Role contract
 
@@ -577,6 +594,9 @@ to the configuration file.
 | `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
 | `.agents/machine.json` | states, edges, guards, convergence and visit policy |
 | `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md` and `invariants.md` |
+| `.puku.json` | curated documentation and source paths for puku's index |
+| `prepare-worktree.sh` | build or refresh the per-worktree puku index and report provider readiness |
+| `utilities/puku-mcp/` | wrapper that launches puku's HTTP MCP against the current worktree |
 | `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
 | `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
 | `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |

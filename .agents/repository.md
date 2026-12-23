@@ -25,6 +25,8 @@ without re-implementing them.
 | `internal/{packet,reply,request,router}` | instruction packets, replies, requests |
 | `internal/{config,configref,runtimeconfig,registrylink,klipspringer}` | configuration and program boundaries |
 | `materialize/` | the instruction-tree builder |
+| `utilities/puku-mcp/` | the worktree-launchable puku HTTP MCP wrapper |
+| `prepare-worktree.sh` | per-worktree puku index and provider preparation |
 | `examples/` | an illustrative role tree, machine, and configuration |
 
 ## Commands
@@ -36,6 +38,7 @@ without re-implementing them.
 | `make catalog-check` | the committed catalog matches the role tree |
 | `make machine-check` | the shipped machine is a valid machine |
 | `make test-install` | the installer contract |
+| `./prepare-worktree.sh [--check]` | build or refresh this worktree's puku index and report provider readiness; `--check` verifies without building |
 
 ## Environment
 
@@ -65,12 +68,21 @@ session constructs a loopback fixture.
 ## Code search
 
 `.puku.json` configures the curated documentation and source paths used by
-puku's semantic and hybrid search. When puku is available, use
-`puku query callers|affected|symbol|references|explain` for code-graph
-questions and `puku query lexical|exact|semantic|hybrid` for text evidence; the
-index must exist (`puku index build` or `puku index refresh`). Puku is a static
-index: verify cited files and never treat an unavailable or stale index as
-coverage.
+puku's semantic and hybrid search. A fresh worktree has no puku index: run
+`./prepare-worktree.sh` before the first step to build or refresh the per-worktree
+index and report provider readiness; `./prepare-worktree.sh --check` verifies it
+without building. Use `puku query callers|affected|symbol|references|explain` for
+code-graph questions and `puku query lexical|exact|semantic|hybrid` for text
+evidence. Puku is a static index: verify cited files and never treat an
+unavailable or stale index as coverage.
+
+`.agents/agents.json` declares the `puku` MCP server and permits it for `planner`,
+`plan-reviewer`, `implementer` and `reviewer`; a step names `puku` in its `mcp`
+list. The `utilities/puku-mcp` wrapper execs the installed puku from `PATH` or
+`PUKU_BIN`, pinned to the worktree root, and Klipspringer appends `--listen`.
+The wrapper must be committed because Klipspringer refuses a server path with
+uncommitted changes. This repository has no stack-graph provider: preparation
+reports it unavailable and `puku provider status --json` reports no providers.
 
 ## Out of scope
 
