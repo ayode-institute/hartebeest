@@ -113,6 +113,24 @@ commit. A `merged` status moves the route to `closed` with
 force-push `main`, never merge an unapproved head, and never merge onto a base
 you did not read.
 
+## Role lifecycle
+
+Ordinary work-role packets may declare optional `environment.sh`, `init.sh` and
+`de-init.sh`. After step validation Hartebeest sources the environment in the
+worktree, runs init, launches Klipspringer, stops the agent/MCP instance, runs
+de-init and only then finalizes evidence. Source or init failure prevents
+launch. De-init follows every post-init success, failure, timeout and cancel and
+must tolerate incomplete init; its failure is recorded, not fatal. Planning and
+special agents run none of the scripts.
+
+The exported delta reaches launch, envelope child-environment, init and de-init
+without changing Hartebeest's own environment. Harness- or operator-declared
+names always win and refused names are journaled. Scripts are time-bounded and
+their process groups are killed on timeout or cancellation. Journals keep exit
+status, duration and SHA-256/byte-length stream records, never output text;
+capture files are removed. Role scripts must be idempotent and lock shared work
+such as a puku index refresh.
+
 ## Definition of done
 
 A change is done when all of the following hold:

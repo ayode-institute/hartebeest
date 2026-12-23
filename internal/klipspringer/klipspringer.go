@@ -82,7 +82,9 @@ type Options struct {
 	AgentObserver bool
 	LogPath       string
 	Env           []string
-	ReadyTimeout  time.Duration
+	// Unset removes inherited names before Env and ChildEnvironment are applied.
+	Unset        []string
+	ReadyTimeout time.Duration
 	// TmpRoot is the filesystem the child's per-run scratch directory is
 	// created on. Empty keeps Klipspringer's /dev/shm default.
 	TmpRoot string
@@ -313,7 +315,22 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 		return nil, fmt.Errorf("%w: clear stale ready file: %v", ErrLaunch, err)
 	}
 	command := exec.Command(binary, "run", "--run-config", envelopePath)
-	command.Env = mergeEnvironment(os.Environ(), options.Env)
+	base := os.Environ()
+	if len(options.Unset) > 0 {
+		unset := make(map[string]bool, len(options.Unset))
+		for _, name := range options.Unset {
+			unset[name] = true
+		}
+		filtered := base[:0]
+		for _, entry := range base {
+			name, _, _ := strings.Cut(entry, "=")
+			if !unset[name] {
+				filtered = append(filtered, entry)
+			}
+		}
+		base = filtered
+	}
+	command.Env = mergeEnvironment(base, options.Env)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var log io.WriteCloser
 	// The child's stderr is kept in a bounded tail as well as written to the log,

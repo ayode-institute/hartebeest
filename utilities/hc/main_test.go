@@ -851,3 +851,60 @@ func treeDigest(t *testing.T, root string) string {
 	sort.Strings(lines)
 	return strings.Join(lines, "\n")
 }
+
+func TestCompileKeepsTheScriptModeAndDigest(t *testing.T) {
+	root := fixture(t)
+	role := filepath.Join(root, agentsDirectory, rolesDirectory, "planner")
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		path := filepath.Join(role, name)
+		writeFile(t, path, "export LIFECYCLE_TEST=yes\n")
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(t.TempDir(), "compiled")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out); code != 0 {
+		t.Fatalf("compile: %s", stderr)
+	}
+	compiled := filepath.Join(out, compiledPackets, "planner")
+	manifest, err := packet.Load(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		data, err := os.ReadFile(filepath.Join(compiled, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		if got, ok := manifest.Digest(name); !ok || got != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s digest = %q, %v", name, got, ok)
+		}
+		info, err := os.Stat(filepath.Join(compiled, name))
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Errorf("%s mode = %v, %v", name, info, err)
+		}
+	}
+}
+
+func TestCompileRefusesASyntaxErrorInAHook(t *testing.T) {
+	root := fixture(t)
+	path := filepath.Join(root, agentsDirectory, rolesDirectory, "planner", "environment.sh")
+	writeFile(t, path, "if then\n")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", filepath.Join(t.TempDir(), "out")); code == 0 {
+		t.Fatal("invalid Bash was accepted")
+	} else if !strings.Contains(stderr, "environment.sh") {
+		t.Fatalf("refusal does not name the script: %s", stderr)
+	}
+}
+
+func TestCompileRefusesANonExecutableInit(t *testing.T) {
+	root := fixture(t)
+	path := filepath.Join(root, agentsDirectory, rolesDirectory, "planner", "init.sh")
+	writeFile(t, path, "exit 0\n")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", filepath.Join(t.TempDir(), "out")); code == 0 {
+		t.Fatal("non-executable init.sh was accepted")
+	} else if !strings.Contains(stderr, "executable") {
+		t.Fatalf("refusal does not name the mode: %s", stderr)
+	}
+}

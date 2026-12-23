@@ -18,13 +18,21 @@ The source tree is never modified.
         ├── role.md
         ├── preconditions.md
         ├── postconditions.md
-        └── invariants.md
+        ├── invariants.md
+        ├── environment.sh   optional, sourced before init and launch
+        ├── init.sh          optional, run immediately before launch
+        └── de-init.sh       optional, run after instance shutdown
 ```
 
 Every agent in `agents.json` needs a matching role directory. The repository
 must declare a `route-planner` agent and role: the route planner belongs to the
 repository, not to the caller. Each role's `role.md` must declare exactly one
-`**Mission:**` line; the catalog is derived from it.
+`**Mission:**` line; the catalog is derived from it. The three lifecycle scripts
+are independently optional. `validate` and `compile` require regular,
+non-symlink, readable files and valid `bash -n` syntax; init and de-init must
+also have an executable source bit. Compilation writes each lifecycle script
+`0755` and includes its SHA-256 in the packet manifest. Other packet files keep
+`0644`. No role is required to adopt any script.
 
 The machine declares `closed` as its terminal state and `disposition` as its
 holding state. `merged` is a step, never a terminal. Every state's agents must

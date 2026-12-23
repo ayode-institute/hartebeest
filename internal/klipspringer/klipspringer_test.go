@@ -8,6 +8,8 @@ package klipspringer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 )
 
 func TestEncodeNamesEveryRunOption(t *testing.T) {
@@ -408,5 +412,162 @@ func TestEncodeCarriesTheWorktreeMCPDeclaration(t *testing.T) {
 	base.MCPWorktreePath = "mcp.worktree.json"
 	if _, err := Encode(base); err == nil {
 		t.Fatal("a relative declaration path was accepted")
+	}
+}
+
+func lifecycleLaunchDelta(t *testing.T) *lifecycle.Delta {
+	t.Helper()
+	t.Setenv("LIFECYCLE_LAUNCH_UNSET", "inherited-value")
+	work := t.TempDir()
+	path := filepath.Join(work, lifecycle.EnvironmentScript)
+	body := "export LIFECYCLE_LAUNCH_MARKER=marker-value\nunset LIFECYCLE_LAUNCH_UNSET\n"
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	result, delta := lifecycle.Source(context.Background(), lifecycle.Script{Name: lifecycle.EnvironmentScript, Path: path, SHA256: hex.EncodeToString(sum[:])}, work, t.TempDir(), nil, lifecycle.Timeouts{Environment: 2 * time.Second, Grace: 20 * time.Millisecond})
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	return delta
+}
+
+func buildLifecycleFake(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "fakeklipspringer")
+	command := exec.Command("go", "build", "-o", binary, "../planner/testdata/fakeklipspringer")
+	command.Dir = "."
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("build fake: %v: %s", err, output)
+	}
+	return binary
+}
+
+func launchLifecycleFake(t *testing.T, options Options) *Session {
+	t.Helper()
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(options.ReadyFile), "launch.json")
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session, err := Launch(context.Background(), options, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = session.Stop(ctx)
+		_ = session.ForceStop(time.Second)
+	})
+	return session
+}
+
+func parseLifecycleEnvDump(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+}
+
+func environmentValues(entries []string, name string) []string {
+	var values []string
+	prefix := name + "="
+	for _, entry := range entries {
+		if strings.HasPrefix(entry, prefix) {
+			values = append(values, strings.TrimPrefix(entry, prefix))
+		}
+	}
+	return values
+}
+
+func TestLaunchCarriesTheHookedDeltaToTheAgentAndItsChild(t *testing.T) {
+	delta := lifecycleLaunchDelta(t)
+	dir := t.TempDir()
+	dump := filepath.Join(t.TempDir(), "child.env")
+	options := fixtureOptions(dir, buildLifecycleFake(t))
+	options.Env = append(delta.Overrides(), "HARTEBEEST_FAKE_ENV_DUMP="+dump, "HARTEBEEST_FAKE_DIGEST_VARIABLE=LIFECYCLE_LAUNCH_MARKER", "FAKE_URL=http://127.0.0.1:1", "FAKE_RUN_DIR="+dir)
+	options.Unset = delta.UnsetNames()
+	options.ChildEnvironment = delta.ChildEnvironment(nil)
+	session := launchLifecycleFake(t, options)
+	if values := environmentValues(session.command.Env, "LIFECYCLE_LAUNCH_MARKER"); len(values) != 1 || values[0] != "marker-value" {
+		t.Fatalf("parent marker = %v", values)
+	}
+	child := parseLifecycleEnvDump(t, dump)
+	if values := environmentValues(child, "LIFECYCLE_LAUNCH_MARKER"); len(values) != 1 || values[0] != "marker-value" {
+		t.Fatalf("child marker = %v", values)
+	}
+	for _, entries := range [][]string{session.command.Env, child} {
+		if values := environmentValues(entries, "LIFECYCLE_LAUNCH_UNSET"); len(values) != 0 {
+			t.Fatalf("unset survived: %v", values)
+		}
+	}
+	var ready map[string]any
+	if err := json.Unmarshal(session.Ready.Raw, &ready); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("marker-value"))
+	if ready["lifecycleDigest"] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("recorded digest = %v", ready["lifecycleDigest"])
+	}
+	if values := environmentValues(options.ChildEnvironment, "LIFECYCLE_LAUNCH_MARKER"); len(values) != 1 || values[0] != "replace:marker-value" {
+		t.Fatalf("child-environment marker = %v", options.ChildEnvironment)
+	}
+}
+
+func TestLaunchRemovesAnUnsetNameFromTheInheritedBase(t *testing.T) {
+	t.Setenv("LIFECYCLE_BASE_REMOVE", "remove-me")
+	t.Setenv("LIFECYCLE_BASE_KEEP", "keep-me")
+	dir := t.TempDir()
+	dump := filepath.Join(t.TempDir(), "child.env")
+	options := fixtureOptions(dir, buildLifecycleFake(t))
+	options.Env = []string{"HARTEBEEST_FAKE_ENV_DUMP=" + dump, "FAKE_URL=http://127.0.0.1:1", "FAKE_RUN_DIR=" + dir}
+	options.Unset = []string{"LIFECYCLE_BASE_REMOVE"}
+	session := launchLifecycleFake(t, options)
+	for _, entries := range [][]string{session.command.Env, parseLifecycleEnvDump(t, dump)} {
+		if values := environmentValues(entries, "LIFECYCLE_BASE_REMOVE"); len(values) != 0 {
+			t.Fatalf("unset base name survived: %v", values)
+		}
+		if values := environmentValues(entries, "LIFECYCLE_BASE_KEEP"); len(values) != 1 || values[0] != "keep-me" {
+			t.Fatalf("unrelated base name = %v", values)
+		}
+	}
+}
+
+func TestEncodeCarriesTheHookedDeltaInTheChildEnvironment(t *testing.T) {
+	delta := lifecycleLaunchDelta(t)
+	dir := t.TempDir()
+	options := fixtureOptions(dir, "klipspringer")
+	options.ChildEnvironment = delta.ChildEnvironment([]string{"OPERATOR=replace:kept"})
+	encoded, err := Encode(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	entries := envelope.Options["child-environment"].([]any)
+	counts := map[string]int{}
+	for _, entry := range entries {
+		text := entry.(string)
+		name, _, _ := strings.Cut(text, "=")
+		counts[name]++
+		if name == "LIFECYCLE_LAUNCH_MARKER" && text != "LIFECYCLE_LAUNCH_MARKER=replace:marker-value" {
+			t.Errorf("marker entry = %q", text)
+		}
+		if name == "LIFECYCLE_LAUNCH_UNSET" && text != "LIFECYCLE_LAUNCH_UNSET=unset" {
+			t.Errorf("unset entry = %q", text)
+		}
+	}
+	for _, name := range []string{"LIFECYCLE_LAUNCH_MARKER", "LIFECYCLE_LAUNCH_UNSET", "OPERATOR"} {
+		if counts[name] != 1 {
+			t.Errorf("%s occurs %d times in %v", name, counts[name], entries)
+		}
 	}
 }
