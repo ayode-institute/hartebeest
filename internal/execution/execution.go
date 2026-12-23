@@ -1047,11 +1047,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				// records carry only the exported name-and-digest view.
 				visitLifecycle.delta = delta
 			}
+			if deinit, exists := scripts[lifecycle.DeinitScript]; exists {
+				visitLifecycle.deinit = &deinit
+			}
 			if init, exists := scripts[lifecycle.InitScript]; exists {
-				deinit, hasDeinit := scripts[lifecycle.DeinitScript]
-				if hasDeinit {
-					visitLifecycle.deinit = &deinit
-				}
 				result := lifecycle.Run(ctx, init, planning.Cwd, visitLifecycle.delta.ScriptEnvironment(os.Environ()), timeouts.Init, timeouts.Grace)
 				reason := ""
 				if err := lifecycleError("init", result); err != nil {

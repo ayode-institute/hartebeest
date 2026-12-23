@@ -119,9 +119,10 @@ Ordinary work-role packets may declare optional `environment.sh`, `init.sh` and
 `de-init.sh`. After step validation Hartebeest sources the environment in the
 worktree, runs init, launches Klipspringer, stops the agent/MCP instance, runs
 de-init and only then finalizes evidence. Source or init failure prevents
-launch. De-init follows every post-init success, failure, timeout and cancel and
-must tolerate incomplete init; its failure is recorded, not fatal. Planning and
-special agents run none of the scripts.
+launch. A declared de-init runs with or without init, including after failed
+init and every post-launch success, failure, timeout and cancel. It must tolerate
+incomplete init; its failure is recorded, not fatal. Planning and special agents
+run none of the scripts.
 
 The exported delta reaches launch, envelope child-environment, init and de-init
 without changing Hartebeest's own environment. Harness- or operator-declared

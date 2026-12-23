@@ -574,6 +574,86 @@ func TestDeinitRunsOnFailureTimeoutAndCancel(t *testing.T) {
 	})
 }
 
+func TestADeinitOnlyRoleRunsAfterShutdown(t *testing.T) {
+	bodies := map[string]string{lifecycle.DeinitScript: "printf done > \"$FAKE_RUN_DIR/deinit-only-ran\"\n"}
+	t.Run("normal completion", func(t *testing.T) {
+		fixture := lifecycleFailureFixture(t, bodies)
+		outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireDeinitOnlyCleanup(t, fixture, outcome)
+	})
+	t.Run("agent failure", func(t *testing.T) {
+		replies := successfulLifecycleReplies()
+		replies[1] = `{"version":1,"step":"implemented-1","evidence":[]}`
+		fixture := lifecycleFixture(t, replies, "implementer", bodies)
+		outcome, err := Run(context.Background(), fixture.options(fixture.planning))
+		if err == nil {
+			t.Fatal("agent failure completed")
+		}
+		requireDeinitOnlyCleanup(t, fixture, outcome)
+	})
+	t.Run("step timeout", func(t *testing.T) {
+		fixture := lifecycleFixture(t, successfulLifecycleReplies(), "implementer", bodies)
+		blockImplementedAgent(t, fixture)
+		options := fixture.options(fixture.planning)
+		options.MaxDuration = 50 * time.Millisecond
+		outcome, err := Run(context.Background(), options)
+		if err == nil {
+			t.Fatal("step timeout completed")
+		}
+		requireDeinitOnlyCleanup(t, fixture, outcome)
+	})
+	t.Run("cancel during agent wait", func(t *testing.T) {
+		fixture := lifecycleFixture(t, successfulLifecycleReplies(), "implementer", bodies)
+		blockImplementedAgent(t, fixture)
+		ctx, cancel := context.WithCancel(context.Background())
+		type runResult struct {
+			outcome *Outcome
+			err     error
+		}
+		done := make(chan runResult, 1)
+		go func() {
+			outcome, err := Run(ctx, fixture.options(fixture.planning))
+			done <- runResult{outcome: outcome, err: err}
+		}()
+		readyPattern := filepath.Join(filepath.Dir(fixture.planning), "steps", "implemented-*", "ready.json")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			matches, _ := filepath.Glob(readyPattern)
+			if len(matches) > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("agent never launched")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		select {
+		case result := <-done:
+			if result.err == nil {
+				t.Fatal("cancelled run succeeded")
+			}
+			requireDeinitOnlyCleanup(t, fixture, result.outcome)
+		case <-time.After(10 * time.Second):
+			t.Fatal("cancelled run did not return")
+		}
+	})
+}
+
+func requireDeinitOnlyCleanup(t *testing.T, fixture *runFixture, outcome *Outcome) {
+	t.Helper()
+	if _, err := os.Stat(lifecycleMarker(filepath.Dir(fixture.config), "deinit-only-ran")); err != nil {
+		t.Errorf("de-init-only marker: %v", err)
+	}
+	rows := lifecycleRows(lifecycleJournal(t, outcome), "lifecycle.deinit")
+	if len(rows) != 1 || rows[0].Lifecycle.Script != lifecycle.DeinitScript {
+		t.Errorf("de-init-only rows = %+v", rows)
+	}
+}
+
 func blockImplementedAgent(t *testing.T, fixture *runFixture) {
 	t.Helper()
 	fixture.server.Close()

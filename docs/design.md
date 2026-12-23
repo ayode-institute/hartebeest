@@ -497,9 +497,10 @@ envelope child-environment to its MCP and agent children.
 
 A source failure or an absent after-capture caused by `exit`, `exec` or a
 failing command under `set -e` stops before init and launch. Init failure,
-timeout or cancellation also stops launch. Every init attempt arms one de-init,
-including failed/cancelled init and all agent outcomes; source failure alone
-does not. De-init failure is recorded without failing otherwise successful work.
+timeout or cancellation also stops launch. A declared de-init runs whether or
+not init is present, including after failed/cancelled init and all agent
+outcomes; source failure alone starts neither init nor de-init. De-init failure
+is recorded without failing otherwise successful work.
 Each hook runs in its own process group with environment/de-init at two minutes,
 init at ten minutes, SIGTERM then a grace period and SIGKILL. De-init has a fresh
 context after cancellation and must tolerate incomplete init. Scripts sharing

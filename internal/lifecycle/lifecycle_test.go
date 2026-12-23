@@ -235,16 +235,7 @@ func TestACanceledHookKillsTheProcessGroup(t *testing.T) {
 	go func() {
 		done <- Run(ctx, script, t.TempDir(), append(os.Environ(), "LIFECYCLE_TEST_PID_PATH="+pidPath), 30*time.Second, 20*time.Millisecond)
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, err := os.Stat(pidPath); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("child did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForFile(t, pidPath)
 	started := time.Now()
 	cancel()
 	result := <-done
@@ -257,6 +248,52 @@ func TestACanceledHookKillsTheProcessGroup(t *testing.T) {
 	assertProcessGone(t, pidPath)
 }
 
+func TestAHookTimeoutKillsAChildThatOutlivesItsLeader(t *testing.T) {
+	pidPath := filepath.Join(t.TempDir(), "child.pid")
+	script := testScript(t, InitScript, leaderExitsOnTermScript)
+	result := Run(context.Background(), script, t.TempDir(), append(os.Environ(), "LIFECYCLE_TEST_PID_PATH="+pidPath), 250*time.Millisecond, 20*time.Millisecond)
+	if !result.TimedOut || result.Canceled || result.Status != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	assertProcessGone(t, pidPath)
+}
+
+func TestACanceledHookKillsAChildThatOutlivesItsLeader(t *testing.T) {
+	pidPath := filepath.Join(t.TempDir(), "child.pid")
+	script := testScript(t, InitScript, leaderExitsOnTermScript)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Result, 1)
+	go func() {
+		done <- Run(ctx, script, t.TempDir(), append(os.Environ(), "LIFECYCLE_TEST_PID_PATH="+pidPath), 30*time.Second, 20*time.Millisecond)
+	}()
+	waitForFile(t, pidPath)
+	cancel()
+	result := <-done
+	if !result.Canceled || result.TimedOut || result.Status != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	assertProcessGone(t, pidPath)
+}
+
+const leaderExitsOnTermScript = `trap 'exit 0' TERM
+bash -c 'trap "" TERM; printf "%s" "$$" > "$LIFECYCLE_TEST_PID_PATH"; exec sleep 30' </dev/null >/dev/null 2>&1 &
+wait
+`
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func assertProcessGone(t *testing.T, pidPath string) {
 	t.Helper()
 	data, err := os.ReadFile(pidPath)
@@ -267,6 +304,7 @@ func assertProcessGone(t *testing.T, pidPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		err = syscall.Kill(pid, 0)

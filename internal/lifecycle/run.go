@@ -121,6 +121,10 @@ func stopGroup(command *exec.Cmd, done <-chan error, grace time.Duration) error 
 	defer timer.Stop()
 	select {
 	case err := <-done:
+		// The leader's exit does not prove that its process group is empty.
+		// Honour the grace period, then kill any descendant that ignored TERM.
+		<-timer.C
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		return err
 	case <-timer.C:
 		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)

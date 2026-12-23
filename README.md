@@ -216,7 +216,8 @@ or init failure, cancellation or timeout prevents launch. De-init runs after a
 normal completion and after every post-init failure, timeout or cancellation,
 including a failed init; it must therefore be safe when init did not complete.
 Its own failure is journaled but does not turn an otherwise successful step into
-a failure. Only an init attempt arms de-init: a source failure starts neither.
+a failure. A declared de-init runs even when init is absent; a source failure
+starts neither.
 
 The source wrapper is a controlled `bash --noprofile --norc` shell in the
 worktree root. It captures `env -0` before and after sourcing, under `set -e`.
