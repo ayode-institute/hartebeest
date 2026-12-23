@@ -26,9 +26,9 @@ must declare a `route-planner` agent and role: the route planner belongs to the
 repository, not to the caller. Each role's `role.md` must declare exactly one
 `**Mission:**` line; the catalog is derived from it.
 
-The machine's terminal states are `succeeded` and `needs-human`. `merged` is a
-step, never a terminal. Both terminals must be declared, and every state's
-agents must be defined in `agents.json`.
+The machine declares `closed` as its terminal state and `disposition` as its
+holding state. `merged` is a step, never a terminal. Every state's agents must
+be defined in `agents.json`.
 
 ## Commands
 
