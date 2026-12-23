@@ -232,6 +232,9 @@ the packets carry. Which roles exist — how many, their names and their mission
 declaration, recorded in that client's own instruction trees and configuration.
 Hartebeest validates the *shape* of a contract and refuses a partial one; it never
 carries a catalogue of anyone's roles, and no example here names a real agent.
+The independently optional `environment.sh`, `init.sh` and `de-init.sh` files
+travel in the same hashed packet but are process lifecycle scripts, not role
+instructions or state-transition hooks.
 
 ## 5. D1 — settled: the projection
 
@@ -477,6 +480,41 @@ journal is append-only and hash-chained.
   will see it. It applies nothing; an ARFC-scale change goes to `designer`.
 - Concurrency and fan-out are out of scope until a route needs them.
 
+### Role lifecycle
+
+After step/lease validation, an ordinary role's `environment.sh` is sourced by a
+controlled Bash wrapper in the worktree and its exported before/after `env -0`
+delta is computed; `init.sh` then runs immediately before Klipspringer launch.
+After the agent and MCP-owning instance stop, `de-init.sh` runs before evidence
+finalization. Planning and every special agent bypass all three. Absent files
+are no-ops.
+
+The delta becomes launch `NAME=VALUE` overrides plus inherited-name removal,
+envelope `NAME=replace:VALUE`/`NAME=unset` entries, and the complete init/de-init
+environment. Hartebeest's own process environment is never mutated. Reserved
+harness prefixes and operator-declared names are dropped and recorded as
+refused; harness credentials and operator policy win. Klipspringer applies the
+envelope child-environment to its MCP and agent children.
+
+A source failure or an absent after-capture caused by `exit`, `exec` or a
+failing command under `set -e` stops before init and launch. Init failure,
+timeout or cancellation also stops launch. A declared de-init runs whether or
+not init is present, including after failed/cancelled init and all agent
+outcomes; source failure alone starts neither init nor de-init. De-init failure
+is recorded without failing otherwise successful work.
+Each hook runs in its own process group with environment/de-init at two minutes,
+init at ten minutes, SIGTERM then a grace period and SIGKILL. De-init has a fresh
+context after cancellation and must tolerate incomplete init. Scripts sharing
+state such as a puku index must be idempotent and use a lock such as `flock`.
+
+Journal outcomes `lifecycle.environment`, `lifecycle.init` and
+`lifecycle.deinit` record exit status, flags, duration, script SHA-256 and output
+SHA-256/length for both streams. They never retain output text: a delta-based
+redaction set cannot enumerate a secret in Hartebeest's inherited base, and a
+failed source cannot produce the delta a redactor would need. Environment
+captures live only in a per-visit scratch directory that is cleared before use
+and removed after comparison.
+
 ## 11. Trust boundaries
 
 - **Public repository.** No credentials, private instruction snapshots or execution
@@ -485,6 +523,9 @@ journal is append-only and hash-chained.
   directory and reused; a changed file mid-run cannot alter a launch.
 - **Credentials are environment names.** Hartebeest records `api_key_env` names,
   never values, and redacts known secret values from anything it persists.
+- **Lifecycle output is non-textual.** Script streams and environment values are
+  represented only by names, digests and lengths; no capture file survives the
+  environment comparison and Hartebeest's own environment is never modified.
 - **Instructions are bounded to one role per agent.** Enforced by exact coverage,
   role binding and containment (§4), not by convention.
 - **Planner output is untrusted.** Strict JSON, bounded size, validated against the
@@ -501,6 +542,7 @@ journal is append-only and hash-chained.
 cmd/hartebeest        validate, catalog build, machine/route validate, materialize, plan, run, resume, status (implemented)
 internal/config       configuration document and refusals (implemented, tested)
 internal/packet       one role definition: manifest, role binding, containment (implemented, tested)
+internal/lifecycle    validated scripts, environment delta, bounded process-group execution (implemented, tested)
 internal/catalog      derived capability view for special agents (implemented, tested)
 materialize           public: one self-contained instruction root per launch (implemented, tested)
 internal/machine      state machine document, validation, digest (implemented, tested)
@@ -537,7 +579,9 @@ no rewriting, no mirror prefix, no symlinks, no duplication in source. Verificat
 the guarantee: every instruction link in every materialized file must resolve inside
 the root, and an instruction link that escapes is a refusal. An instruction is a
 Markdown document; a link to a script or any other file is a citation the role invokes
-or quotes at run time, is never copied, and may point anywhere in the repository. A
+or quotes at run time, is not pulled in by that link, and may point anywhere in the
+repository. Independently of links, the three named root-level lifecycle scripts
+are copied when present, at `0755`, with their manifest digests. A
 link the role's dependency inventory classifies as informational is not an instruction
 either. The root carries a `manifest.json` recording each file's source path and
 SHA-256.

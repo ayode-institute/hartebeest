@@ -32,6 +32,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/lease"
+	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/request"
@@ -60,6 +61,9 @@ type Options struct {
 	ReadyTimeout time.Duration
 	IdleTimeout  time.Duration
 	MaxDuration  time.Duration
+
+	// LifecycleTimeouts overrides script bounds; zero values use the defaults.
+	LifecycleTimeouts lifecycle.Timeouts
 
 	Env      []string
 	Password string
@@ -337,6 +341,9 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			// The writer recorded the lease it gave back on the way out. Like the
 			// acquisition row it is evidence about the hold, not a step of the
 			// walk, so a resume ignores it.
+			continue
+		case "lifecycle.environment", "lifecycle.init", "lifecycle.deinit":
+			// Lifecycle evidence belongs to the current visit and moves no walk state.
 			continue
 		case "hook-failed":
 			// A state-transition hook that could not answer passes the transition — the
@@ -965,6 +972,102 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err := validateStepEntry(stepContract.Entry, stepContract.EntryPath, current, step); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
 		}
+
+		timeouts := options.LifecycleTimeouts
+		if timeouts.Environment <= 0 {
+			timeouts.Environment = lifecycle.DefaultTimeouts.Environment
+		}
+		if timeouts.Init <= 0 {
+			timeouts.Init = lifecycle.DefaultTimeouts.Init
+		}
+		if timeouts.Deinit <= 0 {
+			timeouts.Deinit = lifecycle.DefaultTimeouts.Deinit
+		}
+		if timeouts.Grace <= 0 {
+			timeouts.Grace = lifecycle.DefaultTimeouts.Grace
+		}
+		visitLifecycle := &stepLifecycle{timeouts: timeouts, workDir: planning.Cwd}
+		var liveSession *klipspringer.Session
+		teardown := func() error {
+			if liveSession != nil {
+				clearLive(planning, leaf)
+				stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				stopErr := liveSession.Stop(stopCtx)
+				cancel()
+				if stopErr != nil {
+					_ = liveSession.ForceStop(5 * time.Second)
+				}
+				liveSession = nil
+			}
+			result := visitLifecycle.teardown()
+			if result.Script.Name == "" {
+				return nil
+			}
+			reason := ""
+			if err := lifecycleError("deinit", result); err != nil {
+				reason = err.Error()
+			}
+			return journal.Append(Entry{
+				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+				InstanceRunDir: instanceDir, Outcome: "lifecycle.deinit", Reason: reason,
+				Lifecycle: lifecycleRecord(result, nil), At: now().UTC().Format(time.RFC3339Nano),
+			})
+		}
+		defer func() { _ = teardown() }()
+		halt := func(cause error) (*Outcome, error) {
+			if err := teardown(); err != nil {
+				cause = err
+			}
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, cause)
+		}
+
+		if !specialAgent(configuration, step.Agent) {
+			scripts, discoverErr := lifecycle.Discover(packet.Dir(), packet)
+			if discoverErr != nil {
+				return halt(discoverErr)
+			}
+			if environment, exists := scripts[lifecycle.EnvironmentScript]; exists {
+				result, delta := lifecycle.Source(ctx, environment, planning.Cwd, instanceDir,
+					declaredEnvironmentNames(stepEnv, options.ChildEnvironment), timeouts)
+				reason := ""
+				if err := lifecycleError("environment", result); err != nil {
+					reason = err.Error()
+				}
+				if err := journal.Append(Entry{
+					RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+					InstanceRunDir: instanceDir, Outcome: "lifecycle.environment", Reason: reason,
+					Lifecycle: lifecycleRecord(result, delta), At: now().UTC().Format(time.RFC3339Nano),
+				}); err != nil {
+					return halt(err)
+				}
+				if result.Err != nil {
+					return halt(lifecycleError("environment", result))
+				}
+				// Delta values remain in unexported, process-local fields; journal
+				// records carry only the exported name-and-digest view.
+				visitLifecycle.delta = delta
+			}
+			if deinit, exists := scripts[lifecycle.DeinitScript]; exists {
+				visitLifecycle.deinit = &deinit
+			}
+			if init, exists := scripts[lifecycle.InitScript]; exists {
+				result := lifecycle.Run(ctx, init, planning.Cwd, visitLifecycle.delta.ScriptEnvironment(os.Environ()), timeouts.Init, timeouts.Grace)
+				reason := ""
+				if err := lifecycleError("init", result); err != nil {
+					reason = err.Error()
+				}
+				if err := journal.Append(Entry{
+					RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
+					InstanceRunDir: instanceDir, Outcome: "lifecycle.init", Reason: reason,
+					Lifecycle: lifecycleRecord(result, nil), At: now().UTC().Format(time.RFC3339Nano),
+				}); err != nil {
+					return halt(err)
+				}
+				if result.Err != nil {
+					return halt(lifecycleError("init", result))
+				}
+			}
+		}
 		launch := klipspringer.Options{
 			Binary:           defaultName(options.Klipspringer, "klipspringer"),
 			ConfigPath:       frozenPath(runDir, "agents.projection.json"),
@@ -993,12 +1096,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			launch.StateDir = store.paths.StateDir
 			launch.LogDir = store.telemetryDir()
 		}
+		applyLifecycleDelta(&launch, stepEnv, visitLifecycle.delta)
 		envelope, err := klipspringer.Encode(launch)
 		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+			return halt(infrastructure(err))
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "launch.json"), envelope, 0600); err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+			return halt(infrastructure(err))
 		}
 		// The checkpoint watcher runs for the instance's lifetime: a step that is
 		// stopped halfway still leaves a record of what it had produced, which is
@@ -1011,8 +1115,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
 			stopWatch()
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+			return halt(infrastructure(err))
 		}
+		liveSession = session
 		// The nudge enforces the draft budget: a step that completes turns without
 		// refreshing its checkpoint is told so, once per budget, at a turn boundary.
 		// Steers written beside the journal — the only way to record an instruction
@@ -1122,7 +1227,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				},
 			})
 			if correctionErr != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, correctionErr)
+				return halt(correctionErr)
 			}
 			raw = corrected
 		}
@@ -1136,19 +1241,23 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			// run nobody is reading still bills for their calls.
 			_ = session.ForceStop(5 * time.Second)
 		}
+		liveSession = nil
+		if err := teardown(); err != nil {
+			return halt(infrastructure(err))
+		}
 		where := entryOf(current, step, position, id, instanceDir)
 		if replyErr != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(replyErr))
+			return halt(infrastructure(replyErr))
 		}
 		if stopErr != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(stopErr))
+			return halt(infrastructure(stopErr))
 		}
 		object, err := reply.ExtractObject(raw)
 		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return halt(err)
 		}
 		if err := refuseDraft(object); err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return halt(err)
 		}
 		records, rawHandoff, err := parseEvidence(object, id, state.Exit, planning.Cwd, instanceDir, runDir)
 		if err == nil && len(state.Evidence) > 0 {
@@ -1171,14 +1280,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			err = validateSurfaceEvidence(id, step.Spec, records)
 		}
 		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return halt(err)
 		}
 		handoff, err := parseHandoff(rawHandoff, resolveInRoots(runDir, planning.Cwd))
 		if err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return halt(err)
 		}
 		if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
-			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+			return halt(err)
 		}
 		// A refused question suspends the route at this state. The step does not
 		// advance: the operator's answer re-enters it. The evidence the agent
@@ -1207,7 +1316,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		var completion TerminalCompletion
 		if machineDocument.IsTerminal(current) {
 			if handoff != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+				return halt(
 					fmt.Errorf("%w: terminal state %q leaves no handoff; there is no phase to address", ErrExecution, current))
 			}
 			decisionForClose := options.Decision
@@ -1219,12 +1328,12 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			}
 			completion, err = terminalCompletion(records, decisionForClose, current)
 			if err != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+				return halt(err)
 			}
 		} else {
 			decision, next, err = advance(machineDocument, position, current, position.history)
 			if err != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+				return halt(err)
 			}
 			// A declared convergence policy wins over the verdict's edge: two
 			// consecutive reviews naming the same finding are not progress, even
@@ -1236,11 +1345,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					strings.Join(repeated, ", "), machineDocument.States[current].Convergence.After, target)
 			}
 			if err := checkHandoffTarget(handoff, decision.To, machineDocument); err != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+				return halt(err)
 			}
 			if next == decision.To {
 				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history}); err != nil {
-					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, err)
+					return halt(err)
 				}
 			}
 		}

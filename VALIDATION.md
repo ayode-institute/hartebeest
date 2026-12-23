@@ -78,7 +78,11 @@ a role tree with no roles, a role without a mission line, a role without its
 contract triple, a partially declared contract in a packet, and a catalog whose
 contract digests differ from the packet's, an unclassified Markdown link outside
 the packet and the pool, and a reference asked to be materialized from outside
-the pool — plus the committed example configuration.
+the pool — plus the committed example configuration. Lifecycle packet refusals
+cover a declared script digest mismatch, a symlink resolving outside the packet,
+invalid Bash syntax, a non-executable init or de-init, and a non-regular or
+unreadable script. Compile/materialize tests verify all three optional scripts
+retain `0755` and their manifest digests; absence remains a no-op.
 
 The installer refuses a toolchain older than the version `go.mod` names, before
 anything is built or written; `make test-install` proves that refusal together

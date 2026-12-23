@@ -206,3 +206,37 @@ func TestANonMarkdownLinkIsACitation(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCopiesTheOptionalScriptsWithTheirMode(t *testing.T) {
+	repo := tree(t, "../../docs/pool/skills/rca-determine/SKILL.md", "references/guide.md")
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		path := filepath.Join(repo, "agents", "rca", name)
+		if err := os.WriteFile(path, []byte("export LIFECYCLE_TEST=yes\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(t.TempDir(), "root")
+	manifest, err := Build(Options{Role: "rca", Packet: filepath.Join(repo, "agents", "rca"), Pool: filepath.Join(repo, "docs", "pool"), Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		rel := "agents/rca/" + name
+		info, err := os.Stat(filepath.Join(root, rel))
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("%s mode = %v, %v", name, info, err)
+		}
+		found := false
+		for _, file := range manifest.Files {
+			if file.Path == rel && file.SHA256 != "" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s is absent from the manifest", rel)
+		}
+	}
+}

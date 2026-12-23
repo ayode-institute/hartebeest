@@ -4,7 +4,7 @@
 # Licensed under the MIT License. See LICENSE in the repository root.
 # https://ayode.institute
 
-.PHONY: build check test fmt vet catalog-check machine-check hc hc-check test-install
+.PHONY: build check test race fmt vet catalog-check machine-check hc hc-check test-install
 
 all: check
 
@@ -26,6 +26,9 @@ vet:
 
 test:
 	go test -count=1 ./...
+
+race:
+	go test -race -count=1 ./...
 
 # The committed catalog is derived: rebuild it from the role tree and require the
 # bytes to match, so a role edit cannot land beside a stale capability view.

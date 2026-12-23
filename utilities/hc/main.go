@@ -24,6 +24,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -37,9 +38,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/catalog"
 	"github.com/ayode-institute/hartebeest/internal/config"
+	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/packet"
 )
@@ -511,6 +514,16 @@ func readRole(dir string) (map[string][]byte, error) {
 		if err != nil {
 			return fmt.Errorf("%s: %v", rel, err)
 		}
+		if lifecycle.IsScript(filepath.ToSlash(rel)) {
+			if err := lifecycle.SourceExecutableCheck(path); err != nil {
+				return fmt.Errorf("%s: %v", rel, err)
+			}
+			sum := sha256.Sum256(data)
+			script := lifecycle.Script{Name: rel, Path: path, SHA256: hex.EncodeToString(sum[:])}
+			if result := lifecycle.ValidateSyntax(context.Background(), script, 10*time.Second); result.Err != nil {
+				return fmt.Errorf("%s: bash syntax validation failed: %v", rel, result.Err)
+			}
+		}
 		files[filepath.ToSlash(rel)] = data
 		return nil
 	})
@@ -965,7 +978,14 @@ func writePacket(root, agent string, files map[string][]byte) error {
 			return err
 		}
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, data, 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if lifecycle.IsScript(name) {
+			mode = 0o755
+		}
+		if err := os.WriteFile(path, data, mode); err != nil {
+			return err
+		}
+		if err := os.Chmod(path, mode); err != nil {
 			return err
 		}
 		sum := sha256.Sum256(data)

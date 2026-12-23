@@ -200,6 +200,71 @@ the run directory, and is recorded by SHA-256.
   `evidence/<run-id>/`; the raw instance directories stay under
   `logs/<run-id>/steps/`.
 
+### Role lifecycle
+
+An ordinary role packet may carry `environment.sh`, `init.sh` and `de-init.sh`
+beside its role contract. Each is independently optional; an absent script is a
+no-op and adds no journal row. Route planning and all four special-agent roles
+never run these scripts. They are process lifecycle scripts, unrelated to the
+state-transition hook below or to board announcement hooks.
+
+For an ordinary step the order is: validate the step, source `environment.sh`,
+run `init.sh`, encode and launch Klipspringer, wait for the agent, stop the agent
+and MCP-owning instance, run `de-init.sh`, then finalize evidence. `init.sh` runs
+with the worktree as its working directory immediately before launch. A source
+or init failure, cancellation or timeout prevents launch. De-init runs after a
+normal completion and after every post-init failure, timeout or cancellation,
+including a failed init; it must therefore be safe when init did not complete.
+Its own failure is journaled but does not turn an otherwise successful step into
+a failure. A declared de-init runs even when init is absent; a source failure
+starts neither.
+
+The source wrapper is a controlled `bash --noprofile --norc` shell in the
+worktree root. It captures `env -0` before and after sourcing, under `set -e`.
+The added, changed and unset exported names are sorted and recorded with value
+digests, not values. A script that exits, execs or fails a command before the
+after-capture is a `lifecycle.environment` failure. The per-visit capture
+directory is cleared before each attempt and removed immediately after the
+comparison, including on failure.
+
+One delta has three renderings:
+
+- added and changed names become `NAME=VALUE` launch overrides and unset names
+  are removed from Klipspringer's inherited base before harness entries apply;
+- the envelope's `child-environment` receives `NAME=replace:VALUE` and
+  `NAME=unset`, after operator policy entries; Klipspringer applies that child
+  environment to its MCP build/start and agent children;
+- init and de-init receive Hartebeest's inherited environment minus unset names
+  plus added and changed values, never the session password, broker token or
+  operator-only entries.
+
+Hartebeest never calls `setenv` for a role script. Names beginning `KLIP_`,
+`KUDU_`, `SASSABY_` or `HARTEBEEST_`, and names declared by operator launch or
+runtime policy, are removed from the delta and named in `lifecycle.environment`
+as refused. Thus harness credentials and operator `PATH` always win. Otherwise
+an exported `PATH` replaces the inherited child `PATH`; a sourced
+`prepare-environment.sh` can derive `ROOT_DIRECTORY` from `$PWD`, the worktree.
+
+Every `lifecycle.environment`, `lifecycle.init` and `lifecycle.deinit` journal
+record carries the script name and SHA-256, exit status, duration, timed-out and
+canceled flags, and the SHA-256 and byte length of stdout and stderr. **No
+script's output text is retained or journaled.** A redaction set made from delta
+values cannot cover secrets already in Hartebeest's inherited base environment;
+removing the text surface is the secrecy rule, so a failed script is diagnosed
+from its status and digests. Environment and de-init default to two minutes,
+init to ten minutes. Cancellation and timeout signal the whole process group,
+allow a five-second grace period, then kill it. De-init uses a fresh context so
+cleanup still runs after cancellation.
+
+Scripts must be idempotent and lock-aware when concurrent visits could share
+state. For example, a puku refresh can serialize itself:
+
+```sh
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/role-puku-index.lock"
+flock 9
+puku index refresh
+```
+
 ### The state-transition hook
 
 Each state may name `onExit`: `reply-validator` (the default), `none`, or
@@ -558,7 +623,11 @@ Every role declares one mission line in `role.md` and three documents beside it:
 `preconditions.md` (may the agent begin?), `postconditions.md` (when is its work
 complete?) and `invariants.md` (what may it tolerate while working?). The mission is
 derived from `role.md`; the three documents travel inside the packet, so the planner
-and the launcher read the same bytes.
+and the launcher read the same bytes. The optional `environment.sh`, `init.sh`
+and `de-init.sh` scripts beside them are declared and hashed in the same packet;
+`hc` checks their Bash syntax and regular-file/mode rules and writes them `0755`.
+Materialization copies these three named non-Markdown files with their manifest
+digests and executable mode.
 
 Which roles exist is the client's declaration, not this project's: Hartebeest
 validates the *shape* of a contract and refuses a partial one, and carries no
@@ -575,6 +644,9 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | a packet declares a `role` other than the key it is filed under | refused — Klipspringer takes the role **from the manifest**, so a mis-filed packet would otherwise launch the wrong agent silently |
 | a packet file resolves outside its own directory | refused: one agent, one role definition |
 | a packet file's bytes do not match its declared `sha256` | refused |
+| a lifecycle script is a symlink, escapes its packet, is unreadable or fails `bash -n` | refused before compile or launch |
+| `init.sh` or `de-init.sh` lacks an executable bit in the source role | refused by `hc` |
+| a lifecycle environment or init script fails, times out or is canceled | the step stops before agent launch, with a digest-only lifecycle record |
 | a packet declares no `role.md` | refused: the role binding must be provable |
 | the catalog is missing an agent, or carries one the configuration does not define | refused |
 | the catalog was built from a different `role.md` than the packet carries | refused, with the remedy (`rebuild the catalog`) |
@@ -595,7 +667,7 @@ to the configuration file.
 |---|---|
 | `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
 | `.agents/machine.json` | states, edges, guards, convergence and visit policy |
-| `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md` and `invariants.md` |
+| `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md`, `invariants.md`, and optional `environment.sh`, `init.sh`, `de-init.sh` |
 | `.puku.json` | curated documentation and source paths for puku's index |
 | `prepare-worktree.sh` | build or refresh the per-worktree puku index and report provider readiness |
 | `utilities/puku-mcp/` | wrapper that launches puku's HTTP MCP against the current worktree |

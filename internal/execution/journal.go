@@ -61,12 +61,13 @@ type Entry struct {
 	Artifacts []Artifact `json:"artifacts,omitempty"`
 	// Steer is set only on outcome "steer": one out-of-band instruction delivered
 	// to a live instance, with the inbox item that carried it.
-	Steer          *SteerRecord `json:"steer,omitempty"`
-	Handoff        *Handoff     `json:"handoff,omitempty"`
-	InstanceRunDir string       `json:"instanceRunDir,omitempty"`
-	At             string       `json:"at"`
-	Previous       string       `json:"previous,omitempty"`
-	Digest         string       `json:"digest"`
+	Steer          *SteerRecord     `json:"steer,omitempty"`
+	Lifecycle      *LifecycleRecord `json:"lifecycle,omitempty"`
+	Handoff        *Handoff         `json:"handoff,omitempty"`
+	InstanceRunDir string           `json:"instanceRunDir,omitempty"`
+	At             string           `json:"at"`
+	Previous       string           `json:"previous,omitempty"`
+	Digest         string           `json:"digest"`
 }
 
 // Journal is an append-only, hash-chained record of one route execution.

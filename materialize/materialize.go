@@ -34,6 +34,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 )
 
 // ErrMaterialize classifies every root Hartebeest refuses to build.
@@ -139,7 +141,14 @@ func Build(opts Options) (*Manifest, error) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return refuse("%s: %v", rel, err)
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if lifecycle.IsScript(filepath.Base(path)) && filepath.Dir(path) == packet {
+			mode = 0o755
+		}
+		if err := os.WriteFile(target, data, mode); err != nil {
+			return refuse("%s: %v", rel, err)
+		}
+		if err := os.Chmod(target, mode); err != nil {
 			return refuse("%s: %v", rel, err)
 		}
 		sum := sha256.Sum256(data)
@@ -158,6 +167,19 @@ func Build(opts Options) (*Manifest, error) {
 		return nil, err
 	}
 	for _, path := range markdown {
+		if err := enqueue(path); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range lifecycle.ScriptNames {
+		path := filepath.Join(packet, name)
+		info, statErr := os.Lstat(path)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, refuse("lifecycle script %s must be a regular file, not a symlink", name)
+		}
 		if err := enqueue(path); err != nil {
 			return nil, err
 		}

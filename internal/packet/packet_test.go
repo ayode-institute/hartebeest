@@ -210,3 +210,58 @@ func assertRefused(t *testing.T, err error, substrings ...string) {
 		}
 	}
 }
+
+func TestAPacketHashesItsDeclaredScripts(t *testing.T) {
+	dir := packetDir(t)
+	files := []File{roleFile(roleText)}
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		body := "# synthetic " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256([]byte(body))
+		files = append(files, File{ID: name, Source: "packet", Path: name, SHA256: hex.EncodeToString(sum[:])})
+	}
+	write(t, dir, manifestFor("orchestrator", files, []Source{{ID: "packet", Root: "."}}))
+	p, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"environment.sh", "init.sh", "de-init.sh"} {
+		if digest, ok := p.Digest(name); !ok || len(digest) != 64 {
+			t.Errorf("Digest(%q) = %q, %v", name, digest, ok)
+		}
+	}
+}
+
+func TestAScriptDigestMismatchIsRefused(t *testing.T) {
+	dir := packetDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "init.sh"), []byte("exit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, manifestFor("orchestrator", []File{
+		roleFile(roleText),
+		{ID: "init", Source: "packet", Path: "init.sh", SHA256: strings.Repeat("0", 64)},
+	}, []Source{{ID: "packet", Root: "."}}))
+	_, err := Load(dir)
+	assertRefused(t, err, "init.sh", "declared sha256 does not match")
+}
+
+func TestAScriptResolvingOutsideThePacketIsRefused(t *testing.T) {
+	dir := packetDir(t)
+	outside := filepath.Join(filepath.Dir(dir), "outside-init.sh")
+	body := "exit 0\n"
+	if err := os.WriteFile(outside, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "init.sh")); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	write(t, dir, manifestFor("orchestrator", []File{
+		roleFile(roleText),
+		{ID: "init", Source: "packet", Path: "init.sh", SHA256: hex.EncodeToString(sum[:])},
+	}, []Source{{ID: "packet", Root: "."}}))
+	_, err := Load(dir)
+	assertRefused(t, err, "init.sh", "resolves outside the packet")
+}

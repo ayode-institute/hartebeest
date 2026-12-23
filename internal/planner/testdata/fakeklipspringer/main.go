@@ -10,8 +10,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 )
@@ -38,7 +41,7 @@ func main() {
 	if !ok {
 		os.Exit(3)
 	}
-	payload, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"url":       os.Getenv("FAKE_URL"),
 		"sessionID": "ses_fixture",
 		"runDir":    os.Getenv("FAKE_RUN_DIR"),
@@ -52,7 +55,17 @@ func main() {
 		"questionDisabled": os.Getenv("KLIP_QUESTION_DISABLED"),
 		"questionSocket":   os.Getenv("KLIP_HARTEBEEST_SOCKET"),
 		"readPaths":        os.Getenv("KLIP_ARBITER_READ_PATHS"),
-	})
+	}
+	if name := os.Getenv("HARTEBEEST_FAKE_DIGEST_VARIABLE"); name != "" {
+		sum := sha256.Sum256([]byte(os.Getenv(name)))
+		fields["lifecycleDigest"] = hex.EncodeToString(sum[:])
+	}
+	if path := os.Getenv("HARTEBEEST_FAKE_ENV_DUMP"); path != "" {
+		if err := exec.Command("bash", "-c", `env -0 > "$HARTEBEEST_FAKE_ENV_DUMP"`).Run(); err != nil {
+			os.Exit(6)
+		}
+	}
+	payload, err := json.Marshal(fields)
 	if err != nil {
 		os.Exit(4)
 	}
