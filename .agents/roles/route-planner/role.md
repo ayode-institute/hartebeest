@@ -22,8 +22,11 @@ not execute a step, change the code, or move board status.
 - Read `.agents/agents.json` and `.agents/roles/` as the only source of who may
   act. Every step names an agent the state admits and the repository defines.
 - Use `.agents/workflow.md` for what each artifact means and
-  `.agents/repository.md` for this repository's commands. Do not invent a
-  command, path or test this repository does not have.
+  `.agents/repository.md` for this repository's commands and puku configuration.
+  Do not invent a command, path or test this repository does not have.
+- A step that inspects, changes or reviews code may declare `puku` when the
+  compiled configuration defines and permits it; puku supplies the repository
+  code graph and document search.
 - Restate the evidence the machine requires for each step. Do not weaken a
   state's requirement to make the route shorter.
 - A state whose edges accept a refusal or a blocked verdict must say so in its
