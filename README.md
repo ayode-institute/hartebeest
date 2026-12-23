@@ -117,8 +117,8 @@ repository's own instruction compiler: `make hc` builds it,
 | `launch.json` | the Klipspringer run-configuration envelope |
 | `launch.log` | the Klipspringer launch log |
 | `planning.json` | the planning receipt: run id, issue reference, registry leaf and the frozen announcement |
-| `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer |
-| `route.accepted.json` | the accepted route, with the frozen per-issue announcement when the repository enables board automation |
+| `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer, preserved as they arrived |
+| `route.accepted.json` | the accepted route object with `prompt` filled by the harness from the exact bytes frozen in `prompt.txt`, plus the frozen per-issue announcement when the repository enables board automation |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
 | `failure.json` | present only when planning itself failed before a route or refusal existed |
 
@@ -448,7 +448,9 @@ time from the evidence the state produced. The planner never takes a step itself
 The route rules are R1–R12 and R14 (R13 does not exist): shape and machine
 binding, admitted agents, prompt fidelity, size and state bounds, MCP servers
 (R10), lock keys (R11), a frozen `api-check` selection (R12) and lease spans
-(R14).
+(R14). For R8, the planner harness fills `prompt` from the exact operator prompt
+bytes before validation; an externally supplied route validated with `--prompt`
+is still refused when its prompt does not match.
 
 `examples/` is illustrative and self-contained: three example roles, their
 packets, the catalog derived from them, and a configuration that references all

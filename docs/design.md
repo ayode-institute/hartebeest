@@ -365,7 +365,7 @@ Validation, all refusals naming the offending state:
 | R5 | `edges` acknowledges **exactly** the machine's edges among the declared states, as `<from>-><to>`: not fewer (dropping an edge disbands a gate) and not more (an invented edge is a branch the machine never declared). |
 | R6 | Every named terminal is a machine terminal, and one is reachable from `entry`. |
 | R7 | Run time: no state is visited more than `maxVisits` times; the bound is checked before a state is entered again. |
-| R8 | `prompt` equals the operator prompt byte for byte. |
+| R8 | The planner harness fills `prompt` from the exact `--prompt` bytes before validation and before recording `route.accepted.json`; the planner is never asked to transcribe it, and its reply remains raw in `reply.raw`/`reply.json`. An externally supplied route validated with `--prompt` is still refused on a mismatch. |
 | R9 | The document is ≤ 1 MiB and declares ≤ 64 states. |
 
 A refusal is a first-class result: the run records the raw planner reply, its
@@ -396,17 +396,18 @@ serves, or one umbrella issue when the plan covers several.
 2. Freeze inputs into a new run directory: authored configuration, projection,
    catalog, machine, prompt — each with its SHA-256.
 3. Compose the planning prompt: the operator prompt, the machine document, the
-   catalog, the route output contract, and the instruction to answer with one JSON
-   object only.
+   catalog, the route output contract, the statement that the harness supplies
+   `prompt`, and the instruction to answer with one JSON object only.
 4. Write a Klipspringer v1 launch envelope (`--run-config`) whose `options.config`
    is the projection and whose `options.instructions` is the route-planner's own
    packet manifest.
 5. Start `klipspringer run --run-config …`, wait for the ready file, and record the
    attested run identity, session ID and supervisor identity.
 6. Obtain the planner's final assistant message (D4), then stop the session.
-7. Extract exactly one JSON object, decode strictly, validate R1–R9, and either
-   accept the route or record the refusal. A planner that cannot plan answers
-   with the declared `{"version":1,"refusal":"..."}` object; that is recorded as
+7. Extract exactly one JSON object, fill the `prompt` member from the exact
+   operator prompt bytes, decode strictly, validate R1–R9, and either accept the
+   route or record the refusal. A planner that cannot plan answers with the
+   declared `{"version":1,"refusal":"..."}` object; that is recorded as
    `planner-refused`, never interpreted as a route.
 8. Print the accepted route as a compact step list; write `route.accepted.json` and
    the planning evidence into the run directory.

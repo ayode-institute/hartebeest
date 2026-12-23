@@ -7,6 +7,7 @@
 package planner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/request"
+	"github.com/ayode-institute/hartebeest/internal/route"
 )
 
 func TestPlanAcceptsAValidRoute(t *testing.T) {
@@ -75,6 +77,115 @@ func TestPlanAcceptsAValidRoute(t *testing.T) {
 	}
 }
 
+func TestPlanFillsTheOperatorPromptFromTheHarness(t *testing.T) {
+	const canonical = "Resolve issue #8121 from repo"
+	unit := "path /repo/#8121/`tick`/<tag>&\"quoted\"\tline\r\nsnowman ☃\n"
+	multiKilobyte := strings.Repeat(unit, 160)
+	if len(multiKilobyte) <= 8<<10 {
+		t.Fatalf("multi-kilobyte fixture is only %d bytes", len(multiKilobyte))
+	}
+	tests := []struct {
+		name        string
+		prompt      string
+		replyPrompt string
+		omitPrompt  bool
+	}{
+		{name: "omitted", prompt: canonical, omitPrompt: true},
+		{name: "drifted", prompt: canonical, replyPrompt: "Resolve issue #8218 from repo"},
+		{name: "multi-kilobyte", prompt: multiKilobyte, replyPrompt: strings.Repeat(unit, 32)},
+		{name: "exact", prompt: canonical, replyPrompt: canonical},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			document := routeDocument(t, "../../examples/machine.json", test.replyPrompt)
+			if test.omitPrompt {
+				document = withoutPrompt(t, document)
+			}
+			reply := string(document)
+			options := fixture(t, reply)
+			options.Prompt = test.prompt
+			outcome, err := Plan(context.Background(), options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome.Refusal != nil || outcome.Route == nil {
+				t.Fatalf("outcome: route=%+v refusal=%+v", outcome.Route, outcome.Refusal)
+			}
+			if outcome.Route.Prompt != options.Prompt || len(outcome.Route.Prompt) != len(options.Prompt) {
+				t.Fatalf("route prompt has %d bytes, want the exact %d source bytes", len(outcome.Route.Prompt), len(options.Prompt))
+			}
+
+			accepted, err := os.ReadFile(outcome.RoutePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var acceptedMembers map[string]json.RawMessage
+			if err := json.Unmarshal(accepted, &acceptedMembers); err != nil {
+				t.Fatal(err)
+			}
+			encodedPrompt, ok := acceptedMembers["prompt"]
+			if !ok {
+				t.Fatal("accepted route omits prompt")
+			}
+			var acceptedPrompt string
+			if err := json.Unmarshal(encodedPrompt, &acceptedPrompt); err != nil {
+				t.Fatal(err)
+			}
+			if acceptedPrompt != options.Prompt || len(acceptedPrompt) != len(options.Prompt) {
+				t.Fatalf("accepted prompt has %d bytes, want the exact %d source bytes", len(acceptedPrompt), len(options.Prompt))
+			}
+
+			rawReply, err := os.ReadFile(filepath.Join(outcome.RunDir, "reply.raw"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(rawReply, []byte(reply)) {
+				t.Fatal("reply.raw differs from the planner's reply")
+			}
+			replyJSON, err := os.ReadFile(filepath.Join(outcome.RunDir, "reply.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(replyJSON, document) {
+				t.Fatal("reply.json differs from the extracted planner object")
+			}
+			var replyMembers map[string]json.RawMessage
+			if err := json.Unmarshal(replyJSON, &replyMembers); err != nil {
+				t.Fatal(err)
+			}
+			if test.omitPrompt {
+				if _, present := replyMembers["prompt"]; present {
+					t.Fatal("the omitted-prompt fixture unexpectedly carries prompt")
+				}
+			}
+			expectedMembers := len(replyMembers)
+			if _, present := replyMembers["prompt"]; !present {
+				expectedMembers++
+			}
+			if len(acceptedMembers) != expectedMembers {
+				t.Fatalf("accepted member count = %d, want %d including the injected prompt", len(acceptedMembers), expectedMembers)
+			}
+			for member, replyValue := range replyMembers {
+				acceptedValue, present := acceptedMembers[member]
+				if !present {
+					t.Fatalf("accepted route dropped member %q", member)
+				}
+				if member != "prompt" && !bytes.Equal(acceptedValue, replyValue) {
+					t.Fatalf("accepted route rewrote member %q", member)
+				}
+			}
+
+			machineDocument, err := machine.Load("../../examples/machine.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := route.Load(outcome.RoutePath, machineDocument, route.Options{Prompt: options.Prompt}); err != nil {
+				t.Fatalf("execution re-load refused the accepted route: %v", err)
+			}
+		})
+	}
+}
+
 func TestPlanFreezesPerIssueAnnouncement(t *testing.T) {
 	document := routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")
 	options := fixture(t, string(document))
@@ -92,6 +203,9 @@ func TestPlanFreezesPerIssueAnnouncement(t *testing.T) {
 	}
 	if outcome.Route.Announcement.Provider != "gitlab" || outcome.Route.Announcement.Locator != "group/project!14" {
 		t.Fatalf("route announcement = %+v", outcome.Route.Announcement)
+	}
+	if outcome.Route.Prompt != options.Prompt {
+		t.Fatalf("accepted prompt = %q, want %q", outcome.Route.Prompt, options.Prompt)
 	}
 	var planning struct {
 		Announcement *announcement.Announcement `json:"announcement"`
@@ -130,7 +244,7 @@ func TestPlanRecordsAMalformedReply(t *testing.T) {
 }
 
 func TestPlanKeepsRequestDataOutOfTheQuotedPrompt(t *testing.T) {
-	options := fixture(t, string(routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")))
+	options := fixture(t, string(routeDocument(t, "../../examples/machine.json", "Resolve issue #9999 from repo")))
 	options.Context = "request-marker: issue body and fleet state"
 	outcome, err := Plan(context.Background(), options)
 	if err != nil || outcome.Route == nil {
@@ -140,8 +254,24 @@ func TestPlanKeepsRequestDataOutOfTheQuotedPrompt(t *testing.T) {
 	if err != nil || !strings.Contains(string(prompt), "request-marker") {
 		t.Fatalf("request data missing from the composed prompt: %v", err)
 	}
+	if outcome.Route.Prompt != options.Prompt {
+		t.Fatalf("route prompt = %q, want %q", outcome.Route.Prompt, options.Prompt)
+	}
 	if strings.Contains(outcome.Route.Prompt, "request-marker") {
 		t.Fatal("request data leaked into the quoted operator prompt")
+	}
+	accepted, err := os.ReadFile(outcome.RoutePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acceptedRoute struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal(accepted, &acceptedRoute); err != nil {
+		t.Fatal(err)
+	}
+	if acceptedRoute.Prompt != options.Prompt {
+		t.Fatalf("accepted prompt = %q, want %q", acceptedRoute.Prompt, options.Prompt)
 	}
 	record, err := os.ReadFile(filepath.Join(outcome.RunDir, "planning.json"))
 	if err != nil || !strings.Contains(string(record), "request-marker") {
@@ -164,13 +294,22 @@ func TestPlanRecordsAPlannerRefusal(t *testing.T) {
 }
 
 func TestPlanRecordsARefusalWithItsRule(t *testing.T) {
-	document := routeDocument(t, "../../examples/machine.json", "a different prompt")
-	options := fixture(t, string(document))
+	document := routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")
+	var value map[string]any
+	if err := json.Unmarshal(document, &value); err != nil {
+		t.Fatal(err)
+	}
+	value["machine"].(map[string]any)["sha256"] = strings.Repeat("0", 64)
+	altered, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := fixture(t, string(altered))
 	outcome, err := Plan(context.Background(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outcome.Refusal == nil || outcome.Refusal.Kind != "route-refused" || outcome.Refusal.Rule != "R8" {
+	if outcome.Refusal == nil || outcome.Refusal.Kind != "route-refused" || outcome.Refusal.Rule != "R2" {
 		t.Fatalf("outcome: %+v", outcome.Refusal)
 	}
 	raw, err := os.ReadFile(outcome.RefusalPath)
@@ -178,8 +317,11 @@ func TestPlanRecordsARefusalWithItsRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recorded Refusal
-	if err := json.Unmarshal(raw, &recorded); err != nil || recorded.Rule != "R8" || recorded.Message == "" {
+	if err := json.Unmarshal(raw, &recorded); err != nil || recorded.Rule != "R2" || recorded.Message == "" {
 		t.Fatalf("refusal record: %+v %v", recorded, err)
+	}
+	if recorded.ReplySHA256 == "" || recorded.ReplySHA256 != outcome.Refusal.ReplySHA256 {
+		t.Fatalf("refusal does not bind the reply digest: %+v", recorded)
 	}
 }
 
@@ -205,10 +347,9 @@ func TestPlanRecordsTheOffendingStep(t *testing.T) {
 	}
 }
 
-// R8 requires the route to quote the operator prompt byte for byte, so the
-// composed prompt must say exactly where it starts and ends. Three live planning
-// runs refused rather than guess a boundary.
-func TestComposePromptLabelsTheOperatorPrompt(t *testing.T) {
+// The harness owns prompt fidelity, so the composed prompt labels the operator
+// prompt and tells the planner that it may omit the route's prompt member.
+func TestComposePromptSuppliesTheOperatorPrompt(t *testing.T) {
 	document := &machine.Machine{ID: "fixture", Version: 1}
 	prompt := string(composePrompt("Resolve issue #1", request.Data{Facts: "request-marker"}, []byte("{}"), []byte("{}"), document,
 		map[string]config.MCPServer{"api-check": {Path: "tools/api-check", Build: []string{"go", "build", "."}}},
@@ -216,14 +357,27 @@ func TestComposePromptLabelsTheOperatorPrompt(t *testing.T) {
 	if !strings.HasPrefix(prompt, "## Operator prompt (exactly 16 bytes, sha256 ") {
 		t.Fatalf("the operator prompt is not labelled at the head: %q", prompt[:90])
 	}
-	if !strings.Contains(prompt, "\n\nResolve issue #1\n\n<!-- end of operator prompt") {
+	if !strings.Contains(prompt, "\n\nResolve issue #1\n\n<!-- end of operator prompt; the harness writes the prompt member -->") {
 		t.Fatalf("the operator prompt has no bounded body: %q", prompt[:160])
 	}
 	if !strings.Contains(prompt, "## Request facts\n\nrequest-marker") {
 		t.Fatal("request data is not labelled")
 	}
-	if !strings.Contains(prompt, "ending at the end-of-operator-prompt marker") {
-		t.Fatal("R8 does not state the boundary")
+	for _, want := range []string{
+		`the harness fills "prompt" with exactly the 16 bytes`,
+		"You are not asked to reproduce it",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the prompt does not state %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		"byte for byte, without that heading",
+		"copy the 16 bytes above verbatim",
+	} {
+		if strings.Contains(prompt, unwanted) {
+			t.Fatalf("the prompt still asks for transcription: %q", unwanted)
+		}
 	}
 }
 
@@ -290,6 +444,20 @@ func TestExtractObject(t *testing.T) {
 			t.Fatalf("%s: accepted", name)
 		}
 	}
+}
+
+func withoutPrompt(t *testing.T, document []byte) []byte {
+	t.Helper()
+	var value map[string]any
+	if err := json.Unmarshal(document, &value); err != nil {
+		t.Fatal(err)
+	}
+	delete(value, "prompt")
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
 func routeDocument(t *testing.T, machinePath, prompt string) []byte {
