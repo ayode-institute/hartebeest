@@ -101,8 +101,9 @@ type Options struct {
 	Agents []string
 	// SpecialAgent is the planner's own key: it plans, it never executes a step.
 	SpecialAgent string
-	// Prompt is the operator prompt the route must quote byte for byte. Empty
-	// skips R8.
+	// Prompt is the operator prompt the route must quote byte for byte. The
+	// planner harness fills that member before validation; an externally supplied
+	// route must already carry it. Empty skips R8.
 	Prompt string
 	// Leases is each agent's permitted lease keys, from the configuration: the plan
 	// chooses WHEN a key is held, the configuration limits WHAT an agent may require.
@@ -347,7 +348,8 @@ func (r *Route) validate(m *machine.Machine, options Options) error {
 			return refuse("R3: reachable state %q declares no edge and is not terminal", name)
 		}
 	}
-	// R8: the prompt is quoted byte for byte.
+	// R8: the prompt is quoted byte for byte. On the planner path the harness
+	// supplies it by construction; an external route must supply it itself.
 	if options.Prompt != "" && r.Prompt != options.Prompt {
 		return refuse("R8: prompt does not quote the operator prompt byte for byte")
 	}

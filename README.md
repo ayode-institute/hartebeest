@@ -117,8 +117,8 @@ repository's own instruction compiler: `make hc` builds it,
 | `launch.json` | the Klipspringer run-configuration envelope |
 | `launch.log` | the Klipspringer launch log |
 | `planning.json` | the planning receipt: run id, issue reference, registry leaf and the frozen announcement |
-| `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer |
-| `route.accepted.json` | the accepted route, with the frozen per-issue announcement when the repository enables board automation |
+| `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer, preserved as they arrived |
+| `route.accepted.json` | the accepted route object with `prompt` filled by the harness from the exact bytes frozen in `prompt.txt`, plus the frozen per-issue announcement when the repository enables board automation |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
 | `failure.json` | present only when planning itself failed before a route or refusal existed |
 
@@ -513,7 +513,9 @@ time from the evidence the state produced. The planner never takes a step itself
 The route rules are R1–R12 and R14 (R13 does not exist): shape and machine
 binding, admitted agents, prompt fidelity, size and state bounds, MCP servers
 (R10), lock keys (R11), a frozen `api-check` selection (R12) and lease spans
-(R14).
+(R14). For R8, the planner harness fills `prompt` from the exact operator prompt
+bytes before validation; an externally supplied route validated with `--prompt`
+is still refused when its prompt does not match.
 
 `examples/` is illustrative and self-contained: three example roles, their
 packets, the catalog derived from them, and a configuration that references all
@@ -567,8 +569,16 @@ removes all of them, leaving `providers` and each agent's `selection`/`choices`.
   },
   "mcp": {
     "servers": {
-      "api-check": {"path": "tools/api-check", "build": ["make", "build"], "args": ["--mcp"]}
+      "api-check": {"path": "tools/api-check", "build": ["make", "build"], "args": ["--mcp"]},
+      "puku": {
+        "path": "utilities/puku-mcp",
+        "build": ["go", "build", "-o", ".build/puku-mcp", "."],
+        "ready": "/"
+      }
     }
+  },
+  "agents": {
+    "planner": {"mcp": ["puku"]}
   }
 }
 ```
@@ -597,6 +607,15 @@ none gets none. Hartebeest writes `mcp.worktree.json` in the visit's instance
 directory and passes it to Klipspringer as `--mcp-worktree`; Klipspringer builds
 each server from the worktree's committed HEAD, starts it on loopback and stops
 it with the step. R10 refuses an unknown or unpermitted server name.
+
+This repository declares `puku` and permits it for `planner`, `plan-reviewer`,
+`implementer` and `reviewer`. A fresh worktree first runs
+`./prepare-worktree.sh` to build or refresh its puku index and report provider
+readiness; `./prepare-worktree.sh --check` verifies it without building. The
+`utilities/puku-mcp` wrapper execs the installed puku selected by `PATH` or
+`PUKU_BIN`, pinned to the worktree root, and Klipspringer appends the loopback
+`--listen` argument. This repository has no stack-graph provider, so preparation
+reports it unavailable and puku provider status reports an empty provider set.
 
 ### Role contract
 
@@ -649,6 +668,9 @@ to the configuration file.
 | `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
 | `.agents/machine.json` | states, edges, guards, convergence and visit policy |
 | `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md`, `invariants.md`, and optional `environment.sh`, `init.sh`, `de-init.sh` |
+| `.puku.json` | curated documentation and source paths for puku's index |
+| `prepare-worktree.sh` | build or refresh the per-worktree puku index and report provider readiness |
+| `utilities/puku-mcp/` | wrapper that launches puku's HTTP MCP against the current worktree |
 | `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
 | `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
 | `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |

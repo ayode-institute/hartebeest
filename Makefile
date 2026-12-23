@@ -61,6 +61,8 @@ check:
 	$(MAKE) --no-print-directory hc-check
 	bash -n install.sh
 	bash -n tests/install-contract.sh
+	bash -n tests/prepare-worktree-contract.sh
+	bash tests/prepare-worktree-contract.sh
 
 # A disposable prefix, an isolated PATH and a stamped binary: the installer is
 # proven to install nothing outside the prefix it was given.

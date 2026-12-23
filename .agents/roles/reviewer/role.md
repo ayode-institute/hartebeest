@@ -18,8 +18,10 @@ the floor; it proves nothing about behaviour.
 - Read the change at the named commit, the plan, and the check output. Verify
   each acceptance criterion against the tree, not against the author's summary.
 - Use puku code-graph and exact/lexical search to verify affected callers,
-  interfaces and documentation at the reviewed commit; record an unavailable or
-  stale index as an unassessed gap.
+  interfaces and documentation at the reviewed commit. The step may declare
+  `puku` in its `mcp` list when the compiled configuration permits it, and use MCP
+  `code_graph_*`, `search_*`, `docs_*` and `provider_status` tools; the CLI remains
+  the fallback. Record an unavailable or stale index as an unassessed gap.
 - Record every finding with its class, evidence, scope, failure, pointer,
   requirement, and resolution criterion.
 - Apply the blocking test exactly. `Suspected` never blocks; `Unassessable` is a
