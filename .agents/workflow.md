@@ -52,6 +52,11 @@ workflow and `repository.md`. It never acts in a step. Its route starts at
 
 ## 1. Plan
 
+A fresh worktree has no puku index. Before the first step, run
+`./prepare-worktree.sh` to build or refresh the index and report stack-graph
+readiness or unavailability; `./prepare-worktree.sh --check` verifies the result
+without building.
+
 Turn one admitted issue or operator request into a bounded plan. Read the issue
 in one pass. Inspect the code the change will touch. The plan names:
 
@@ -84,9 +89,12 @@ The artifact is `plan-review.verdict` with `routing` `approve`, `revise`, or
 
 ## 3. Implement
 
-Implement exactly the approved plan. Run `make check`. Add the test the plan
-promised: it must fail without the change and pass with it. Update the
-documentation the change makes untrue. Leave one checkpoint commit.
+Implement exactly the approved plan. A fresh worktree has no puku index, so run
+`./prepare-worktree.sh` before the first step to build or refresh it and report
+stack-graph readiness or unavailability; `./prepare-worktree.sh --check` verifies
+it. Run `make check`. Add the test the plan promised: it must fail without the
+change and pass with it. Update the documentation the change makes untrue. Leave
+one checkpoint commit.
 
 The artifact is `change.checkpointed` with the commit, the command that ran and
 its result. A green check is the floor, never the proof of behaviour.
