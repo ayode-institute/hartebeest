@@ -79,6 +79,9 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 		builder.WriteString("This is the route's terminal state: nothing follows it, so this step leaves no handoff.\n\n")
 	} else {
 		builder.WriteString("This step does not decide where the route goes next. The router reads your evidence and takes exactly one of the edges below; an edge whose condition is unmet cannot be taken.\n\n")
+		if promptHasPlanCheck(state.Next) {
+			builder.WriteString("For a plan-check gate, the route gate runs the repository checker once on the final plan.accepted at entry and writes the authoritative steps/<step>/plan-check.result.json artifact. Agent plan-check.log and events.log PASS lines are advisory only and can never satisfy or be cited as authority for that gate.\n\n")
+		}
 		for _, edge := range state.Next {
 			if len(edge.When) == 0 {
 				fmt.Fprintf(&builder, "- -> %s (unconditional)", edge.To)
@@ -164,6 +167,17 @@ func decisionSection(decision *DecisionRecord) string {
 	return builder.String()
 }
 
+func promptHasPlanCheck(edges []machine.Edge) bool {
+	for _, edge := range edges {
+		for _, requirement := range edge.Requires {
+			if requirement.Check == "plan-check" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // renderGates states each entry precondition of one edge and whether it holds
 // now. The agent chooses the evidence, so it is the agent that needs to know a
 // gate is shut: the router enforces the requirement only after the step is done.
@@ -172,6 +186,8 @@ func renderGates(builder *strings.Builder, edge machine.Edge, env router.Env) {
 		switch {
 		case status.Satisfied:
 			fmt.Fprintf(builder, "    gate OPEN: %s (%s)\n", status.Condition, status.Check)
+		case status.Deferred:
+			fmt.Fprintf(builder, "    gate DEFERRED: %s (%s): %s\n", status.Condition, status.Check, status.Detail)
 		case status.Unverifiable:
 			fmt.Fprintf(builder, "    gate UNVERIFIABLE: %s (%s): %s\n", status.Condition, status.Check, status.Detail)
 		default:

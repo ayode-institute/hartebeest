@@ -32,6 +32,15 @@ type EvidenceRecord struct {
 	Bytes    int64  `json:"bytes"`
 }
 
+// PlanCheckRecord references the authoritative, immutable result of one visit.
+// Findings is a count, never the finding list; the artifact carries that list.
+type PlanCheckRecord struct {
+	Artifact string `json:"artifact"`
+	SHA256   string `json:"sha256"`
+	Findings int    `json:"findings"`
+	Status   string `json:"status"`
+}
+
 // Entry is one journal record: a completed step, or the stop that ended a run.
 type Entry struct {
 	Version   int    `json:"version"`
@@ -55,6 +64,10 @@ type Entry struct {
 	// The journal is the run's chronology, so the verdict belongs in it, not
 	// only in a file a reader has to open by hand (#8341).
 	Decision string `json:"decision,omitempty"`
+	// PlanCheck is additive evidence for a visit gated by plan-check. Older
+	// binaries strictly decoding the journal refuse this unknown field; older
+	// journals omit it and remain readable. Findings never appear in this row.
+	PlanCheck *PlanCheckRecord `json:"planCheck,omitempty"`
 	// Artifacts is the set a progress record observed in the step's instance
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.

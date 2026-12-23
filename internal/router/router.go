@@ -313,8 +313,10 @@ type Probe func(ctx context.Context, env Env) error
 
 // Env is the run context a probe may inspect.
 type Env struct {
-	Cwd     string
-	History []Evidence
+	Cwd         string
+	History     []Evidence
+	InstanceDir string
+	explain     bool
 	// Judge is asked when a requirement declares no mechanical probe. It returns
 	// the entering agent's own determination, never the router's guess.
 	Judge func(ctx context.Context, condition string) error
@@ -372,7 +374,7 @@ func Entry(ctx context.Context, edge machine.Edge, env Env) error {
 				ErrRouting, requirement.Condition, requirement.Check)
 		}
 		if err := probe(ctx, env); err != nil {
-			return fmt.Errorf("%w: precondition %s (%s) is unmet: %v",
+			return fmt.Errorf("%w: precondition %s (%s) is unmet: %w",
 				ErrRouting, requirement.Condition, requirement.Check, err)
 		}
 	}
@@ -389,6 +391,7 @@ type RequirementStatus struct {
 	Condition    string
 	Check        string
 	Satisfied    bool
+	Deferred     bool
 	Unverifiable bool
 	Detail       string
 }
@@ -397,12 +400,16 @@ type RequirementStatus struct {
 // the edge. A requirement whose check this router cannot decide is reported as
 // unverifiable rather than satisfied: unknown is not a pass.
 func Explain(ctx context.Context, edge machine.Edge, env Env) []RequirementStatus {
+	env.explain = true
 	statuses := make([]RequirementStatus, 0, len(edge.Requires))
 	for _, requirement := range edge.Requires {
 		status := RequirementStatus{Condition: requirement.Condition, Check: requirement.Check}
 		switch probe, ok := probes[requirement.Check]; {
 		case ok:
-			if err := probe(ctx, env); err != nil {
+			if err := probe(ctx, env); errors.Is(err, errPlanCheckDeferred) {
+				status.Deferred = true
+				status.Detail = err.Error()
+			} else if err != nil {
 				status.Detail = err.Error()
 			} else {
 				status.Satisfied = true

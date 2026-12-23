@@ -458,6 +458,23 @@ journal is append-only and hash-chained.
 - **Guards select, preconditions veto.** After a guard fires, the target state's
   `requires` probes run. A shut precondition stops the route and names the agent's
   own condition; the router never re-routes around it.
+- **The plan-check artifact is the gate's only authority.** Where an edge declares
+  `plan-check`, prompt rendering reports DEFERRED without running the checker.
+  At entry the gate runs `utility-scripts/plan-check.sh --result` once against the
+  final `plan.accepted` and atomically installs the immutable per-visit result at
+  `steps/<step>/plan-check.result.json`. A pass requires valid
+  `plan-check.result.v1`, `status: "pass"`, no findings, `truncated: false`, and
+  matching plan, narrative, checker and worktree-head hashes. Missing, malformed,
+  stale, unchecked, error and contradictory results fail closed; an existing
+  checker without `--result` support is a compatibility refusal, while an absent
+  checker remains a no-op. Stdout, `plan-check.log` and `events.log` are advisory
+  and never a fallback authority.
+- The completed or stopped journal row's additive `planCheck` object records only
+  the result `artifact`, `sha256`, finding count and `status`; full findings live
+  only in the artifact. Older binaries strictly reject this unknown journal field,
+  while older journals omit it and remain readable. Replay never reruns a completed
+  visit's gate, a resumed stopped visit receives a fresh directory and result, and
+  an existing result in the same visit is validated but never overwritten.
 - Every visit and every routing decision is journaled, with the guard that fired,
   so the walk can be read back: `triaged -> planned (issue.selected.selected equals true)`.
 - After each completed or stopped visit the local journal commit is followed by

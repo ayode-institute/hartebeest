@@ -124,6 +124,26 @@ func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
 	}
 }
 
+func TestStepPromptDefersPlanCheckAndNamesTheOnlyAuthority(t *testing.T) {
+	state := machine.State{
+		Agents: []string{"planner"}, Exit: []string{"plan.accepted"},
+		Next: []machine.Edge{{To: "implemented", Requires: []machine.Requirement{{Condition: "P-check", Check: "plan-check"}}}},
+	}
+	document := &machine.Machine{States: map[string]machine.State{
+		"planned": state, "implemented": {Agents: []string{"implementer"}},
+	}}
+	prompt := string(stepPrompt("planned-1", "planned", route.Step{Agent: "planner", Objective: "plan"}, state, document,
+		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+	for _, want := range []string{
+		"gate DEFERRED", "final plan.accepted", "steps/<step>/plan-check.result.json",
+		"plan-check.log and events.log PASS lines are advisory only", "never satisfy",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("plan-check prompt does not state %q:\n%s", want, prompt)
+		}
+	}
+}
+
 // A step with a frozen selection is told exactly what to run and what its
 // evidence must cite; the step does not choose the selection.
 func TestStepPromptRendersTheFrozenSelection(t *testing.T) {
