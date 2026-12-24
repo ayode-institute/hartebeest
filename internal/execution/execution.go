@@ -1313,6 +1313,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		decision := router.Decision{}
 		next := ""
 		convergenceReason := ""
+		var visitPlanCheck *PlanCheckRecord
 		var completion TerminalCompletion
 		if machineDocument.IsTerminal(current) {
 			if handoff != nil {
@@ -1348,7 +1349,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return halt(err)
 			}
 			if next == decision.To {
-				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history}); err != nil {
+				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history, InstanceDir: instanceDir}); err != nil {
+					return halt(err)
+				}
+				visitPlanCheck, err = planCheckRecordForEdge(decision.Edge, planning.Cwd, instanceDir)
+				if err != nil {
 					return halt(err)
 				}
 			}
@@ -1362,6 +1367,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			FromState: where.FromState, ToState: current, Outcome: "completed",
 			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
 			Decision:       journalDecision,
+			PlanCheck:      visitPlanCheck,
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)
@@ -1520,6 +1526,7 @@ func stopWithSuspension(outcome *Outcome, journal *Journal, planning planningRec
 	where.Outcome = "stopped"
 	where.Reason = summary
 	where.Decision = reason
+	where.PlanCheck = planCheckRecordForRefusal(cause)
 	where.Failure = classifyFailure(cause)
 	where.At = now().UTC().Format(time.RFC3339Nano)
 	if errors.Is(cause, errSteerUnanswered) {
