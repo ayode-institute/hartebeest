@@ -35,6 +35,7 @@ without re-implementing them.
 | Command | What it proves |
 |---|---|
 | `make check` | `gofmt`, `go vet`, the suite, the catalog and machine are current, installer syntax |
+| `make race` | the complete Go suite under the race detector |
 | `make build` | the binary builds, stamped with the version |
 | `make catalog-check` | the committed catalog matches the role tree |
 | `make machine-check` | the shipped machine is a valid machine |
