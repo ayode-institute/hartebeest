@@ -19,6 +19,7 @@ without re-implementing them.
 |---|---|
 | `cmd/hartebeest` | the command surface: plan, run, resume, status, catalog, machine |
 | `internal/planner` | route planning and the planner's contract |
+| `internal/preflight` | top-level pre-planning worktree preparation, P1–P10 and frozen records |
 | `internal/execution` | step execution, journal, repin, attribution |
 | `internal/route` | the state machine and its validation |
 | `internal/registry`, `internal/storage` | run registry and the storage tree |
@@ -40,6 +41,13 @@ without re-implementing them.
 | `make machine-check` | the shipped machine is a valid machine |
 | `make test-install` | the installer contract |
 | `./prepare-worktree.sh [--check]` | build or refresh this worktree's puku index and report provider readiness; `--check` verifies without building |
+
+`hartebeest plan` also runs `internal/preflight` before the planner launch. It
+validates optional top-level scripts, locks the worktree preparation, verifies
+tracked-clean config or provenance, prepares and checks puku/provider/MCP and
+`events.log`, and freezes the record before constructing the planner envelope.
+The shell script remains the direct manual preparation/check path; it does not
+replace launch-path preflight.
 
 ## Environment
 
@@ -65,15 +73,23 @@ session constructs a loopback fixture.
   number and test name in agreement.
 - Treat the route-planner's reply as untrusted data: strict decode, bounded size,
   validated against the machine, never interpolated into shell text.
+- Top-level preparation is a harness launch-path lifecycle, not a role hook.
+  Special agents run no role hooks, and ordinary #115 role hooks are unchanged.
+- `PUKU_HOME` is pinned by preparation unless the operator supplied it; neither
+  top-level nor role environment deltas may move it, and operator policy wins.
+- Preparation's frozen output is a bounded `planning.json` summary plus one
+  complete, authenticated run-input record. The latest record and append-only
+  attempt log are not alternate execution inputs.
 
 ## Code search
 
 `.puku.json` configures the curated documentation and source paths used by
-puku's semantic and hybrid search. A fresh worktree has no puku index: run
-`./prepare-worktree.sh` before the first step to build or refresh the per-worktree
-index and report provider readiness; `./prepare-worktree.sh --check` verifies it
-without building. Use `puku query callers|affected|symbol|references|explain` for
-code-graph questions and `puku query lexical|exact|semantic|hybrid` for text
+puku's semantic and hybrid search. A fresh worktree has no puku index. The
+planner launch path runs top-level preparation before code retrieval or MCP
+startup; for manual work, run `./prepare-worktree.sh` before the first step to
+build or refresh the per-worktree index and report provider readiness, and
+`./prepare-worktree.sh --check` to verify it without building. Use
+`puku query callers|affected|symbol|references|explain` for code-graph questions and `puku query lexical|exact|semantic|hybrid` for text
 evidence. Puku is a static index: verify cited files and never treat an
 unavailable or stale index as coverage.
 

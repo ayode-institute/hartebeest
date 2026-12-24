@@ -69,6 +69,11 @@ callers|affected|symbol|references|explain`, `lexical|exact|semantic|hybrid`)
 to inspect callers and documentation. Verify cited files before relying on an
 answer; puku is a static index, not proof of behaviour.
 
+The route planner launch path runs top-level worktree preparation before planner
+code retrieval or MCP startup: see “Route worktree preparation” in README.md and
+docs/design.md. **Preparation is not a role hook:** special agents run no role
+hooks, while #115 ordinary role hooks are unchanged.
+
 `.agents/agents.json` declares the `puku` MCP server and permits it for `planner`,
 `plan-reviewer`, `implementer` and `reviewer`; a step may declare that permitted
 server. Preparation also reports stack-graph readiness or unavailability. This

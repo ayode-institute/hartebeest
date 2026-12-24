@@ -819,6 +819,9 @@ func compile(src *source, destination string, force bool) error {
 	if _, err := buildCompiled(src, temp); err != nil {
 		return err
 	}
+	if err := writeProvenance(src.root, temp); err != nil {
+		return err
+	}
 
 	if info, err := os.Stat(destination); err == nil {
 		if !info.IsDir() {

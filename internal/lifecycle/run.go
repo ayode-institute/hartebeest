@@ -50,12 +50,14 @@ func Run(ctx context.Context, script Script, workDir string, env []string, timeo
 	if syntax := ValidateSyntax(ctx, script, timeout); syntax.Err != nil || syntax.TimedOut || syntax.Canceled {
 		return syntax
 	}
-	result := execute(ctx, "bash", []string{script.Path}, workDir, env, timeout, grace)
+	result := Exec(ctx, []string{"bash", script.Path}, workDir, env, timeout, grace)
 	result.Script = script
 	return result
 }
 
-func execute(ctx context.Context, name string, args []string, workDir string, env []string, timeout, grace time.Duration) Result {
+// Exec executes argv in its own process group with a bounded lifetime. Output
+// is reduced to digests and lengths as it streams; no output text is retained.
+func Exec(ctx context.Context, argv []string, workDir string, env []string, timeout, grace time.Duration) Result {
 	started := time.Now()
 	result := Result{Status: -1, Stdout: newStreamDigest().record(), Stderr: newStreamDigest().record()}
 	defer func() { result.Duration = time.Since(started) }()
@@ -65,7 +67,11 @@ func execute(ctx context.Context, name string, args []string, workDir string, en
 		result.Duration = time.Since(started)
 		return result
 	}
-	command := exec.Command(name, args...)
+	if len(argv) == 0 || argv[0] == "" {
+		result.Err = errors.New("lifecycle command is empty")
+		return result
+	}
+	command := exec.Command(argv[0], argv[1:]...)
 	command.Dir = workDir
 	command.Env = env
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

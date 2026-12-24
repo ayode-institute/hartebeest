@@ -375,6 +375,110 @@ A refusal is a first-class result: the run records the raw planner reply, its
 digest, the failed rule and the offending path. Nothing is "repaired" silently,
 and a refused route never starts a step.
 
+## 7a. Route worktree preparation
+
+Top-level preparation is **harness-owned** and runs on every planning launch
+before the route planner or any MCP-owning Klipspringer instance starts. It is
+not a role-packet lifecycle and requires no packet manifest. Independently
+optional `environment.sh`, `init.sh` and `de-init.sh` live at the worktree root.
+Special agents run no role hooks; #115's ordinary role lifecycle is unchanged.
+
+Preparation runs in this order after the run directory exists:
+
+1. Validate top-level script containment, type, readability, syntax and mode.
+2. Take the per-worktree preparation lock under a bounded wait.
+3. Source `environment.sh` in the worktree and retain only its exported-name and
+   digest delta.
+4. Verify the route config against Git or verified provenance.
+5. Run top-level `init.sh`, if present, while holding the same lock.
+6. Build or refresh and verify the puku index, then record provider and
+   stack-graph state.
+7. Validate planner-permitted MCP paths and probe puku HTTP MCP readiness.
+8. Seed or validate `events.log` and append the attempt.
+9. Persist the attempt and freeze its complete record as a run input before
+   constructing the planner envelope.
+
+`TestRepeatedPreparationIsIdempotent` covers repeated preparation, including one
+build and one bounded refresh, one record and event per attempt, and a reusable
+lock after each attempt.
+
+Any preparation refusal aborts before planner launch and records
+`failure.json` with kind `preparation` and a P rule. Missing scripts are no-ops;
+they do not skip any deterministic verification. All process execution is
+bounded and process-group scoped.
+
+The config must be a regular file contained in a Git worktree. A tracked file
+must equal `HEAD`; an untracked file needs an `hc compile` provenance manifest
+for which every listed output digest and every current source digest matches. **Preflight verifies only a
+tracked-clean configuration or provenance. It never materializes configuration;
+the harness/Eland owns materialization of `agents/hartebeest.route-noentry.json`.**
+
+`PUKU_HOME` is preparation-owned at `<preparation-root>/puku-home` unless the
+operator already exported an absolute value. The record identifies the source.
+It cannot be set by a top-level or role delta. Environment composition is
+harness-first and operator-last: top-level delta, ordinary role delta where
+applicable, preparation-pinned `PUKU_HOME`, then operator launch and
+child-environment policy. The same frozen top-level delta and pin apply to the
+planner, every ordinary visit and every special-agent launch.
+
+The index must exist at the worktree `HEAD`, with a recorded path and digest.
+Provider status records ready or explicitly unavailable, and stack-graph state
+records either its executable or its absence; unavailable providers are facts,
+not automatically refusals. Planner-permitted MCP paths must be contained.
+The puku probe binds loopback and requires HTTP 200 plus a JSON-RPC result for
+`initialize` before its deadline. Preflight does not build configured MCP
+servers; Klipspringer still builds those at step launch.
+
+With storage layout, preparation state lives under
+`<issue-dir>/state/preflight/<worktree-digest-prefix>/` and events under
+`<issue-dir>/events.log`; legacy state uses corresponding paths beneath
+`<state-root>`. The fixed event-log prefix is three comments — issue identity,
+`<UTC RFC3339> <KIND> <source>: <event> | evidence=<pointer>` format, and the
+append-only instruction — followed by one blank line. An existing log is never
+moved or rewritten; each attempt appends one event.
+
+`preparation.json` is atomically replaced and `preparations.jsonl` appends every
+attempt; both are `0600`. Records carry run/issue/worktree/`HEAD` identity,
+script and config provenance, environment names and value digests, puku home and
+index identity, provider/MCP/events state, command status/timing/argv and stream
+digests, de-init state, notes and failure metadata. Neither environment values
+nor output text is retained. A record over 1 MiB is refused.
+
+The full successful record is the single frozen run input named by
+`planning.json.preflight.recordPath` and authenticated by `recordSha256`; the
+summary also carries its byte length, worktree/`HEAD`, config and script
+digests, delta digest, puku home/source, index identity, events path and start
+time. The full record is under `inputs/` with storage layout and at the run root
+otherwise. Execution reads that frozen input, not the mutable latest record or
+attempt log, and cross-checks it against the summary before any visit. Resume
+re-verifies the environment name set and frozen files without re-probing the
+provider or MCP endpoint.
+
+Top-level de-init runs once only when execution reaches a declared terminal. It
+uses a fresh context and the preparation lock, tolerates incomplete init, and is
+recorded in the journal, `<run>/preflight.deinit.json`, the attempt log and
+`events.log`. A suspension or resume is not terminal and runs no de-init; the
+marker prevents repetition, and de-init failure is recorded rather than making
+terminal work fail. **Worktree retirement does not trigger Hartebeest de-init:
+the harness/Eland owns retirement-time cleanup.**
+`TestDeinitRunsOnceAtTerminal` covers the no-op resume boundary, fresh-context
+terminal run, absent script and marker-backed second-visit skip.
+
+### Preparation refusals
+
+| Rule | Condition | Tests |
+| --- | --- | --- |
+| P1 | A top-level script is not a regular file, is a symlink, escapes the worktree, is unreadable or fails `bash -n`; or init/de-init lacks an executable bit. | `TestScriptValidationRefusals` |
+| P2 | `environment.sh` exits, execs or fails before after-capture; times out or is canceled; or the run-time exported-name set differs from the frozen set. | `TestEnvironmentFailureStopsPreparation`, `TestChangedTopLevelScriptRefusesTheRun` |
+| P3 | The route config is not a regular contained file; the worktree is not a Git worktree; an untracked config has no verified provenance; a tracked config differs from `HEAD`; or any listed provenance output/current-source digest mismatches. | `TestConfigRefusals`, `TestUntrackedConfigWithoutProvenanceRefuses`, `TestMatchingConfigIsAccepted`, `TestNonAgentsProvenanceOutputMismatchRefusesP3` |
+| P4 | Puku is absent, index preparation fails or times out, or the index is absent or still at another commit after preparation. | `TestMissingPuku`, `TestStaleIndexRefreshesOnce`, `TestStillStaleIndexRefuses` |
+| P5 | Declared stack-graph tooling builds no executable. | `TestStackGraphBuildRefusal` |
+| P6 | The preparation lock cannot be created or acquired within its bound. | `TestLockTimeoutRefuses` |
+| P7 | `events.log` is a symlink or non-regular, unreadable or unwritable, or lacks the exact three-comment header plus blank line. A header refusal names the expected and actual first line. | `TestEventsLogRefusals` |
+| P8 | A planner-permitted MCP path escapes the worktree, or puku HTTP MCP does not answer `initialize` with HTTP 200 and a JSON-RPC result before its bound. | `TestMCPPathEscapeRefuses`, `TestPukuMCPTimeoutRefuses` |
+| P9 | Top-level `init.sh` exits non-zero, times out or is canceled. Preparation aborts and `failure.json` records kind `preparation`, rule P9. De-init failure is recorded, not fatal. | `TestInitFailureRefuses`, `TestInitTimeoutKillsTheProcessGroup`, `TestDeinitFailureRecordedNotFatal` |
+| P10 | The preparation record or `events.log` cannot be written, or the record exceeds `maxPreparationRecordBytes` (1 MiB). | `TestRecordWriteRefusal` |
+
 ## 8. Planning run
 
 ```sh
@@ -546,6 +650,20 @@ and removed after comparison.
 - **Lifecycle output is non-textual.** Script streams and environment values are
   represented only by names, digests and lengths; no capture file survives the
   environment comparison and Hartebeest's own environment is never modified.
+- **Preparation is a launch-path boundary, not role authority.** Top-level
+  scripts run before planning under the harness lock; special agents run no role
+  hooks and ordinary #115 role hooks retain their own lifecycle. Harness/Eland,
+  not an agent or retirement hook, owns worktree-retirement cleanup.
+- **Preparation records are frozen and non-textual.** The planning receipt holds
+  a bounded summary and authenticates one complete run-input record. Execution
+  reads that record, never a mutable latest attempt, and retains no environment
+  values or process output text.
+- **Configuration origin is proved, not manufactured.** Preflight accepts a
+  tracked-clean config or verified provenance and refuses everything else. The
+  harness/Eland owns materialization of `agents/hartebeest.route-noentry.json`;
+  preflight never writes it.
+- **Puku resolution is deterministic.** `PUKU_HOME` is pinned by preparation
+  unless supplied by the operator, and operator launch policy remains last.
 - **Instructions are bounded to one role per agent.** Enforced by exact coverage,
   role binding and containment (§4), not by convention.
 - **Planner output is untrusted.** Strict JSON, bounded size, validated against the
@@ -563,6 +681,7 @@ cmd/hartebeest        validate, catalog build, machine/route validate, materiali
 internal/config       configuration document and refusals (implemented, tested)
 internal/packet       one role definition: manifest, role binding, containment (implemented, tested)
 internal/lifecycle    validated scripts, environment delta, bounded process-group execution (implemented, tested)
+internal/preflight    top-level worktree preparation, P1–P10, frozen summary and attempt record
 internal/catalog      derived capability view for special agents (implemented, tested)
 materialize           public: one self-contained instruction root per launch (implemented, tested)
 internal/machine      state machine document, validation, digest (implemented, tested)
@@ -624,6 +743,7 @@ agent can reach everything it needs and nothing else.
 | M4 | Execution loop with one instance per step and gates | **done**: `internal/execution` walks the accepted route, one envelope per step; a fixture route completes end to end, and a missing evidence name stops at its step with a journaled stop |
 | M5 | Operator surfaces: `plan`, `run`, `status`, `resume` | **done**: each command documents its flags in `hartebeest help`; `run` and `resume` require the operator's `--accept evidence` declaration, and `status` reads the journal |
 | M6 | **The route is a graph** (v0.5): guarded edges, run-time routing, entry preconditions | **done**: `internal/router` selects exactly one edge from the evidence and is fail-closed on none or many; a rejected plan routes back to planning (the live plan-routing defect); preconditions veto without rerouting; resume replays the journal to the same frontier; every routing decision is journaled with the guard that fired |
+| M7 | Route worktree preparation before planning | `internal/preflight` owns P1–P10, deterministic config/index/provider/MCP/event verification and non-textual records; `planning.json` carries the summary and `inputs.json` authenticates the frozen record; terminal-only de-init and harness-owned retirement/materialization boundaries stay outside role hooks |
 
 ## 14. Open decisions
 

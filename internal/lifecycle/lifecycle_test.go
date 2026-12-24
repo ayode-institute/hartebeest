@@ -213,6 +213,27 @@ func TestTheCaptureDirectoryIsRemovedAfterTheDelta(t *testing.T) {
 	}
 }
 
+func TestExecKeepsTheProcessGroupAndStreamDigests(t *testing.T) {
+	pidPath := filepath.Join(t.TempDir(), "child.pid")
+	const secret = "synthetic-exec-output-secret"
+	command := "printf '%s' '" + secret + "'; printf '%s' '" + secret + "' >&2; sleep 30 & echo $! > \"$LIFECYCLE_TEST_PID_PATH\"; wait"
+	result := Exec(context.Background(), []string{"bash", "-c", command}, t.TempDir(), append(os.Environ(), "LIFECYCLE_TEST_PID_PATH="+pidPath), 100*time.Millisecond, 20*time.Millisecond)
+	if !result.TimedOut || result.Canceled {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Stdout.Bytes != int64(len(secret)) || result.Stderr.Bytes != int64(len(secret)) || result.Stdout.SHA256 == "" || result.Stderr.SHA256 == "" {
+		t.Fatalf("stream records = %+v %+v", result.Stdout, result.Stderr)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) {
+		t.Fatalf("record leaked output: %s", encoded)
+	}
+	assertProcessGone(t, pidPath)
+}
+
 func TestAHookTimeoutKillsTheProcessGroup(t *testing.T) {
 	pidPath := filepath.Join(t.TempDir(), "child.pid")
 	script := testScript(t, InitScript, "sleep 30 & echo $! > \"$LIFECYCLE_TEST_PID_PATH\"; wait\n")

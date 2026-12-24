@@ -93,7 +93,7 @@ func planRouteFrom(t *testing.T, fixture *runFixture, route []byte) string {
 		IssueRef: "owner/project#1", Prompt: "Resolve the fixture",
 		Context:      `{"background":"background-marker","facts":"facts-marker"}`,
 		Klipspringer: fixture.fake, Env: []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
-		ReadyTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
+		ReadyTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, SkipPreflight: true,
 	})
 	if err != nil || outcome.Refusal != nil {
 		t.Fatalf("plan: %+v %v", outcome, err)

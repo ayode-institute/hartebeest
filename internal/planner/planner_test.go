@@ -522,19 +522,20 @@ func fixture(t *testing.T, reply string) Options {
 	}))
 	t.Cleanup(server.Close)
 	return Options{
-		ConfigPath:   "../../examples/agents.json",
-		MachinePath:  "../../examples/machine.json",
-		Cwd:          t.TempDir(),
-		StateRoot:    t.TempDir(),
-		SassabyRoot:  t.TempDir(),
-		RegistryRoot: filepath.Join(t.TempDir(), "registry"),
-		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
-		IssueRef:     "owner/project#1",
-		Prompt:       "Resolve issue #8121 from repo",
-		Klipspringer: fakeBinary(t),
-		Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
-		ReadyTimeout: 5 * time.Second,
-		IdleTimeout:  5 * time.Second,
+		ConfigPath:    "../../examples/agents.json",
+		MachinePath:   "../../examples/machine.json",
+		Cwd:           t.TempDir(),
+		StateRoot:     t.TempDir(),
+		SassabyRoot:   t.TempDir(),
+		RegistryRoot:  filepath.Join(t.TempDir(), "registry"),
+		RegistryLeaf:  filepath.Join(t.TempDir(), "leaf"),
+		IssueRef:      "owner/project#1",
+		Prompt:        "Resolve issue #8121 from repo",
+		Klipspringer:  fakeBinary(t),
+		Env:           []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
+		ReadyTimeout:  5 * time.Second,
+		IdleTimeout:   5 * time.Second,
+		SkipPreflight: true,
 	}
 }
 

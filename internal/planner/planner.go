@@ -33,6 +33,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/preflight"
 	"github.com/ayode-institute/hartebeest/internal/registry"
 	"github.com/ayode-institute/hartebeest/internal/registrylink"
 	"github.com/ayode-institute/hartebeest/internal/reply"
@@ -128,6 +129,11 @@ type Options struct {
 	Reply            ReplySource
 
 	Now func() time.Time
+
+	// SkipPreflight is reserved for tests that predate route preparation.
+	// Production callers leave it false. Preparation carries test timeouts/seams.
+	SkipPreflight bool
+	Preparation   *preflight.Options
 }
 
 // Outcome is the result of one planning run. Exactly one of Route and Refusal
@@ -189,6 +195,7 @@ type planningRecord struct {
 	ReplySHA256         string                     `json:"replySha256"`
 	RouteSHA256         string                     `json:"routeSha256"`
 	MaxDurationSeconds  int64                      `json:"maxDurationSeconds,omitempty"`
+	Preflight           *preflight.Summary         `json:"preflight,omitempty"`
 }
 
 // Plan executes one planning run. A route refusal is returned in Outcome with a
@@ -287,6 +294,48 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		return input, nil
 	}
+	var preparation *preflight.Preparation
+	var preparationSummary *preflight.Summary
+	if !options.SkipPreflight {
+		preparationOptions := preflight.Options{}
+		if options.Preparation != nil {
+			preparationOptions = *options.Preparation
+		}
+		preparationOptions.Worktree = options.Cwd
+		preparationOptions.ConfigPath = options.ConfigPath
+		preparationOptions.StateRoot = options.StateRoot
+		preparationOptions.StorageRoot = options.StorageRoot
+		preparationOptions.IssueRef = options.IssueRef
+		preparationOptions.RunID = directory.ID()
+		preparationOptions.RunDir = directory.Path()
+		preparationOptions.Env = append([]string(nil), options.Env...)
+		preparationOptions.ChildEnvironment = append([]string(nil), options.ChildEnvironment...)
+		preparationOptions.MCPNames = append([]string(nil), configuration.MCPPermittedFor(plannerAgent)...)
+		preparationOptions.MCPServers = map[string]preflight.MCPServer{}
+		for name, server := range configuration.MCPServers() {
+			preparationOptions.MCPServers[name] = preflight.MCPServer{Path: server.Path}
+		}
+		preparation, err = preflight.Prepare(ctx, preparationOptions)
+		if err != nil {
+			if preparation != nil && len(preparation.Bytes) > 0 {
+				_, _ = record("preparation.json", preparation.Bytes)
+			}
+			return nil, failure(directory, paths, "preparation", err)
+		}
+		if preparation == nil || len(preparation.Bytes) == 0 {
+			return nil, failure(directory, paths, "preparation", errors.New("preflight returned no preparation record"))
+		}
+		frozen, recordErr := record("preparation.json", preparation.Bytes)
+		if recordErr != nil {
+			return nil, recordErr
+		}
+		summary := preparation.Summary
+		summary.RecordPath = frozen.Path
+		summary.RecordSHA256 = frozen.SHA256
+		summary.RecordBytes = frozen.Bytes
+		preparationSummary = &summary
+	}
+
 	authored, err := record("agents.authored.json", configuration.Raw())
 	if err != nil {
 		return nil, err
@@ -355,6 +404,23 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	if password == "" {
 		return nil, fmt.Errorf("%w: could not generate a session secret", ErrPlanner)
 	}
+	launchEnv := append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...)
+	var launchUnset []string
+	childEnvironment := append([]string(nil), options.ChildEnvironment...)
+	if preparation != nil && preparationSummary != nil {
+		launchUnset = preparation.Delta.UnsetNames()
+		topLevel := preparation.Delta.Overrides()
+		pinned := []string{}
+		child := preparation.Delta.ChildEnvironment(nil)
+		if preparationSummary.PukuHomeSource == "preparation" && preparationSummary.PukuHome != "" {
+			if _, operatorSet := os.LookupEnv("PUKU_HOME"); !operatorSet {
+				pinned = append(pinned, "PUKU_HOME="+preparationSummary.PukuHome)
+				child = append(child, "PUKU_HOME=replace:"+preparationSummary.PukuHome)
+			}
+		}
+		launchEnv = append(append(topLevel, pinned...), launchEnv...)
+		childEnvironment = append(child, options.ChildEnvironment...)
+	}
 	launch := klipspringer.Options{
 		Binary:           defaultName(options.Klipspringer, "klipspringer"),
 		ConfigPath:       filepath.Join(directory.Path(), projected.Path),
@@ -372,10 +438,11 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		IssueRef:         options.IssueRef,
 		Step:             planningStep,
 		LogPath:          filepath.Join(directory.Path(), "launch.log"),
-		Env:              append([]string{"KLIP_OPENCODE_PASSWORD=" + password}, options.Env...),
+		Env:              launchEnv,
+		Unset:            launchUnset,
 		ReadyTimeout:     options.ReadyTimeout,
 		TmpRoot:          options.TmpRoot,
-		ChildEnvironment: options.ChildEnvironment,
+		ChildEnvironment: childEnvironment,
 	}
 	if paths != nil {
 		launch.StorageRoot = paths.Root
@@ -503,6 +570,7 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 		ReplySHA256:         replyInput.SHA256,
 		RouteSHA256:         accepted.SHA256,
 		MaxDurationSeconds:  int64(options.MaxDuration / time.Second),
+		Preflight:           preparationSummary,
 	}); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPlanner, err)
 	}
@@ -632,6 +700,9 @@ func refusal(directory *run.Dir, paths *storage.Paths, kind, rule, step, message
 
 func failure(directory *run.Dir, paths *storage.Paths, kind string, cause error) error {
 	recorded := map[string]any{"version": 1, "kind": kind, "message": cause.Error(), "at": time.Now().UTC().Format(time.RFC3339Nano)}
+	if rule := preflight.RefusalRule(cause); kind == "preparation" && rule != "" {
+		recorded["rule"] = rule
+	}
 	_, _ = directory.WriteJSON("failure.json", recorded)
 	_ = directory.WriteManifest()
 	if paths != nil {

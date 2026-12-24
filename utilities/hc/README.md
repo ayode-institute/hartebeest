@@ -56,9 +56,10 @@ go run ./utilities/hc create-projection --root . --output projection.json
 
 `create-projection` builds the same compiled configuration in a private
 temporary tree, loads it with Hartebeest's readers, and writes only the
-Blesbok-safe projection (`providers` and `agents`). Without `--output` it writes
-the projection to standard output. This is the input to the separate, live
-model-validation report; `hc` does not call a provider.
+Blesbok-safe projection (`providers` and `agents`). It does not write
+`provenance.json`. Without `--output` it writes the projection to standard
+output. This is the input to the separate, live model-validation report; `hc`
+does not call a provider.
 
 `compile` writes:
 
@@ -68,11 +69,27 @@ model-validation report; `hc` does not call a provider.
 ├── machine.json      the validated machine
 ├── catalog.json      the capability catalog derived from roles/
 ├── projection.json   the Blesbok-safe view (providers and agents only)
+├── provenance.json   source and compiled-output SHA-256 manifest
 ├── context/          repository.md and workflow.md, copied for the route record
 ├── board/            the project-owned board feature, when .agents/board exists
 └── packets/
     └── <agent>/      role.md, the contract triple, supporting files, manifest.json
 ```
+
+`provenance.json` is written into the staging tree before it replaces the
+output. Its deterministic, indented JSON fields are:
+
+- `version`: the manifest format version, currently `1`;
+- `kind`: `hc.compile`, identifying the producer;
+- `sources`: every regular file below `.agents/`, sorted by worktree-relative
+  slash-separated `path`, with its lowercase SHA-256 in `sha256`;
+- `outputs`: every compiled file except `provenance.json` itself, sorted by
+  output-relative slash-separated `path`, with its SHA-256 in `sha256`.
+
+Route preparation uses the manifest to verify that a generated route
+configuration still matches both the recorded source files and its compiled
+output bytes. This establishes provenance even when the generated configuration
+is not tracked by Git, without requiring preparation to rewrite the config.
 
 The optional `board/` directory carries the four project-owned files:
 

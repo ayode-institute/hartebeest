@@ -76,6 +76,9 @@ type Value struct {
 	Name         string `json:"name"`
 	SHA256       string `json:"sha256,omitempty"`
 	BeforeSHA256 string `json:"beforeSha256,omitempty"`
+	// Bytes is process-local evidence for the top-level preparation record. It
+	// is deliberately excluded from #115's role-hook journal representation.
+	Bytes int64 `json:"-"`
 }
 
 // Delta is the exported difference between the before and after environments.
@@ -126,7 +129,7 @@ func Discover(dir string, declared PacketDigests) (map[string]Script, error) {
 		if !ok {
 			return nil, fmt.Errorf("lifecycle %s is not declared by the packet manifest", name)
 		}
-		digest, err := fileDigest(path)
+		digest, err := FileDigest(path)
 		if err != nil {
 			return nil, fmt.Errorf("lifecycle %s: %w", name, err)
 		}
@@ -143,12 +146,13 @@ func ValidateSyntax(ctx context.Context, script Script, timeout time.Duration) R
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	result := execute(ctx, "bash", []string{"-n", script.Path}, "", nil, timeout, DefaultTimeouts.Grace)
+	result := Exec(ctx, []string{"bash", "-n", script.Path}, "", nil, timeout, DefaultTimeouts.Grace)
 	result.Script = script
 	return result
 }
 
-func fileDigest(path string) (string, error) {
+// FileDigest returns the SHA-256 of one readable file.
+func FileDigest(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -160,6 +164,8 @@ func fileDigest(path string) (string, error) {
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
+
+func fileDigest(path string) (string, error) { return FileDigest(path) }
 
 func digest(value string) string {
 	sum := sha256.Sum256([]byte(value))
