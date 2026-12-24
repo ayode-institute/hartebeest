@@ -844,9 +844,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			schedule.advance(current)
 			stepKeys = accepted.NodeLeaseKeys(schedule.states)
 			ensureKeys = schedule.acquisition(stepKeys)
-			if err := route.ValidateLeaseKeys(ensureKeys); err != nil {
-				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
-			}
 			purpose = "route lease, first span open at " + current
 		}
 		leaseStep, leaseInstance = current, id
