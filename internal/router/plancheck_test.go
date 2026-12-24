@@ -188,6 +188,33 @@ func TestPlanCheckIgnoresStdoutAndAgentLogs(t *testing.T) {
 	}
 }
 
+func TestPlanCheckRefusesSymlinkResult(t *testing.T) {
+	fixture := newPlanCheckFixture(t, "pass", nil, nil, false, 0)
+	external := filepath.Join(t.TempDir(), "mutable-result.json")
+	body, err := os.ReadFile(fixture.script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const needle = "result=$2\n"
+	replacement := "result=$2\nln -s " + shellQuoteForPlanCheck(external) + " \"$result\"\n"
+	body = []byte(strings.Replace(string(body), needle, replacement, 1))
+	writePlanCheckFileMode(t, fixture.script, string(body), 0700)
+
+	err = probePlanCheck(context.Background(), fixture.env)
+	var refusal *PlanCheckRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("probePlanCheck = %v; want a fail-closed non-regular artifact refusal", err)
+	}
+	final := filepath.Join(fixture.instance, planCheckResultName)
+	info, statErr := os.Lstat(final)
+	if !os.IsNotExist(statErr) {
+		t.Fatalf("checker symlink was installed as the final artifact: info=%v err=%v", info, statErr)
+	}
+	if _, err := os.Stat(external); err != nil {
+		t.Fatalf("the fixture did not write its external mutable result: %v", err)
+	}
+}
+
 func TestPlanCheckResultValidation(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -77,8 +78,8 @@ func (e *PlanCheckRefusal) Error() string {
 		e.Status, e.Findings, e.Path, e.SHA256, detail)
 }
 
-// runPlanCheck executes at most one checker for a visit. The final artifact is
-// installed by a no-replace hard link before it is judged or journaled.
+// runPlanCheck executes at most one checker for a visit. A private regular-file
+// copy is installed atomically with no replacement before it is judged or journaled.
 func runPlanCheck(ctx context.Context, env Env) error {
 	if env.explain {
 		return errPlanCheckDeferred
@@ -112,7 +113,10 @@ func runPlanCheck(ctx context.Context, env Env) error {
 	if err != nil {
 		return fmt.Errorf("could not resolve the plan-check artifact path: %v", err)
 	}
-	if _, err := os.Stat(final); err == nil {
+	if info, err := os.Lstat(final); err == nil {
+		if !info.Mode().IsRegular() {
+			return &PlanCheckRefusal{Path: final, Status: "malformed", Detail: "existing result artifact is not a regular file"}
+		}
 		return judgePlanCheckArtifact(ctx, env, final, plan, script, false)
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("could not inspect the existing plan-check artifact: %v", err)
@@ -127,15 +131,24 @@ func runPlanCheck(ctx context.Context, env Env) error {
 	command.Stdout = io.Discard
 	command.Stderr = io.Discard
 	runErr := command.Run()
-	if _, err := os.Stat(temporary); err != nil {
+	info, err = os.Lstat(temporary)
+	if err != nil {
 		_ = os.Remove(temporary)
 		return &PlanCheckRefusal{Status: "unsupported", Detail: fmt.Sprintf(
 			"checker compatibility: %s did not write plan-check.result.v1; the checker must support --result (no result artifact: %v)", script, err)}
 	}
-	if err := os.Link(temporary, final); err != nil {
+	if !info.Mode().IsRegular() {
+		_ = os.Remove(temporary)
+		return &PlanCheckRefusal{Status: "malformed", Detail: "result artifact is not a regular file; symbolic links and special files are rejected"}
+	}
+	if err := installPlanCheckArtifact(temporary, final); err != nil {
 		_ = os.Remove(temporary)
 		if os.IsExist(err) {
 			return judgePlanCheckArtifact(ctx, env, final, plan, script, false)
+		}
+		var refusal *PlanCheckRefusal
+		if errors.As(err, &refusal) {
+			return refusal
 		}
 		return fmt.Errorf("could not install the immutable plan-check artifact: %v", err)
 	}
@@ -143,6 +156,40 @@ func runPlanCheck(ctx context.Context, env Env) error {
 		return fmt.Errorf("could not remove the plan-check temporary path: %v", err)
 	}
 	return judgePlanCheckArtifact(ctx, env, final, plan, script, runErr != nil)
+}
+
+func installPlanCheckArtifact(temporary, final string) error {
+	source, err := os.OpenFile(temporary, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return &PlanCheckRefusal{Status: "malformed", Detail: fmt.Sprintf("result artifact must be a regular file and cannot be a symbolic link: %v", err)}
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return &PlanCheckRefusal{Status: "malformed", Detail: "result artifact is not a regular file"}
+	}
+	data, err := io.ReadAll(io.LimitReader(source, planCheckResultLimit+1))
+	if err != nil {
+		return &PlanCheckRefusal{Status: "malformed", Detail: fmt.Sprintf("result artifact cannot be read: %v", err)}
+	}
+	if len(data) > planCheckResultLimit {
+		return &PlanCheckRefusal{Status: "malformed", Detail: fmt.Sprintf("result artifact exceeds the %d-byte limit", planCheckResultLimit)}
+	}
+
+	staging, err := os.CreateTemp(filepath.Dir(final), ".plan-check-result-*.json")
+	if err != nil {
+		return err
+	}
+	staged := staging.Name()
+	defer os.Remove(staged)
+	if _, err := staging.Write(data); err != nil {
+		_ = staging.Close()
+		return err
+	}
+	if err := staging.Close(); err != nil {
+		return err
+	}
+	return os.Link(staged, final)
 }
 
 func reservePlanCheckTemp(directory string) (string, error) {
