@@ -15,6 +15,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/lifecycle"
+	"github.com/ayode-institute/hartebeest/internal/preflight"
 )
 
 // LifecycleRecord is deliberately textual-output-free: values and stream bytes
@@ -94,11 +95,31 @@ func declaredEnvironmentNames(stepEnv, policy []string) []string {
 	return names
 }
 
-func applyLifecycleDelta(launch *klipspringer.Options, stepEnv []string, delta *lifecycle.Delta) {
-	if delta == nil {
+// applyLaunchEnvironments composes the route-wide delta, the ordinary role's
+// delta, the preparation-pinned puku home and finally the operator's launch
+// policy. Special agents call this with a nil role delta: they receive the
+// run-wide environment but never gain role-packet hooks.
+func applyLaunchEnvironments(launch *klipspringer.Options, operatorEnv []string, preparation *preflight.Summary, topLevel, role *lifecycle.Delta) {
+	if preparation == nil && topLevel == nil && role == nil {
 		return
 	}
-	launch.Env = append(delta.Overrides(), stepEnv...)
-	launch.Unset = delta.UnsetNames()
-	launch.ChildEnvironment = delta.ChildEnvironment(launch.ChildEnvironment)
+	launch.Env = append(topLevel.Overrides(), role.Overrides()...)
+	launch.Unset = append(topLevel.UnsetNames(), role.UnsetNames()...)
+	child := topLevel.ChildEnvironment(nil)
+	child = role.ChildEnvironment(child)
+	if preparation != nil && preparation.PukuHomeSource == "preparation" && preparation.PukuHome != "" {
+		if _, operatorSet := os.LookupEnv("PUKU_HOME"); !operatorSet {
+			launch.Env = append(launch.Env, "PUKU_HOME="+preparation.PukuHome)
+			child = append(child, "PUKU_HOME=replace:"+preparation.PukuHome)
+			unset := launch.Unset[:0]
+			for _, name := range launch.Unset {
+				if name != "PUKU_HOME" {
+					unset = append(unset, name)
+				}
+			}
+			launch.Unset = unset
+		}
+	}
+	launch.Env = append(launch.Env, operatorEnv...)
+	launch.ChildEnvironment = append(child, launch.ChildEnvironment...)
 }

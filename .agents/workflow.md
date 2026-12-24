@@ -123,6 +123,41 @@ you did not read.
 
 ## Role lifecycle
 
+### Top-level pre-planning lifecycle
+
+Before every planner launch, after the run directory exists, the harness runs
+route worktree preparation in this order: validate the optional top-level
+`environment.sh`, `init.sh` and `de-init.sh` at the worktree root; acquire the
+preparation lock; source environment; verify config provenance; run init under
+the lock; prepare and verify the puku index and provider state; check
+planner-permitted MCP paths and puku MCP readiness; seed or validate the issue
+`events.log`; and write and freeze the preparation record. Only then does it
+construct the planner envelope and launch Klipspringer. Any P1–P10 refusal
+aborts before planner launch and records kind `preparation` with its rule; an
+absent optional script skips no deterministic verification.
+
+The top-level delta and preparation-pinned `PUKU_HOME` apply to the planner and
+every route launch, with ordinary role deltas and operator policy composed in
+their documented order. Execution authenticates the frozen summary's run-input
+record before the first visit. Top-level de-init runs once, best-effort and in a
+fresh locked context, only when the machine reaches a terminal state; suspension
+and resume do not run it, a run-directory marker prevents repetition, and its
+failure is recorded rather than fatal.
+
+**Config materialization boundary:** preflight verifies only a tracked-clean
+route configuration or verified provenance. It never materializes configuration;
+materialization of `agents/hartebeest.route-noentry.json` is the harness/Eland's
+responsibility.
+
+**Retirement boundary:** terminal-only top-level de-init is not worktree
+retirement. The harness/Eland owns worktree-retirement cleanup.
+
+**#115 boundary:** this top-level lifecycle is not a role hook. Planning and all
+special agents run no role-packet lifecycle hooks; ordinary role hooks and their
+#115 ordering, failure and per-visit de-init semantics are unchanged.
+
+### Ordinary role packets
+
 Ordinary work-role packets may declare optional `environment.sh`, `init.sh` and
 `de-init.sh`. After step validation Hartebeest sources the environment in the
 worktree, runs init, launches Klipspringer, stops the agent/MCP instance, runs
@@ -130,7 +165,8 @@ de-init and only then finalizes evidence. Source or init failure prevents
 launch. A declared de-init runs with or without init, including after failed
 init and every post-launch success, failure, timeout and cancel. It must tolerate
 incomplete init; its failure is recorded, not fatal. Planning and special agents
-run none of the scripts.
+run none of these role-packet scripts, while the planning launch path runs the
+separate top-level preparation above.
 
 The exported delta reaches launch, envelope child-environment, init and de-init
 without changing Hartebeest's own environment. Harness- or operator-declared

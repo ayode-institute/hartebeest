@@ -34,6 +34,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/lease"
 	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/preflight"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
@@ -221,6 +222,8 @@ type planningRecord struct {
 	PlannerAgent       string                     `json:"plannerAgent"`
 	Context            string                     `json:"context,omitempty"`
 	MaxDurationSeconds int64                      `json:"maxDurationSeconds,omitempty"`
+	Preflight          *preflight.Summary         `json:"preflight,omitempty"`
+	preflightDelta     *lifecycle.Delta
 }
 
 type manifest struct {
@@ -344,6 +347,9 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 			continue
 		case "lifecycle.environment", "lifecycle.init", "lifecycle.deinit":
 			// Lifecycle evidence belongs to the current visit and moves no walk state.
+			continue
+		case "preflight.verify", "preflight.refresh", "preflight.deinit":
+			// Route-wide preparation evidence moves no walk state and spends no visit.
 			continue
 		case "hook-failed":
 			// A state-transition hook that could not answer passes the transition — the
@@ -543,6 +549,42 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
 	defer journal.Close()
+	var frozenPreflight []byte
+	preflightReady := false
+	if planning.Preflight != nil {
+		frozenPreflight, err = readFrozenPreflight(runDir, *planning.Preflight)
+		if err != nil {
+			_ = journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.verify", Reason: err.Error(), Preflight: &PreflightRecord{Action: "verify", Status: -1, Reason: err.Error()}})
+			return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		verification, verifyErr := preflight.Verify(ctx, *planning.Preflight, frozenPreflight, executionPreflightOptions(planning, options, runDir))
+		if verifyErr != nil {
+			_ = journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.verify", Reason: verifyErr.Error(), Preflight: &PreflightRecord{Action: "verify", Status: -1, Reason: verifyErr.Error()}})
+			return nil, fmt.Errorf("%w: preparation verification: %v", ErrExecution, verifyErr)
+		}
+		if verification == nil {
+			verifyErr = errors.New("preparation verification returned no result")
+			_ = journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.verify", Reason: verifyErr.Error(), Preflight: &PreflightRecord{Action: "verify", Status: -1, Reason: verifyErr.Error()}})
+			return nil, fmt.Errorf("%w: %v", ErrExecution, verifyErr)
+		}
+		planning.preflightDelta = verification.Delta
+		if err := journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.verify", Preflight: &PreflightRecord{Action: "verify", Status: 0, SHA256: verification.DeltaSHA256}}); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+		}
+		if verification.Refreshed {
+			record := &PreflightRecord{Action: "refresh", Status: 0, SHA256: planning.Preflight.IndexSHA256, Flags: []string{"index"}}
+			if verification.Command != nil {
+				record.Status = verification.Command.Status
+				record.Duration = verification.Command.DurationMS
+				record.Stdout = verification.Command.Stdout
+				record.Stderr = verification.Command.Stderr
+			}
+			if err := journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.refresh", Preflight: record}); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrExecution, err)
+			}
+		}
+		preflightReady = true
+	}
 	// A route that takes a lease must give it back on every way out: a terminal,
 	// a stop, an abandoned step or a cancelled context. The release is deferred
 	// here, before any step can take one, so no path can skip it.
@@ -592,6 +634,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 	}
 	outcome := &Outcome{RunDir: runDir, RoutePath: routePath, JournalPath: journal.Path(), Announcement: planning.Announcement}
+	if preflightReady {
+		defer func() {
+			if outcome.Terminal == "" || !lastCompletedStateIs(journal.Entries(), outcome.Terminal) {
+				return
+			}
+			record, teardownErr := preflight.Teardown(context.Background(), *planning.Preflight, frozenPreflight, runDir, executionPreflightOptions(planning, options, runDir))
+			reason := record.Reason
+			if teardownErr != nil {
+				reason = teardownErr.Error()
+			}
+			_ = journal.Append(Entry{RunID: planning.RunID, State: outcome.Terminal, Outcome: "preflight.deinit", Reason: reason, Preflight: &PreflightRecord{
+				Action: "deinit", Script: "de-init.sh", SHA256: record.ScriptSHA256, Status: deinitStatus(record, teardownErr),
+				Duration: record.DurationMS, Stdout: record.Stdout, Stderr: record.Stderr, Reason: reason,
+			}})
+		}()
+	}
 	store, err := resolveRunStorage(planning, runDir, options.StorageRoot)
 	if err != nil {
 		return outcome, err
@@ -1096,7 +1154,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			launch.StateDir = store.paths.StateDir
 			launch.LogDir = store.telemetryDir()
 		}
-		applyLifecycleDelta(&launch, stepEnv, visitLifecycle.delta)
+		applyLaunchEnvironments(&launch, stepEnv, planning.Preflight, planning.preflightDelta, visitLifecycle.delta)
 		envelope, err := klipspringer.Encode(launch)
 		if err != nil {
 			return halt(infrastructure(err))
@@ -1632,6 +1690,51 @@ func Status(runDir string, storageRoot ...string) (*Report, error) {
 		report.Lease = leaseRecord
 	}
 	return report, nil
+}
+
+func executionPreflightOptions(planning planningRecord, options Options, runDir string) preflight.Options {
+	return preflight.Options{
+		Worktree: planning.Cwd, ConfigPath: planning.ConfigPath,
+		StateRoot: planning.StateRoot, StorageRoot: planning.StorageRoot,
+		IssueRef: planning.IssueRef, RunID: planning.RunID, RunDir: runDir,
+		Env: append([]string(nil), options.Env...), ChildEnvironment: append([]string(nil), options.ChildEnvironment...),
+		Now: options.Now,
+	}
+}
+
+func readFrozenPreflight(runDir string, summary preflight.Summary) ([]byte, error) {
+	if summary.RecordPath == "" || filepath.IsAbs(summary.RecordPath) {
+		return nil, fmt.Errorf("%w: preparation record path %q is not run-relative", ErrExecution, summary.RecordPath)
+	}
+	clean := filepath.Clean(summary.RecordPath)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("%w: preparation record path escapes the run", ErrExecution)
+	}
+	data, err := readBounded(filepath.Join(runDir, clean), preflight.MaxPreparationRecordBytes)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(data)
+	if hex.EncodeToString(digest[:]) != summary.RecordSHA256 || int64(len(data)) != summary.RecordBytes {
+		return nil, fmt.Errorf("%w: frozen preparation record digest or length differs from planning.json", ErrExecution)
+	}
+	return data, nil
+}
+
+func lastCompletedStateIs(entries []Entry, state string) bool {
+	for index := len(entries) - 1; index >= 0; index-- {
+		if entries[index].Outcome == "completed" {
+			return entries[index].State == state
+		}
+	}
+	return false
+}
+
+func deinitStatus(record preflight.DeinitRecord, err error) int {
+	if err != nil || record.Status == "failed" {
+		return -1
+	}
+	return 0
 }
 
 func loadPlanning(runDir string) (planningRecord, error) {

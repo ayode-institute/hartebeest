@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/lifecycle"
 )
 
 // ErrJournal classifies a journal that cannot be trusted.
@@ -30,6 +32,20 @@ type EvidenceRecord struct {
 	Artifact string `json:"artifact"`
 	SHA256   string `json:"sha256"`
 	Bytes    int64  `json:"bytes"`
+}
+
+// PreflightRecord is the output-free journal view of one route-wide
+// preparation verification, index refresh or terminal de-init.
+type PreflightRecord struct {
+	Action   string           `json:"action"`
+	Script   string           `json:"script,omitempty"`
+	SHA256   string           `json:"sha256,omitempty"`
+	Status   int              `json:"status"`
+	Flags    []string         `json:"flags,omitempty"`
+	Duration int64            `json:"durationMilliseconds,omitempty"`
+	Stdout   lifecycle.Output `json:"stdout,omitempty"`
+	Stderr   lifecycle.Output `json:"stderr,omitempty"`
+	Reason   string           `json:"reason,omitempty"`
 }
 
 // Entry is one journal record: a completed step, or the stop that ended a run.
@@ -63,6 +79,7 @@ type Entry struct {
 	// to a live instance, with the inbox item that carried it.
 	Steer          *SteerRecord     `json:"steer,omitempty"`
 	Lifecycle      *LifecycleRecord `json:"lifecycle,omitempty"`
+	Preflight      *PreflightRecord `json:"preflight,omitempty"`
 	Handoff        *Handoff         `json:"handoff,omitempty"`
 	InstanceRunDir string           `json:"instanceRunDir,omitempty"`
 	At             string           `json:"at"`

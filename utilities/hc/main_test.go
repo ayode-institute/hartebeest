@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -560,6 +561,93 @@ func TestCompileWritesLoadableConfiguration(t *testing.T) {
 	}
 }
 
+func TestCompileWritesProvenance(t *testing.T) {
+	root := fixture(t)
+	out := filepath.Join(t.TempDir(), "compiled")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--output", out); code != 0 {
+		t.Fatalf("compile: %s", stderr)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(out, provenanceFileName))
+	if err != nil {
+		t.Fatalf("read provenance: %v", err)
+	}
+	var document provenanceDocument
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("decode provenance: %v", err)
+	}
+	if document.Version != 1 || document.Kind != "hc.compile" {
+		t.Fatalf("provenance version/kind = %d/%q, want 1/hc.compile", document.Version, document.Kind)
+	}
+
+	expectedSources := []provenanceFile{}
+	err = filepath.WalkDir(filepath.Join(root, agentsDirectory), func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		digest, err := fileSHA256(path)
+		if err != nil {
+			return err
+		}
+		expectedSources = append(expectedSources, provenanceFile{Path: filepath.ToSlash(rel), SHA256: digest})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(expectedSources, func(i, j int) bool { return expectedSources[i].Path < expectedSources[j].Path })
+	if !reflect.DeepEqual(document.Sources, expectedSources) {
+		t.Fatalf("provenance sources:\n got: %v\nwant: %v", document.Sources, expectedSources)
+	}
+
+	expectedOutputs := []provenanceFile{}
+	err = filepath.WalkDir(out, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(out, path)
+		if err != nil {
+			return err
+		}
+		if filepath.ToSlash(rel) == provenanceFileName {
+			return nil
+		}
+		digest, err := fileSHA256(path)
+		if err != nil {
+			return err
+		}
+		expectedOutputs = append(expectedOutputs, provenanceFile{Path: filepath.ToSlash(rel), SHA256: digest})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(expectedOutputs, func(i, j int) bool { return expectedOutputs[i].Path < expectedOutputs[j].Path })
+	if !reflect.DeepEqual(document.Outputs, expectedOutputs) {
+		t.Fatalf("provenance outputs:\n got: %v\nwant: %v", document.Outputs, expectedOutputs)
+	}
+	configDigest, err := fileSHA256(filepath.Join(out, compiledAgents))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range document.Outputs {
+		if output.Path == compiledAgents && output.SHA256 == configDigest {
+			return
+		}
+	}
+	t.Fatalf("provenance has no matching %s digest %s", compiledAgents, configDigest)
+}
+
 func boardEdges() map[string]any {
 	return map[string]any{
 		"planned->plan-reviewed":     map[string]any{"status": "Sprint Selected", "entrained": "add"},
@@ -744,6 +832,22 @@ func TestCreateProjectionWritesOnlyTheProjection(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(out), compiledAgents)); !os.IsNotExist(err) {
 		t.Fatalf("create-projection wrote a compiled tree beside the projection: %v", err)
+	}
+}
+
+func TestCreateProjectionDoesNotWriteProvenance(t *testing.T) {
+	root := fixture(t)
+	dir := t.TempDir()
+	out := filepath.Join(dir, compiledProjection)
+	if code, _, stderr := runHC(t, "create-projection", "--root", root, "--output", out); code != 0 {
+		t.Fatalf("create-projection: %s", stderr)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != compiledProjection {
+		t.Fatalf("create-projection output directory contains %v, want only %s", entries, compiledProjection)
 	}
 }
 

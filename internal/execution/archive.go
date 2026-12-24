@@ -21,6 +21,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/config"
 	"github.com/ayode-institute/hartebeest/internal/klipspringer"
 	"github.com/ayode-institute/hartebeest/internal/machine"
+	"github.com/ayode-institute/hartebeest/internal/preflight"
 	"github.com/ayode-institute/hartebeest/internal/reply"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
@@ -38,6 +39,17 @@ func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 	planning, err := loadPlanning(outcome.RunDir)
 	if err != nil {
 		return err
+	}
+	if planning.Preflight != nil {
+		frozen, readErr := readFrozenPreflight(outcome.RunDir, *planning.Preflight)
+		if readErr != nil {
+			return readErr
+		}
+		verification, verifyErr := preflight.Verify(ctx, *planning.Preflight, frozen, executionPreflightOptions(planning, options, outcome.RunDir))
+		if verifyErr != nil {
+			return fmt.Errorf("%w: archivist preparation verification: %v", ErrExecution, verifyErr)
+		}
+		planning.preflightDelta = verification.Delta
 	}
 	configuration, err := config.Load(planning.ConfigPath)
 	if err != nil {
@@ -103,6 +115,7 @@ func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 		TmpRoot:          options.TmpRoot,
 		ChildEnvironment: options.ChildEnvironment,
 	}
+	applyLaunchEnvironments(&launch, launch.Env, planning.Preflight, planning.preflightDelta, nil)
 	if strings.TrimSpace(planning.StorageRoot) != "" {
 		stateDir := planning.StateDir
 		if stateDir == "" && planning.IssueDir != "" {

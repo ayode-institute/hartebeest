@@ -138,6 +138,7 @@ func runTransitionValidator(ctx context.Context, configuration *config.Config, o
 		TmpRoot:          options.TmpRoot,
 		ChildEnvironment: options.ChildEnvironment,
 	}
+	applyLaunchEnvironments(&launch, launch.Env, planning.Preflight, planning.preflightDelta, nil)
 	if strings.TrimSpace(planning.StorageRoot) != "" {
 		stateDir := planning.StateDir
 		if stateDir == "" && planning.IssueDir != "" {

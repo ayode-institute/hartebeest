@@ -112,15 +112,16 @@ repository's own instruction compiler: `make hc` builds it,
 | `agents.authored.json` | the exact configuration document that was validated |
 | `agents.projection.json` | the Blesbok-safe projection handed to Klipspringer (D1) |
 | `catalog.json`, `machine.json`, `prompt.txt`, `planner.packet.json` | the frozen planning inputs, each with a SHA-256 in `inputs.json` |
-| `inputs.json` | the manifest of every frozen input and its digest |
+| `inputs.json` | the manifest of every frozen input and its digest, including the preparation record |
+| `inputs/preparation.json` | the complete preparation attempt record, frozen once; at the run root without storage layout |
 | `planning.prompt` | the exact prompt the planner was given |
 | `launch.json` | the Klipspringer run-configuration envelope |
 | `launch.log` | the Klipspringer launch log |
-| `planning.json` | the planning receipt: run id, issue reference, registry leaf and the frozen announcement |
+| `planning.json` | the planning receipt: run id, issue reference, registry leaf, frozen announcement and the bounded preparation summary naming the frozen record and its digest |
 | `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer, preserved as they arrived |
 | `route.accepted.json` | the accepted route object with `prompt` filled by the harness from the exact bytes frozen in `prompt.txt`, plus the frozen per-issue announcement when the repository enables board automation |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
-| `failure.json` | present only when planning itself failed before a route or refusal existed |
+| `failure.json` | present only when planning itself failed before a route or refusal existed; preparation failure has kind `preparation` and its P rule |
 
 With `--storage-root` (absolute; the fleet uses `~/eland`), the frozen inputs
 `reply.raw`, `reply.json`, `planning.prompt` and the input copy of
@@ -199,6 +200,112 @@ the run directory, and is recorded by SHA-256.
 - Per-step evidence and the final verdict are mirrored into
   `evidence/<run-id>/`; the raw instance directories stay under
   `logs/<run-id>/steps/`.
+
+### Route worktree preparation
+
+Every `hartebeest plan` performs a top-level route/worktree preparation lifecycle
+at the absolute `--cwd` after creating the run directory and before writing the
+planning launch envelope or launching the planner. This is separate from role
+packets: the worktree root may carry independently optional `environment.sh`,
+`init.sh` and `de-init.sh`. Special agents run no role lifecycle hooks, and the
+ordinary role-hook behaviour introduced by #115 is unchanged.
+
+The launch-path order is fixed:
+
+1. Validate the three top-level scripts without requiring a packet manifest.
+2. Acquire the preparation lock, serialising retries and concurrent worktree
+   preparation.
+3. Source `environment.sh` in the worktree root and capture its exported-name
+   delta, with values represented only by digests and lengths.
+4. Verify route-configuration containment and provenance.
+5. Run `init.sh`, when present, under the same lock.
+6. Prepare and verify the puku index and record provider and stack-graph state.
+7. Verify the paths of MCP servers permitted to the planner and probe puku's
+   HTTP MCP readiness.
+8. Seed or validate the issue event log and append the preparation event.
+9. Write the preparation record, freeze it as a run input, and only then build
+   and launch the planner.
+
+A failure in this sequence aborts planning before Klipspringer starts;
+`failure.json` has kind `preparation` and the applicable P rule. Preparation is
+default-on and fail-closed: an optional script's absence skips only that script,
+not the deterministic config, index, provider, MCP or event-log checks. The lock,
+scripts and preparation commands are time-bounded; timeout and cancellation
+terminate the whole process group.
+
+The route configuration must be a regular file contained in a Git worktree. A
+tracked configuration must be clean at the worktree `HEAD`. An untracked
+configuration is accepted only with verified `hc` provenance: the manifest,
+output digest and every current source digest must agree. An unexplained or
+changed file refuses preparation. **Preflight only verifies a tracked-clean
+configuration or its provenance; it never materializes configuration. The
+harness/Eland owns materialization of `agents/hartebeest.route-noentry.json`.** `hc
+compile` writes the provenance manifest; creating a projection alone does not.
+
+`PUKU_HOME` is the operator's absolute exported value when present, and
+otherwise `<preparation-root>/puku-home`; the record names its source as
+`operator` or `preparation`. It is a refused top-level environment-delta name,
+as are operator environment names and the reserved harness prefixes. Launch
+values compose top-level delta, then any ordinary role delta, then a
+preparation-pinned `PUKU_HOME`, then operator entries, so the operator always
+wins and an operator-exported `PUKU_HOME` is never displaced. The frozen
+top-level delta and pin reach the planner, ordinary steps and all special-agent
+launches.
+
+A missing puku index is built and a stale index refreshed; preparation then
+requires an index at the worktree `HEAD` and records its path, commit and digest.
+Provider readiness or explicit unavailability and stack-graph tool state are
+recorded. For each planner-permitted MCP server, its declared path must remain
+inside the worktree. The puku probe starts the HTTP MCP on loopback and requires
+an `initialize` response with HTTP 200 and a JSON-RPC result within its bound.
+Preflight does not build MCP servers; Klipspringer builds them at step launch.
+
+With storage layout, the preparation root is
+`<issue-dir>/state/preflight/<worktree-digest-prefix>/` and the event log is
+`<issue-dir>/events.log`; legacy layout uses `<state-root>/preflight/<prefix>/`
+and `<state-root>/events.log`. An absent event log is seeded with exactly this
+header and one blank line; an existing log must begin with the same bytes:
+
+```text
+# Issue event log — <IssueRef>
+# Append-only. Format: <UTC RFC3339> <KIND> <source>: <event> | evidence=<pointer>
+# Do not rewrite prior entries; append a new line for later facts.
+
+```
+
+Preparation appends one plain-text event per attempt. It neither moves nor
+reformats an existing log, and it refuses a symlink, non-regular or inaccessible
+file, or a different header.
+
+The preparation root holds an atomically replaced `preparation.json` and an
+append-only `preparations.jsonl`, both mode `0600`. Each attempt records its run,
+issue, worktree and `HEAD`; script paths, modes and digests; environment names,
+digests, refusals and delta identity; configuration source, digest and
+provenance; `PUKU_HOME`; index path, digest and commit; provider and MCP status;
+event-log action and header digest; command argv, status, flags and duration;
+stream digests and lengths; de-init state; notes; and any failure kind, rule and
+message. **No environment value or command stdout/stderr text is retained.** The
+record is bounded at 1 MiB.
+
+The successful attempt's complete record is frozen once as
+`<run>/inputs/preparation.json` with storage layout, or
+`<run>/preparation.json` otherwise, and is entered in `inputs.json`.
+`planning.json` carries only its summary: the frozen record path, digest and
+size, worktree and `HEAD`, config and script digests, delta digest, puku home and
+source, index identity, events path and start time. Execution authenticates and
+cross-checks that frozen input before the first visit, re-sources the environment
+and compares its name set, and verifies the frozen config, scripts and index.
+The attempt log is not a substitute source; resume does not re-probe provider or
+MCP readiness.
+
+Top-level `de-init.sh` is different from ordinary role de-init: execution runs
+it once, best-effort, only after the machine reaches a terminal state. It uses a
+fresh context and the preparation lock, tolerates incomplete init, and records
+the outcome in the journal, `<run>/preflight.deinit.json`, the attempt log and
+event log. Suspension and resume before a terminal run nothing, the marker
+makes a later terminal visit a no-op, and de-init failure does not reverse a
+terminal outcome. **Worktree retirement is not a de-init trigger; the
+harness/Eland owns worktree-retirement cleanup.**
 
 ### Role lifecycle
 
@@ -608,11 +715,14 @@ directory and passes it to Klipspringer as `--mcp-worktree`; Klipspringer builds
 each server from the worktree's committed HEAD, starts it on loopback and stops
 it with the step. R10 refuses an unknown or unpermitted server name.
 
-This repository declares `puku` and permits it for `planner`, `plan-reviewer`,
-`implementer` and `reviewer`. A fresh worktree first runs
-`./prepare-worktree.sh` to build or refresh its puku index and report provider
-readiness; `./prepare-worktree.sh --check` verifies it without building. The
-`utilities/puku-mcp` wrapper execs the installed puku selected by `PATH` or
+Before planner launch, preparation checks containment for every MCP server the
+planner may use and probes puku's HTTP MCP; it does not build the declared MCP
+servers. This repository declares `puku` and permits it for `planner`,
+`plan-reviewer`, `implementer` and `reviewer`. For manual work outside a route
+launch, `./prepare-worktree.sh` builds or refreshes the worktree's puku index and
+reports provider readiness; `./prepare-worktree.sh --check` verifies it without
+building. The `utilities/puku-mcp` wrapper execs the installed puku selected by
+`PATH` or
 `PUKU_BIN`, pinned to the worktree root, and Klipspringer appends the loopback
 `--listen` argument. This repository has no stack-graph provider, so preparation
 reports it unavailable and puku provider status reports an empty provider set.
@@ -655,6 +765,16 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | a role declares no mission line, or more than one | refused at `catalog build` |
 | an MCP server path is absolute or its build command is empty | refused |
 | an agent permits an MCP server the configuration does not define | refused |
+| **P1:** a top-level preparation script is not a regular contained file, is a symlink or unreadable, fails `bash -n`, or init/de-init is not executable | preparation refused before planner launch |
+| **P2:** top-level `environment.sh` exits, execs or fails before after-capture, times out or is canceled, or its run-time exported-name set differs from the frozen set | preparation or execution refused, naming the changed names where applicable |
+| **P3:** the route config is not a regular contained file, the worktree is not Git, an untracked config lacks verified provenance, a tracked config differs from `HEAD`, or an output/source provenance digest mismatches | preparation refused; Hartebeest does not repair or materialize the config |
+| **P4:** puku is absent, index preparation fails or times out, or the index is absent or still names another commit after one refresh | preparation refused |
+| **P5:** declared stack-graph tooling builds no executable | preparation refused; provider unavailability alone is recorded rather than refused |
+| **P6:** the preparation lock cannot be created or acquired within its bound | preparation refused |
+| **P7:** `events.log` is a symlink or non-regular, unreadable or unwritable, or does not begin with the required three-line header and blank line | preparation refused, naming the expected and actual first line for a header mismatch |
+| **P8:** a planner-permitted MCP server path escapes the worktree, or puku HTTP MCP does not return HTTP 200 with a JSON-RPC `initialize` result within its bound | preparation refused and the probe process group is stopped |
+| **P9:** top-level `init.sh` exits non-zero, times out or is canceled | preparation aborted before planner launch with kind `preparation`; a top-level de-init failure is recorded and is not fatal |
+| **P10:** the preparation record or `events.log` cannot be written, or the record exceeds 1 MiB | preparation refused |
 | unknown top-level node, unknown special agent, unknown field, trailing JSON | refused |
 
 The document is read strictly and its accepted bytes are retained, so a launch
@@ -668,9 +788,14 @@ to the configuration file.
 | `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
 | `.agents/machine.json` | states, edges, guards, convergence and visit policy |
 | `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md`, `invariants.md`, and optional `environment.sh`, `init.sh`, `de-init.sh` |
+| `environment.sh`, `init.sh`, `de-init.sh` at the worktree root | optional top-level route/worktree preparation scripts; not role-packet hooks |
+| `agents/hartebeest.route-noentry.json` | route configuration materialized by the harness/Eland; preflight verifies tracked-clean state or provenance only |
 | `.puku.json` | curated documentation and source paths for puku's index |
-| `prepare-worktree.sh` | build or refresh the per-worktree puku index and report provider readiness |
+| `prepare-worktree.sh` | manual index/provider preparation; the planner launch path also invokes deterministic preparation through `internal/preflight` |
 | `utilities/puku-mcp/` | wrapper that launches puku's HTTP MCP against the current worktree |
+| `<issue-dir>/events.log` | append-only issue events with the fixed three-line header; the legacy layout uses `<state-root>/events.log` |
+| `<issue-dir>/state/preflight/<worktree-prefix>/` | preparation lock, puku home, latest record and append-only attempt log; legacy layout uses `<state-root>/preflight/<prefix>/` |
+| `<run>/preflight.deinit.json` | terminal-only top-level de-init marker and digest-only outcome |
 | `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
 | `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
 | `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |

@@ -813,21 +813,22 @@ func planRouteWithDocument(t *testing.T, fixture *runFixture, document []byte) s
 	defer server.Close()
 	fixture.registryRoot = filepath.Join(t.TempDir(), "registry")
 	outcome, err := planner.Plan(context.Background(), planner.Options{
-		ConfigPath:   fixture.config,
-		MachinePath:  fixture.machine,
-		Cwd:          fixture.target,
-		StateRoot:    t.TempDir(),
-		SassabyRoot:  fixture.sassaby,
-		StorageRoot:  fixture.storageRoot,
-		RegistryRoot: fixture.registryRoot,
-		RegistryLeaf: filepath.Join(t.TempDir(), "leaf"),
-		IssueRef:     "owner/project#1",
-		Prompt:       "Resolve the fixture",
-		Context:      `{"background":"background-marker","facts":"facts-marker"}`,
-		Klipspringer: fixture.fake,
-		Env:          []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
-		ReadyTimeout: 5 * time.Second,
-		IdleTimeout:  5 * time.Second,
+		ConfigPath:    fixture.config,
+		MachinePath:   fixture.machine,
+		Cwd:           fixture.target,
+		StateRoot:     t.TempDir(),
+		SassabyRoot:   fixture.sassaby,
+		StorageRoot:   fixture.storageRoot,
+		RegistryRoot:  fixture.registryRoot,
+		RegistryLeaf:  filepath.Join(t.TempDir(), "leaf"),
+		IssueRef:      "owner/project#1",
+		Prompt:        "Resolve the fixture",
+		Context:       `{"background":"background-marker","facts":"facts-marker"}`,
+		Klipspringer:  fixture.fake,
+		Env:           []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + t.TempDir()},
+		ReadyTimeout:  5 * time.Second,
+		IdleTimeout:   5 * time.Second,
+		SkipPreflight: true,
 	})
 	if err != nil || outcome.Refusal != nil {
 		t.Fatalf("plan: %+v %v", outcome, err)

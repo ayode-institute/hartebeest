@@ -48,7 +48,7 @@ func Source(ctx context.Context, script Script, workDir, instanceDir string, har
 		"HARTEBEEST_LIFECYCLE_AFTER="+afterPath,
 		"HARTEBEEST_LIFECYCLE_SCRIPT="+script.Path,
 	)
-	result := execute(ctx, "bash", []string{"--noprofile", "--norc", "-c", sourceWrapper}, workDir, env, timeout, grace)
+	result := Exec(ctx, []string{"bash", "--noprofile", "--norc", "-c", sourceWrapper}, workDir, env, timeout, grace)
 	result.Script = script
 	after, afterErr := os.ReadFile(afterPath)
 	if afterErr != nil {
@@ -90,19 +90,19 @@ func Source(ctx context.Context, script Script, workDir, instanceDir string, har
 		beforeValue, existed := beforeValues[name]
 		if !existed {
 			if allowed(name) {
-				delta.Added = append(delta.Added, Value{Name: name, SHA256: digest(value)})
+				delta.Added = append(delta.Added, Value{Name: name, SHA256: digest(value), Bytes: int64(len(value))})
 				delta.values[name] = value
 			}
 		} else if beforeValue != value {
 			if allowed(name) {
-				delta.Changed = append(delta.Changed, Value{Name: name, SHA256: digest(value), BeforeSHA256: digest(beforeValue)})
+				delta.Changed = append(delta.Changed, Value{Name: name, SHA256: digest(value), BeforeSHA256: digest(beforeValue), Bytes: int64(len(value))})
 				delta.values[name] = value
 			}
 		}
 	}
 	for name, value := range beforeValues {
 		if _, exists := afterValues[name]; !exists && allowed(name) {
-			delta.Unset = append(delta.Unset, Value{Name: name, BeforeSHA256: digest(value)})
+			delta.Unset = append(delta.Unset, Value{Name: name, BeforeSHA256: digest(value), Bytes: 0})
 		}
 	}
 	sortValues(delta.Added)

@@ -125,6 +125,7 @@ func runArbiter(ctx context.Context, configuration *config.Config, options Optio
 		TmpRoot:          options.TmpRoot,
 		ChildEnvironment: options.ChildEnvironment,
 	}
+	applyLaunchEnvironments(&launch, launch.Env, planning.Preflight, planning.preflightDelta, nil)
 	if strings.TrimSpace(planning.StorageRoot) != "" {
 		launch.StorageRoot = planning.StorageRoot
 		launch.StateDir = filepath.Join(directory, "state")

@@ -65,6 +65,11 @@ func main() {
 			os.Exit(6)
 		}
 	}
+	if path := os.Getenv("FAKE_LAUNCH_MARKER"); path != "" {
+		if err := os.WriteFile(path, []byte("launched\n"), 0o600); err != nil {
+			os.Exit(7)
+		}
+	}
 	payload, err := json.Marshal(fields)
 	if err != nil {
 		os.Exit(4)
