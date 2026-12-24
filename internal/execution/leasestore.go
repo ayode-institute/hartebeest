@@ -16,7 +16,7 @@ import (
 // openLeaseStore opens the fleet's Kudu store. It is a variable so a test can
 // observe the path the holder opens; production opens the mount with kudu.
 var openLeaseStore = func(root string) (lease.Client, error) {
-	return kudu.OpenSassaby(root, kudu.Options{Service: "hartebeest"})
+	return kudu.OpenSassaby(root, kudu.Options{Service: "hartebeest", HistoryDir: kuduHistoryDir(root)})
 }
 
 // leaseStoreRoot is the Kudu store inside a Sassaby mount. The mount's top
