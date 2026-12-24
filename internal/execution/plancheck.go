@@ -42,9 +42,15 @@ func planCheckRecordForEdge(edge machine.Edge, cwd, instanceDir string) (*PlanCh
 	info, artifactErr := os.Stat(path)
 	if os.IsNotExist(artifactErr) {
 		script := filepath.Join(cwd, "utility-scripts", "plan-check.sh")
-		scriptInfo, scriptErr := os.Stat(script)
-		if os.IsNotExist(scriptErr) || scriptErr == nil && !scriptInfo.Mode().IsRegular() {
+		scriptInfo, scriptErr := os.Lstat(script)
+		if os.IsNotExist(scriptErr) {
 			return nil, nil
+		}
+		if scriptErr != nil {
+			return nil, fmt.Errorf("inspect the passed plan-check gate checker: %w", scriptErr)
+		}
+		if !scriptInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("the passed plan-check gate checker at %s has mode %s; only a truly absent checker is a no-op", script, scriptInfo.Mode())
 		}
 	}
 	if artifactErr != nil || !info.Mode().IsRegular() {
@@ -69,7 +75,7 @@ func planCheckRecordForEdge(edge machine.Edge, cwd, instanceDir string) (*PlanCh
 }
 
 // planCheckRecordForRefusal preserves the typed gate reference through the
-// router and stop wrappers. Unsupported checkers have no artifact to reference.
+// router and stop wrappers, including gate-generated compatibility refusals.
 func planCheckRecordForRefusal(cause error) *PlanCheckRecord {
 	var refusal *router.PlanCheckRefusal
 	if !errors.As(cause, &refusal) || refusal.Path == "" {

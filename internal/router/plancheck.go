@@ -20,11 +20,14 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 const (
-	planCheckResultName  = "plan-check.result.json"
-	planCheckResultLimit = 8 << 20
+	planCheckResultName      = "plan-check.result.json"
+	planCheckResultLimit     = 8 << 20
+	planCheckGateRefusalKind = "plan-check-gate-refusal"
+	planCheckGateDetailLimit = 2000
 )
 
 var errPlanCheckDeferred = errors.New("plan-check is deferred until the final plan.accepted is available at entry")
@@ -53,6 +56,27 @@ type PlanCheckResult struct {
 	Checker      PlanCheckFile     `json:"checker"`
 	HeadCommit   string            `json:"headCommit"`
 	Cwd          string            `json:"cwd"`
+	Gate         planCheckGate     `json:"gate"`
+}
+
+type planCheckGate struct {
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+type planCheckGateFinding struct {
+	ID     string `json:"id"`
+	Detail string `json:"detail"`
+}
+
+type planCheckGateRefusalResult struct {
+	Version   int                    `json:"version"`
+	Status    string                 `json:"status"`
+	Truncated bool                   `json:"truncated"`
+	Findings  []planCheckGateFinding `json:"findings"`
+	Counts    PlanCheckCounts        `json:"counts"`
+	Gate      planCheckGate          `json:"gate"`
 }
 
 // PlanCheckRefusal is a failed gate and its immutable evidence reference. The
@@ -88,12 +112,16 @@ func runPlanCheck(ctx context.Context, env Env) error {
 		return fmt.Errorf("the run records no working directory")
 	}
 	script := filepath.Join(env.Cwd, "utility-scripts", "plan-check.sh")
-	info, err := os.Stat(script)
-	if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+	info, err := os.Lstat(script)
+	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("could not inspect the plan checker: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		return newPlanCheckGateRefusal(ctx, env, "", script, "malformed", fmt.Sprintf(
+			"checker path %s has mode %s; only a truly absent checker is a no-op", script, info.Mode()))
 	}
 
 	plan := ""
@@ -134,8 +162,8 @@ func runPlanCheck(ctx context.Context, env Env) error {
 	info, err = os.Lstat(temporary)
 	if err != nil {
 		_ = os.Remove(temporary)
-		return &PlanCheckRefusal{Status: "unsupported", Detail: fmt.Sprintf(
-			"checker compatibility: %s did not write plan-check.result.v1; the checker must support --result (no result artifact: %v)", script, err)}
+		return newPlanCheckGateRefusal(ctx, env, plan, script, "unsupported", fmt.Sprintf(
+			"checker compatibility: %s did not write plan-check.result.v1; the checker must support --result (no result artifact was written)", script))
 	}
 	if !info.Mode().IsRegular() {
 		_ = os.Remove(temporary)
@@ -176,6 +204,12 @@ func installPlanCheckArtifact(temporary, final string) error {
 		return &PlanCheckRefusal{Status: "malformed", Detail: fmt.Sprintf("result artifact exceeds the %d-byte limit", planCheckResultLimit)}
 	}
 
+	return linkPlanCheckArtifact(data, final)
+}
+
+// linkPlanCheckArtifact installs private bytes without replacing an existing
+// visit artifact. Both checker and gate-generated results share this path.
+func linkPlanCheckArtifact(data []byte, final string) error {
 	staging, err := os.CreateTemp(filepath.Dir(final), ".plan-check-result-*.json")
 	if err != nil {
 		return err
@@ -190,6 +224,70 @@ func installPlanCheckArtifact(temporary, final string) error {
 		return err
 	}
 	return os.Link(staged, final)
+}
+
+func newPlanCheckGateRefusal(ctx context.Context, env Env, plan, script, status, detail string) error {
+	detail = boundPlanCheckGateDetail(detail)
+	refusal := &PlanCheckRefusal{Status: status, Detail: detail, Findings: 1}
+	if strings.TrimSpace(env.InstanceDir) == "" {
+		return refusal
+	}
+	final, err := filepath.Abs(filepath.Join(env.InstanceDir, planCheckResultName))
+	if err != nil {
+		return fmt.Errorf("plan-check %s refusal (%s); could not resolve the gate refusal artifact: %v", status, detail, err)
+	}
+	document := planCheckGateRefusalResult{
+		Version: 1, Status: status, Truncated: false,
+		Findings: []planCheckGateFinding{{ID: "plan-check-" + status, Detail: detail}},
+		Counts:   PlanCheckCounts{Total: 1},
+		Gate:     planCheckGate{Kind: planCheckGateRefusalKind, Status: status, Detail: detail},
+	}
+	data, err := json.Marshal(document)
+	if err != nil {
+		return fmt.Errorf("plan-check %s refusal (%s); could not encode the gate refusal artifact: %v", status, detail, err)
+	}
+	if err := linkPlanCheckArtifact(data, final); err != nil {
+		if os.IsExist(err) {
+			info, statErr := os.Lstat(final)
+			if statErr != nil {
+				return fmt.Errorf("plan-check %s refusal (%s); could not inspect the existing gate refusal artifact: %v", status, detail, statErr)
+			}
+			if !info.Mode().IsRegular() {
+				return &PlanCheckRefusal{Path: final, Status: "malformed", Detail: "existing result artifact is not a regular file"}
+			}
+			existingErr := judgePlanCheckArtifact(ctx, env, final, plan, script, false)
+			if existingErr != nil {
+				return existingErr
+			}
+			digest, digestErr := fileSHA256(final)
+			if digestErr != nil {
+				return fmt.Errorf("plan-check %s refusal (%s); could not hash the existing result artifact: %v", status, detail, digestErr)
+			}
+			// A checker that guessed the final path cannot turn a gate-side
+			// refusal into a pass by writing a valid result directly.
+			return &PlanCheckRefusal{Path: final, SHA256: digest, Status: status, Detail: detail}
+		}
+		return fmt.Errorf("plan-check %s refusal (%s); could not install the gate refusal artifact: %v", status, detail, err)
+	}
+	digest, err := fileSHA256(final)
+	if err != nil {
+		return fmt.Errorf("plan-check %s refusal (%s); could not hash the installed gate refusal artifact: %v", status, detail, err)
+	}
+	refusal.Path = final
+	refusal.SHA256 = digest
+	return refusal
+}
+
+func boundPlanCheckGateDetail(detail string) string {
+	if len(detail) <= planCheckGateDetailLimit {
+		return detail
+	}
+	const suffix = "..."
+	limit := planCheckGateDetailLimit - len(suffix)
+	for limit > 0 && !utf8.RuneStart(detail[limit]) {
+		limit--
+	}
+	return detail[:limit] + suffix
 }
 
 func reservePlanCheckTemp(directory string) (string, error) {
@@ -227,6 +325,20 @@ func judgePlanCheckArtifact(ctx context.Context, env Env, path, plan, script str
 	findings := len(result.Findings)
 	refuseResult := func(status, detail string) error {
 		return &PlanCheckRefusal{Path: path, SHA256: digest, Findings: findings, Status: status, Detail: detail}
+	}
+	if result.Gate.Kind == planCheckGateRefusalKind {
+		status := result.Status
+		if status == "" {
+			status = result.Gate.Status
+		}
+		if status == "" || status == "pass" {
+			status = "malformed"
+		}
+		detail := result.Gate.Detail
+		if detail == "" {
+			detail = "the plan-check gate refusal artifact is authoritative and did not pass"
+		}
+		return &PlanCheckRefusal{Path: path, SHA256: digest, Findings: result.Counts.Total, Status: status, Detail: detail}
 	}
 	if err := validatePlanCheckShape(data, &result); err != nil {
 		return refuseResult("malformed", err.Error())

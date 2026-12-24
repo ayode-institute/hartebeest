@@ -334,3 +334,137 @@ func TestPlanCheckRefusesUnsupportedChecker(t *testing.T) {
 		t.Fatalf("unsupported checker refusal = %v; want the structured compatibility contract", err)
 	}
 }
+
+func TestPlanCheckRefusesNonRegularCheckerPath(t *testing.T) {
+	for _, kind := range []string{"directory", "dangling-symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			fixture := newPlanCheckFixture(t, "pass", nil, nil, false, 0)
+			if err := os.Remove(fixture.script); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "directory":
+				if err := os.Mkdir(fixture.script, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "dangling-symlink":
+				if err := os.Symlink("missing-plan-check-target", fixture.script); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := probePlanCheck(context.Background(), fixture.env)
+			var refusal *PlanCheckRefusal
+			if !errors.As(err, &refusal) || refusal.Status != "malformed" {
+				t.Fatalf("probePlanCheck = %v; want a fail-closed malformed refusal", err)
+			}
+			if !strings.Contains(refusal.Detail, fixture.script) || !strings.Contains(refusal.Detail, "only a truly absent checker is a no-op") {
+				t.Fatalf("malformed checker detail = %q; want the path and true-absence rule", refusal.Detail)
+			}
+			requirePlanCheckGateRefusal(t, refusal, fixture.instance, "malformed", "plan-check-malformed")
+			if got := planCheckCalls(t, fixture); got != 0 {
+				t.Fatalf("non-regular checker ran %d times; want 0", got)
+			}
+		})
+	}
+}
+
+func TestPlanCheckCompatibilityRefusalArtifact(t *testing.T) {
+	newFixture := func(t *testing.T) planCheckFixture {
+		t.Helper()
+		fixture := newPlanCheckFixture(t, "pass", nil, nil, false, 0)
+		body := fmt.Sprintf("#!/bin/bash\nset -eu\nprintf 'call\\n' >> %s\necho 'PLAN CHECK PASS'\nexit 0\n", shellQuoteForPlanCheck(fixture.count))
+		writePlanCheckFileMode(t, fixture.script, body, 0700)
+		return fixture
+	}
+
+	t.Run("installs-a-bounded-gate-refusal", func(t *testing.T) {
+		fixture := newFixture(t)
+		err := probePlanCheck(context.Background(), fixture.env)
+		var refusal *PlanCheckRefusal
+		if !errors.As(err, &refusal) || refusal.Status != "unsupported" {
+			t.Fatalf("probePlanCheck = %v; want an unsupported compatibility refusal", err)
+		}
+		if !strings.Contains(refusal.Detail, "plan-check.result.v1") || !strings.Contains(refusal.Detail, "--result") {
+			t.Fatalf("compatibility detail = %q; want the result contract", refusal.Detail)
+		}
+		requirePlanCheckGateRefusal(t, refusal, fixture.instance, "unsupported", "plan-check-unsupported")
+	})
+
+	t.Run("is-never-replaced-or-rerun", func(t *testing.T) {
+		fixture := newFixture(t)
+		path := filepath.Join(fixture.instance, planCheckResultName)
+		firstErr := probePlanCheck(context.Background(), fixture.env)
+		var first *PlanCheckRefusal
+		if !errors.As(firstErr, &first) {
+			t.Fatalf("first probe = %v; want a compatibility refusal", firstErr)
+		}
+		firstDigest := planCheckDigest(t, path)
+		secondErr := probePlanCheck(context.Background(), fixture.env)
+		var second *PlanCheckRefusal
+		if !errors.As(secondErr, &second) || second.Status != "unsupported" || second.Findings != 1 {
+			t.Fatalf("second probe = %v; want the installed gate refusal", secondErr)
+		}
+		if second.Path != path || second.SHA256 != firstDigest || second.Detail != first.Detail {
+			t.Fatalf("second refusal = %+v; want the original artifact and detail", second)
+		}
+		if got := planCheckDigest(t, path); got != firstDigest {
+			t.Fatal("the gate refusal artifact was replaced")
+		}
+		if got := planCheckCalls(t, fixture); got != 1 {
+			t.Fatalf("checker calls = %d; an existing refusal must not rerun the checker", got)
+		}
+	})
+}
+
+func requirePlanCheckGateRefusal(t *testing.T, refusal *PlanCheckRefusal, instance, status, findingID string) {
+	t.Helper()
+	path := filepath.Join(instance, planCheckResultName)
+	if refusal.Path != path || refusal.Findings != 1 {
+		t.Fatalf("refusal = %+v; want artifact=%s and one finding", refusal, path)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("gate refusal artifact is not a regular file: info=%v err=%v", info, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) >= 8192 {
+		t.Fatalf("gate refusal artifact is %d bytes; want fewer than 8192", len(data))
+	}
+	if refusal.SHA256 != planCheckDigest(t, path) {
+		t.Fatalf("refusal SHA-256 = %q; artifact SHA-256 = %q", refusal.SHA256, planCheckDigest(t, path))
+	}
+	var document struct {
+		Version   int    `json:"version"`
+		Status    string `json:"status"`
+		Truncated bool   `json:"truncated"`
+		Findings  []struct {
+			ID     string `json:"id"`
+			Detail string `json:"detail"`
+		} `json:"findings"`
+		Counts struct {
+			Total int `json:"total"`
+		} `json:"counts"`
+		Gate struct {
+			Kind   string `json:"kind"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+		} `json:"gate"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+	if document.Version != 1 || document.Status != status || document.Truncated || document.Counts.Total != 1 || len(document.Findings) != 1 {
+		t.Fatalf("gate refusal document = %+v; want version 1, status %s and one finding", document, status)
+	}
+	finding := document.Findings[0]
+	if finding.ID != findingID || finding.Detail != refusal.Detail || len(finding.Detail) > 2000 {
+		t.Fatalf("gate finding = %+v; want id=%s and a detail bounded to 2000 bytes", finding, findingID)
+	}
+	if document.Gate.Kind != "plan-check-gate-refusal" || document.Gate.Status != status || document.Gate.Detail != refusal.Detail {
+		t.Fatalf("gate metadata = %+v; want the %s refusal detail", document.Gate, status)
+	}
+}

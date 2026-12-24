@@ -99,11 +99,39 @@ func TestPlanCheckGateUnsupportedChecker(t *testing.T) {
 		}
 	}
 	entry := planCheckGateEntry(t, outcome.RunDir, "selected-1", "stopped")
-	if entry.PlanCheck != nil {
-		t.Fatalf("an unsupported checker has no result to journal: %+v", entry.PlanCheck)
+	path := fixture.resultPath(1)
+	requirePlanCheckGateRecord(t, entry, path, "unsupported", 1)
+	artifact := mustRead(t, path)
+	if len(artifact) >= 8192 {
+		t.Fatalf("gate refusal artifact is %d bytes; want fewer than 8192", len(artifact))
 	}
-	if _, statErr := os.Stat(fixture.resultPath(1)); !os.IsNotExist(statErr) {
-		t.Fatalf("an unsupported checker installed a result artifact: %v", statErr)
+	var result struct {
+		Status   string `json:"status"`
+		Findings []struct {
+			ID     string `json:"id"`
+			Detail string `json:"detail"`
+		} `json:"findings"`
+		Counts struct {
+			Total int `json:"total"`
+		} `json:"counts"`
+		Gate struct {
+			Kind   string `json:"kind"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+		} `json:"gate"`
+	}
+	if err := json.Unmarshal(artifact, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "unsupported" || result.Counts.Total != 1 || len(result.Findings) != 1 ||
+		result.Findings[0].ID != "plan-check-unsupported" || result.Gate.Kind != "plan-check-gate-refusal" ||
+		result.Gate.Status != "unsupported" || result.Findings[0].Detail != result.Gate.Detail || len(result.Gate.Detail) > 2000 {
+		t.Fatalf("gate refusal artifact = %+v; want one bounded unsupported finding", result)
+	}
+	for _, want := range []string{"plan-check.result.v1", "--result"} {
+		if !strings.Contains(result.Gate.Detail, want) {
+			t.Fatalf("artifact compatibility detail %q does not contain %q", result.Gate.Detail, want)
+		}
 	}
 	if got := fixture.callCount(t); got != 1 {
 		t.Fatalf("checker calls = %d, want 1", got)

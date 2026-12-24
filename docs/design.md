@@ -465,13 +465,16 @@ journal is append-only and hash-chained.
   `steps/<step>/plan-check.result.json`. A pass requires valid
   `plan-check.result.v1`, `status: "pass"`, no findings, `truncated: false`, and
   matching plan, narrative, checker and worktree-head hashes. Missing, malformed,
-  stale, unchecked, error and contradictory results fail closed; an existing
-  checker without `--result` support is a compatibility refusal, while an absent
-  checker remains a no-op. Stdout, `plan-check.log` and `events.log` are advisory
-  and never a fallback authority.
+  stale, unchecked, error and contradictory results fail closed. Only a truly
+  absent checker path is a no-op: a present non-regular or dangling path is a
+  `malformed` refusal, and a present regular checker that writes no result is an
+  `unsupported` compatibility refusal. Both gate-side refusals install a bounded
+  immutable refusal artifact that is never overwritten. Stdout, `plan-check.log`
+  and `events.log` are advisory and never a fallback authority.
 - The completed or stopped journal row's additive `planCheck` object records only
-  the result `artifact`, `sha256`, finding count and `status`; full findings live
-  only in the artifact. Older binaries strictly reject this unknown journal field,
+  the result `artifact`, `sha256`, finding count and `status`, including for
+  gate-side refusals; full findings live only in the artifact. Older binaries
+  strictly reject this unknown journal field,
   while older journals omit it and remain readable. Replay never reruns a completed
   visit's gate, a resumed stopped visit receives a fresh directory and result, and
   an existing result in the same visit is validated but never overwritten.
