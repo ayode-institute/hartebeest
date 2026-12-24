@@ -7,7 +7,6 @@
 package route
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
@@ -166,52 +165,6 @@ func allowsKey(allowed []string, key string) bool {
 	return false
 }
 
-// partitionColour parses a lease key ending in "/partition:<flowstate>/<colour>"
-// (or the unprefixed form) into the partition identity and its colour.
-func partitionColour(key string) (string, string, bool) {
-	slash := strings.LastIndex(key, "/")
-	if slash <= 0 || slash == len(key)-1 {
-		return "", "", false
-	}
-	base, colour := key[:slash], key[slash+1:]
-	segment := base
-	if at := strings.LastIndex(base, "/"); at >= 0 {
-		segment = base[at+1:]
-	}
-	if !strings.HasPrefix(segment, "partition:") || len(segment) == len("partition:") {
-		return "", "", false
-	}
-	return base, colour, true
-}
-
-// ValidateLeaseKeys refuses a key set that requires two colours of one
-// partition simultaneously. A route may hold blue or green for a partition, or
-// another colour, but never two at once.
-func ValidateLeaseKeys(keys []string) error {
-	seen := map[string]string{}
-	for _, raw := range keys {
-		key := strings.TrimSpace(raw)
-		base, colour, ok := partitionColour(key)
-		if !ok {
-			continue
-		}
-		if prior, exists := seen[base]; exists && prior != colour {
-			return fmt.Errorf("lease keys %q and %q hold two colours (%s and %s) of partition %s simultaneously", colour, prior, colour, prior, base)
-		}
-		seen[base] = colour
-	}
-	return nil
-}
-
-func isMergeLease(key string) bool {
-	key = strings.TrimSpace(key)
-	segment := key
-	if at := strings.LastIndex(key, "/"); at >= 0 && at < len(key)-1 {
-		segment = key[at+1:]
-	}
-	return strings.HasPrefix(segment, "merge:")
-}
-
 // validateNodeLeases refuses a span the machine cannot execute and a key the
 // configuration does not allow. It knows nothing about what a key means.
 func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string) error {
@@ -247,9 +200,6 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		if len(span.Leases) == 0 {
 			return refuse("R14: span %s..%s declares no leases", from, through)
 		}
-		if err := ValidateLeaseKeys(span.Leases); err != nil {
-			return refuse("R14: span %s..%s: %v", from, through, err)
-		}
 		seenKey := map[string]bool{}
 		for _, raw := range span.Leases {
 			key := strings.TrimSpace(raw)
@@ -260,9 +210,6 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 				return refuse("R14: span %s..%s declares %q twice", from, through, key)
 			}
 			seenKey[key] = true
-			if isMergeLease(key) && from != through {
-				return refuse("R14: merge lease %q must be held on a single state, not span %s..%s", key, from, through)
-			}
 			// The allow-list binds what the agent that OPENS the span may require.
 			// A missing entry means "may require none": an undeclared requirement is
 			// the thing this check exists to prevent. A nil map is a caller that
