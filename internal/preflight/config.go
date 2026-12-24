@@ -213,37 +213,69 @@ func readConfigProvenance(root, path string) (configProvenance, error) {
 
 func verifyConfigProvenanceOutput(root, configPath, manifestPath, configDigest string, manifest configProvenance) error {
 	matches := []configProvenanceFile{}
+	seen := map[string]struct{}{}
 	for _, output := range manifest.Outputs {
 		if !validDigest(output.SHA256) {
 			return refuse("P3", "config provenance output %q has an invalid SHA-256", output.Path)
 		}
-		if output.Path == "" || filepath.IsAbs(output.Path) || filepath.Clean(output.Path) == "." {
+		if output.Path == "" || filepath.IsAbs(output.Path) || filepath.Clean(filepath.FromSlash(output.Path)) == "." {
 			return refuse("P3", "config provenance output path must be relative and non-empty: %q", output.Path)
 		}
-		candidates := []string{filepath.Join(filepath.Dir(manifestPath), filepath.FromSlash(output.Path))}
-		rootCandidate := filepath.Join(root, filepath.FromSlash(output.Path))
-		if filepath.Clean(rootCandidate) != filepath.Clean(candidates[0]) {
+		normalized := filepath.Clean(filepath.FromSlash(output.Path))
+		if _, duplicate := seen[normalized]; duplicate {
+			return refuse("P3", "config provenance output path is listed more than once: %q", output.Path)
+		}
+		seen[normalized] = struct{}{}
+
+		candidates := []string{filepath.Clean(filepath.Join(filepath.Dir(manifestPath), normalized))}
+		rootCandidate := filepath.Clean(filepath.Join(root, normalized))
+		if rootCandidate != candidates[0] {
 			candidates = append(candidates, rootCandidate)
 		}
 		matched := false
+		var selected string
 		for _, candidate := range candidates {
-			candidate = filepath.Clean(candidate)
 			if !pathWithin(root, candidate) {
 				return refuse("P3", "config provenance output path escapes the worktree: %q", output.Path)
 			}
 			if candidate == filepath.Clean(configPath) {
 				matched = true
 			}
+			if _, err := os.Lstat(candidate); err == nil {
+				// The manifest-directory file is authoritative when it exists. A
+				// mismatch must never fall back to a different root-level file.
+				selected = candidate
+				break
+			} else if !os.IsNotExist(err) {
+				return refuse("P3", "inspect config provenance output %q: %v", output.Path, err)
+			}
 		}
 		if matched {
 			matches = append(matches, output)
+		}
+		if selected == "" {
+			return refuse("P3", "config provenance output %q is missing; expected SHA-256 %s, actual file missing", output.Path, output.SHA256)
+		}
+		path, _, _, err := containedRegularFile(root, selected)
+		if err != nil {
+			return refuse("P3", "config provenance output %q is not a contained regular file: %v", output.Path, err)
+		}
+		digest, err := lifecycle.FileDigest(path)
+		if err != nil {
+			return refuse("P3", "read config provenance output %q: %v", output.Path, err)
+		}
+		if !strings.EqualFold(digest, output.SHA256) {
+			if path == filepath.Clean(configPath) {
+				return refuse("P3", "route config digest differs from its provenance output %q: expected SHA-256 %s, actual %s; regenerate it with hc compile or update <config>.provenance.json", output.Path, output.SHA256, digest)
+			}
+			return refuse("P3", "config provenance output %q digest differs: expected SHA-256 %s, actual %s", output.Path, output.SHA256, digest)
 		}
 	}
 	if len(matches) != 1 {
 		return refuse("P3", "config provenance manifest must name the route config exactly once in outputs; %s", configProvenanceRemedy)
 	}
 	if !strings.EqualFold(matches[0].SHA256, configDigest) {
-		return refuse("P3", "route config digest differs from its provenance output; regenerate it with hc compile or update <config>.provenance.json")
+		return refuse("P3", "route config digest differs from its provenance output %q: expected SHA-256 %s, actual %s; regenerate it with hc compile or update <config>.provenance.json", matches[0].Path, matches[0].SHA256, configDigest)
 	}
 	return nil
 }

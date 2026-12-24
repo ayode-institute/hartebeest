@@ -141,6 +141,31 @@ reproduced `agents.json` SHA-256
 `go run ./utilities/hc validate --root .` printed `valid` with 6 agents, 7 states
 and terminals closed. Nothing was compiled into `.build/hc`.
 
+### Every-output provenance verification (F-PROV-1)
+
+At base `8e1172b14246304f92f4671ba91c0d6a4404d2fc`, the unchanged regression
+file was copied onto a non-registering archive export with:
+
+```sh
+base=$(mktemp -d); git archive 8e1172b14246304f92f4671ba91c0d6a4404d2fc | tar -x -C "$base"; cp internal/preflight/config_output_test.go "$base/internal/preflight/"; (cd "$base" && go test -count=1 -run '^TestNonAgentsProvenanceOutputMismatchRefusesP3$' ./internal/preflight -v); status=$?; rm -rf "$base"; exit $status
+```
+
+It exited **1** with `error = <nil> (rule ""); want P3`: the old verifier
+accepted the changed non-agents output. At the correction,
+`go test -count=1 ./internal/preflight` exited 0, including the new regression,
+the matching multi-output arm, and missing, mismatched and escaping-output
+refusals.
+
+`go run ./utilities/hc compile --root . --output <temporary-directory> --force`
+wrote 40 output rows only to that temporary directory. `sha256sum` measured
+`agents.json` as
+`bff547e1f9ed9d98ae9cd636ce91707cf3d7958eead1419da8ca030f5326e385` and
+`provenance.json` as
+`a322cbab1e97a65fde1503bceeb88c43deca1db713392f06e04f838e1704848f`.
+`go run ./utilities/hc validate --root .` exited 0 and printed `valid` with 6
+agents, 7 states and terminals closed. The preserved `.build/hc` was neither
+edited nor used as compiler output.
+
 `./prepare-worktree.sh` exited 0 after building 232 files into 2461 graph nodes,
 12668 edges, and 2422 document chunks and vectors. It reported stack-graph
 unavailable because `tools/stack-graph/make.sh` is absent and puku reports no

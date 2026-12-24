@@ -409,7 +409,7 @@ bounded and process-group scoped.
 
 The config must be a regular file contained in a Git worktree. A tracked file
 must equal `HEAD`; an untracked file needs an `hc compile` provenance manifest
-whose output and current source digests all match. **Preflight verifies only a
+for which every listed output digest and every current source digest matches. **Preflight verifies only a
 tracked-clean configuration or provenance. It never materializes configuration;
 the harness/Eland owns materialization of `agents/hartebeest.route-noentry.json`.**
 
@@ -470,7 +470,7 @@ terminal run, absent script and marker-backed second-visit skip.
 | --- | --- | --- |
 | P1 | A top-level script is not a regular file, is a symlink, escapes the worktree, is unreadable or fails `bash -n`; or init/de-init lacks an executable bit. | `TestScriptValidationRefusals` |
 | P2 | `environment.sh` exits, execs or fails before after-capture; times out or is canceled; or the run-time exported-name set differs from the frozen set. | `TestEnvironmentFailureStopsPreparation`, `TestChangedTopLevelScriptRefusesTheRun` |
-| P3 | The route config is not a regular contained file; the worktree is not a Git worktree; an untracked config has no verified provenance; a tracked config differs from `HEAD`; or a provenance output/current-source digest mismatches. | `TestConfigRefusals`, `TestUntrackedConfigWithoutProvenanceRefuses`, `TestMatchingConfigIsAccepted` |
+| P3 | The route config is not a regular contained file; the worktree is not a Git worktree; an untracked config has no verified provenance; a tracked config differs from `HEAD`; or any listed provenance output/current-source digest mismatches. | `TestConfigRefusals`, `TestUntrackedConfigWithoutProvenanceRefuses`, `TestMatchingConfigIsAccepted`, `TestNonAgentsProvenanceOutputMismatchRefusesP3` |
 | P4 | Puku is absent, index preparation fails or times out, or the index is absent or still at another commit after preparation. | `TestMissingPuku`, `TestStaleIndexRefreshesOnce`, `TestStillStaleIndexRefuses` |
 | P5 | Declared stack-graph tooling builds no executable. | `TestStackGraphBuildRefusal` |
 | P6 | The preparation lock cannot be created or acquired within its bound. | `TestLockTimeoutRefuses` |

@@ -236,7 +236,7 @@ terminate the whole process group.
 The route configuration must be a regular file contained in a Git worktree. A
 tracked configuration must be clean at the worktree `HEAD`. An untracked
 configuration is accepted only with verified `hc` provenance: the manifest,
-output digest and every current source digest must agree. An unexplained or
+every listed output digest and every current source digest must agree. An unexplained or
 changed file refuses preparation. **Preflight only verifies a tracked-clean
 configuration or its provenance; it never materializes configuration. The
 harness/Eland owns materialization of `agents/hartebeest.route-noentry.json`.** `hc

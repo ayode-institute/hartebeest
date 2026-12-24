@@ -43,6 +43,71 @@ func TestConfigRefusals(t *testing.T) {
 		_, err := Prepare(context.Background(), fixture.options)
 		requirePreflightRule(t, err, "P3")
 	})
+	t.Run("mismatched non-agents output", func(t *testing.T) {
+		fixture := newPreflightTestFixture(t)
+		runTestGit(t, fixture.root, "rm", "--cached", "-q", "agents.json")
+		configPath := filepath.Join(fixture.root, "generated", "agents.json")
+		outputPath := filepath.Join(fixture.root, "generated", "packets", "planner", "manifest.json")
+		configBody := []byte("{\"verified\":true}\n")
+		sourceBody := []byte("source-declaration\n")
+		writeTestFile(t, configPath, configBody, 0o600)
+		writeTestFile(t, filepath.Join(fixture.root, "source.json"), sourceBody, 0o600)
+		writeTestFile(t, outputPath, []byte("changed-output\n"), 0o600)
+		manifest := configProvenance{Version: 1, Kind: "hc.compile",
+			Sources: []configProvenanceFile{{Path: "source.json", SHA256: testDigest(sourceBody)}},
+			Outputs: []configProvenanceFile{{Path: "agents.json", SHA256: testDigest(configBody)}, {Path: "packets/planner/manifest.json", SHA256: testDigest([]byte("recorded-output\n"))}},
+		}
+		encoded, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(fixture.root, "generated", "provenance.json"), append(encoded, '\n'), 0o600)
+		fixture.options.ConfigPath = configPath
+		_, err = Prepare(context.Background(), fixture.options)
+		requirePreflightRule(t, err, "P3")
+	})
+	t.Run("missing non-agents output", func(t *testing.T) {
+		fixture := newPreflightTestFixture(t)
+		runTestGit(t, fixture.root, "rm", "--cached", "-q", "agents.json")
+		configPath := filepath.Join(fixture.root, "generated", "agents.json")
+		configBody := []byte("{\"verified\":true}\n")
+		sourceBody := []byte("source-declaration\n")
+		writeTestFile(t, configPath, configBody, 0o600)
+		writeTestFile(t, filepath.Join(fixture.root, "source.json"), sourceBody, 0o600)
+		manifest := configProvenance{Version: 1, Kind: "hc.compile",
+			Sources: []configProvenanceFile{{Path: "source.json", SHA256: testDigest(sourceBody)}},
+			Outputs: []configProvenanceFile{{Path: "agents.json", SHA256: testDigest(configBody)}, {Path: "packets/planner/manifest.json", SHA256: testDigest([]byte("recorded-output\n"))}},
+		}
+		encoded, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(fixture.root, "generated", "provenance.json"), append(encoded, '\n'), 0o600)
+		fixture.options.ConfigPath = configPath
+		_, err = Prepare(context.Background(), fixture.options)
+		requirePreflightRule(t, err, "P3")
+	})
+	t.Run("output path escapes worktree", func(t *testing.T) {
+		fixture := newPreflightTestFixture(t)
+		runTestGit(t, fixture.root, "rm", "--cached", "-q", "agents.json")
+		configPath := filepath.Join(fixture.root, "generated", "agents.json")
+		configBody := []byte("{\"verified\":true}\n")
+		sourceBody := []byte("source-declaration\n")
+		writeTestFile(t, configPath, configBody, 0o600)
+		writeTestFile(t, filepath.Join(fixture.root, "source.json"), sourceBody, 0o600)
+		manifest := configProvenance{Version: 1, Kind: "hc.compile",
+			Sources: []configProvenanceFile{{Path: "source.json", SHA256: testDigest(sourceBody)}},
+			Outputs: []configProvenanceFile{{Path: "agents.json", SHA256: testDigest(configBody)}, {Path: "../../outside.json", SHA256: testDigest([]byte("outside\n"))}},
+		}
+		encoded, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(fixture.root, "generated", "provenance.json"), append(encoded, '\n'), 0o600)
+		fixture.options.ConfigPath = configPath
+		_, err = Prepare(context.Background(), fixture.options)
+		requirePreflightRule(t, err, "P3")
+	})
 }
 
 func TestUntrackedConfigWithoutProvenanceRefuses(t *testing.T) {
@@ -83,15 +148,18 @@ func TestMatchingConfigIsAccepted(t *testing.T) {
 		runTestGit(t, fixture.root, "rm", "--cached", "-q", "agents.json")
 		configBody := []byte("{\"verified\":true}\n")
 		sourceBody := []byte("source-declaration\n")
+		outputBody := []byte("packet-manifest\n")
 		configPath := filepath.Join(fixture.root, "generated", "agents.json")
 		sourcePath := filepath.Join(fixture.root, "source.json")
+		outputPath := filepath.Join(fixture.root, "generated", "packets", "planner", "manifest.json")
 		manifestPath := filepath.Join(fixture.root, "generated", "provenance.json")
 		writeTestFile(t, configPath, configBody, 0o600)
 		writeTestFile(t, sourcePath, sourceBody, 0o600)
+		writeTestFile(t, outputPath, outputBody, 0o600)
 		manifest := configProvenance{
 			Version: 1, Kind: "hc.compile",
 			Sources: []configProvenanceFile{{Path: "source.json", SHA256: testDigest(sourceBody)}},
-			Outputs: []configProvenanceFile{{Path: "agents.json", SHA256: testDigest(configBody)}},
+			Outputs: []configProvenanceFile{{Path: "agents.json", SHA256: testDigest(configBody)}, {Path: "packets/planner/manifest.json", SHA256: testDigest(outputBody)}},
 		}
 		encoded, err := json.Marshal(manifest)
 		if err != nil {
@@ -108,7 +176,7 @@ func TestMatchingConfigIsAccepted(t *testing.T) {
 		if len(record.Sources) != 1 || record.Sources[0].Path != "source.json" || record.Sources[0].SHA256 != testDigest(sourceBody) || record.SourcesSHA256 == "" {
 			t.Fatalf("provenance sources = %+v", record.Sources)
 		}
-		for path, want := range map[string][]byte{configPath: configBody, sourcePath: sourceBody, manifestPath: append(encoded, '\n')} {
+		for path, want := range map[string][]byte{configPath: configBody, sourcePath: sourceBody, outputPath: outputBody, manifestPath: append(encoded, '\n')} {
 			got, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
