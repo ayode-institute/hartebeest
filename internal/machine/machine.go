@@ -66,24 +66,26 @@ type State struct {
 	// for this state and says so, rather than leaving it to an empty value.
 	OnExit string `json:"onExit,omitempty"`
 	// Convergence declares a progress signature for a reviewing state. If the
-	// same finding id appears in `after` consecutive reviews, the router takes
-	// Route instead of the edge the current verdict selected. It is a declared
-	// property of the machine, not a client-name convention: the evidence item,
-	// the findings member and the id member are named here.
+	// same finding identity appears in `after` consecutive reviews, the router
+	// takes Route instead of the edge the current verdict selected. It is a
+	// declared property of the machine, not a client-name convention: the
+	// evidence item, the findings member and the identity members are named here.
 	Convergence *Convergence `json:"convergence,omitempty"`
 }
 
 // Convergence is one state's repeated-finding guard. Findings names the member
-// of the evidence artifact that holds the array, and ID names the member of each
-// finding that identifies it. After is the number of consecutive reviews the id
-// must appear in, including the current one; Route is the state entered instead
-// of the verdict's edge when it does.
+// of the evidence artifact that holds the array. A finding's identity is either
+// the single finding member named by ID or the ordered tuple of members named
+// by Fingerprint; exactly one of the two is declared. After is the number of
+// consecutive reviews the identity must appear in, including the current one;
+// Route is the state entered instead of the verdict's edge when it does.
 type Convergence struct {
-	Evidence string `json:"evidence"`
-	Findings string `json:"findings"`
-	ID       string `json:"id"`
-	After    int    `json:"after"`
-	Route    string `json:"route"`
+	Evidence    string   `json:"evidence"`
+	Findings    string   `json:"findings"`
+	ID          string   `json:"id,omitempty"`
+	Fingerprint []string `json:"fingerprint,omitempty"`
+	After       int      `json:"after"`
+	Route       string   `json:"route"`
 }
 
 // Guard is one machine-owned condition over the exit evidence a state produced.
@@ -314,8 +316,26 @@ func validateState(name string, state State, states map[string]State, terminal m
 		if policy.Evidence == "" || !containsString(state.Exit, policy.Evidence) {
 			return refuse("state %q convergence names evidence %q that the state does not produce", name, policy.Evidence)
 		}
-		if policy.Findings == "" || policy.ID == "" {
-			return refuse("state %q convergence must name both the findings member and the finding id member", name)
+		if policy.Findings == "" {
+			return refuse("state %q convergence must name the findings member", name)
+		}
+		if (policy.ID == "") == (len(policy.Fingerprint) == 0) {
+			return refuse("state %q convergence must name exactly one finding identity: the id member or the fingerprint member list", name)
+		}
+		if len(policy.Fingerprint) > 0 {
+			seen := map[string]bool{}
+			for _, member := range policy.Fingerprint {
+				if strings.TrimSpace(member) == "" {
+					return refuse("state %q convergence fingerprint must not name an empty member", name)
+				}
+				if member != strings.TrimSpace(member) {
+					return refuse("state %q convergence fingerprint member %q has surrounding whitespace", name, member)
+				}
+				if seen[member] {
+					return refuse("state %q convergence fingerprint repeats member %q", name, member)
+				}
+				seen[member] = true
+			}
 		}
 		if policy.After < 2 {
 			return refuse("state %q convergence after must be at least 2", name)

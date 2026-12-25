@@ -57,6 +57,19 @@ type PlanCheckRecord struct {
 	Status   string `json:"status"`
 }
 
+// ConvergenceRecord is the structured record that a state's convergence policy
+// fired on the completed review. Findings holds the repeated finding identities
+// under the policy's id or fingerprint; Evidence names the artifact they came
+// from. Keeping this record even when the convergence route equals the verdict's
+// edge makes a non-progressing repeat visible to the journal reader and to the
+// state the review entered.
+type ConvergenceRecord struct {
+	Evidence string   `json:"evidence"`
+	Findings []string `json:"findings"`
+	After    int      `json:"after"`
+	Route    string   `json:"route"`
+}
+
 // Entry is one journal record: a completed step, or the stop that ended a run.
 type Entry struct {
 	Version   int    `json:"version"`
@@ -84,6 +97,10 @@ type Entry struct {
 	// binaries strictly decoding the journal refuse this unknown field; older
 	// journals omit it and remain readable. Findings never appear in this row.
 	PlanCheck *PlanCheckRecord `json:"planCheck,omitempty"`
+	// Convergence is additive evidence on a routed row when the completed
+	// state's convergence policy fired. Older journals omit it; a run that never
+	// converged carries no field.
+	Convergence *ConvergenceRecord `json:"convergence,omitempty"`
 	// Artifacts is the set a progress record observed in the step's instance
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.

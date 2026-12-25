@@ -384,9 +384,18 @@ reply-shape check.
 
 ### Convergence and handoff
 
-A state may declare a `convergence` policy: when the same finding id appears in
-`after` consecutive reviews, the router takes the declared `route` state instead
-of the verdict's edge. A step's answer may carry a handoff brief naming the state
+A state may declare a `convergence` policy: when the same finding identity appears
+in `after` consecutive reviews, the router takes the declared `route` state instead
+of the verdict's edge. A finding's identity is either the member named by `id`
+(for example `"id": "id"`) or, when the policy declares `fingerprint`, the
+canonical JSON tuple of the values of the ordered member list it names (for
+example `"fingerprint": ["class", "scope"]`). A policy declares exactly one of
+`id` and `fingerprint`; a finding missing a named member, or carrying `null`
+there, has no identity for that review. The convergence is recorded as a
+`convergence` object on the routed journal row (`evidence`, repeated `findings`,
+`after`, `route`) even when its route equals the verdict edge's destination, and
+the state it enters receives a convergence notice in its prompt naming the
+repeated identities. A step's answer may carry a handoff brief naming the state
 the evidence routes to and the agent named there; a malformed brief, or a brief
 for a non-admitted agent, stops the route. A machine may set `requireHandoff`, and
 `maxVisits` / `onExhausted` decide where an exhausted walk goes.

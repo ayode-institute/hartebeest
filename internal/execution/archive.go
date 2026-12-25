@@ -73,7 +73,7 @@ func ArchiveStop(ctx context.Context, options Options, outcome *Outcome) error {
 			"Recommend nothing, grade nothing and assign no blame.",
 	}
 	facts := archiveFacts(outcome)
-	prompt := stepPrompt(id, "archive", step, state, &machine.Machine{}, router.Env{}, instanceDir, facts, "", archiveUpstream(outcome), nil, "")
+	prompt := stepPrompt(id, "archive", step, state, &machine.Machine{}, router.Env{}, instanceDir, facts, "", archiveUpstream(outcome), nil, nil, "")
 	prompt = []byte(strings.Replace(string(prompt),
 		"This is the route's terminal state: nothing follows it, so this step leaves no handoff.",
 		"This is a side archive step for a parked route: it has no successor and leaves no handoff, and the route remains resumable.",
