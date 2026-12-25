@@ -502,7 +502,7 @@ func mcpDocument(servers, agents string) string {
 
 const exampleAgents = `{
     "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
-    "implementer": {"selection": "preferred", "mcp": ["api-check"], "choices": [{"provider": "example", "model": "default"}]}
+    "implementer": {"selection": "preferred", "mcp": [{"server": "api-check", "allowedTools": ["run_suite", "run_case"]}], "choices": [{"provider": "example", "model": "default"}]}
   }`
 
 const exampleServers = `{
@@ -510,8 +510,9 @@ const exampleServers = `{
     "ops-console": {"path": "tools/ops-console", "build": ["go", "build", "."], "args": ["--silo", "development"]}
   }`
 
-// A role may declare a subset of the known servers, and the subset is what a
-// step's declaration is later checked against.
+// A role declares object entries naming each server and its allowed tools;
+// the permitted server subset used by route validation is derived from those
+// entries.
 func TestParseReadsMCPServersAndPermittedSubset(t *testing.T) {
 	cfg, err := Parse([]byte(mcpDocument(exampleServers, exampleAgents)))
 	if err != nil {
@@ -526,23 +527,163 @@ func TestParseReadsMCPServersAndPermittedSubset(t *testing.T) {
 	if got := cfg.MCPPermittedFor("orchestrator"); len(got) != 0 {
 		t.Fatalf("orchestrator permits %v, want none", got)
 	}
+	permissions := cfg.MCPPermissionsFor("implementer")
+	if len(permissions) != 1 || permissions[0].Server != "api-check" ||
+		strings.Join(permissions[0].AllowedTools, ",") != "run_suite,run_case" {
+		t.Fatalf("MCPPermissionsFor(implementer) = %+v", permissions)
+	}
+	if got := cfg.MCPPermissionsFor("orchestrator"); len(got) != 0 {
+		t.Fatalf("orchestrator permissions = %+v, want none", got)
+	}
+}
+
+// The wildcard allowlist is exactly ["*"], and multiple entries keep their
+// document order in both the permissions and the derived server subset.
+func TestParseReadsMCPWildcardAndMultipleServers(t *testing.T) {
+	agents := `{
+    "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
+    "implementer": {"selection": "preferred", "mcp": [
+      {"server": "api-check", "allowedTools": ["run_suite"]},
+      {"server": "ops-console", "allowedTools": ["*"]}
+    ], "choices": [{"provider": "example", "model": "default"}]}
+  }`
+	cfg, err := Parse([]byte(mcpDocument(exampleServers, agents)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got, want := strings.Join(cfg.MCPPermittedFor("implementer"), ","), "api-check,ops-console"; got != want {
+		t.Fatalf("MCPPermittedFor(implementer) = %q, want %q", got, want)
+	}
+	permissions := cfg.MCPPermissionsFor("implementer")
+	if len(permissions) != 2 {
+		t.Fatalf("permissions = %+v", permissions)
+	}
+	if permissions[1].Server != "ops-console" || len(permissions[1].AllowedTools) != 1 || permissions[1].AllowedTools[0] != "*" {
+		t.Fatalf("ops-console permission = %+v", permissions[1])
+	}
+	if permissions := cfg.MCPPermissionsFor("implementer"); len(permissions) > 0 && len(permissions[0].AllowedTools) >= 0 {
+		// The caller receives the parsed allowlist; it is not shared with the
+		// document bytes.
+		permissions[0].AllowedTools[0] = "changed"
+	}
+	if got := cfg.MCPPermissionsFor("implementer")[0].AllowedTools[0]; got != "run_suite" {
+		t.Fatalf("mutating the accessor result changed the configuration: %q", got)
+	}
 }
 
 // The three levels are checked at parse time: a permitted name must exist, and
 // a server must be launchable from the worktree.
 func TestParseRefusesAMalformedMCPBlock(t *testing.T) {
+	validEntry := `{"server": "api-check", "allowedTools": ["run_suite"]}`
+	withMCP := func(entries string) string {
+		return `{
+    "orchestrator": {"selection": "preferred", "choices": [{"provider": "example", "model": "default"}]},
+    "implementer": {"selection": "preferred", "mcp": ` + entries + `, "choices": [{"provider": "example", "model": "default"}]}
+  }`
+	}
+	exampleServersOne := `{"api-check": {"path": "tools/api-check", "build": ["go"]}}`
 	cases := []struct{ name, servers, agents, expect string }{
 		{
-			"undefiend permitted",
-			`{"api-check": {"path": "tools/api-check", "build": ["go"]}}`,
-			strings.Replace(exampleAgents, `["api-check"]`, `["missing"]`, 1),
+			"undefined permitted",
+			exampleServersOne,
+			withMCP(`[{"server": "missing", "allowedTools": ["run_suite"]}]`),
 			"does not define",
 		},
 		{
 			"repeated permitted",
-			`{"api-check": {"path": "tools/api-check", "build": ["go"]}}`,
-			strings.Replace(exampleAgents, `["api-check"]`, `["api-check", "api-check"]`, 1),
+			exampleServersOne,
+			withMCP(`[` + validEntry + `, ` + validEntry + `]`),
 			"repeats mcp server",
+		},
+		{
+			"legacy string entry",
+			exampleServersOne,
+			withMCP(`["api-check"]`),
+			"string",
+		},
+		{
+			"mixed legacy and object entries",
+			exampleServersOne,
+			withMCP(`["api-check", ` + validEntry + `]`),
+			"string",
+		},
+		{
+			"non-array mcp field",
+			exampleServersOne,
+			withMCP(`{"server": "api-check", "allowedTools": ["*"]}`),
+			"array of objects",
+		},
+		{
+			"missing allowedTools",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check"}]`),
+			"both",
+		},
+		{
+			"missing server",
+			exampleServersOne,
+			withMCP(`[{"allowedTools": ["*"]}]`),
+			"both",
+		},
+		{
+			"empty server",
+			exampleServersOne,
+			withMCP(`[{"server": "", "allowedTools": ["*"]}]`),
+			"non-empty server name",
+		},
+		{
+			"unknown entry key",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": ["*"], "extra": true}]`),
+			"unknown key",
+		},
+		{
+			"empty allowedTools",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": []}]`),
+			"must not be empty",
+		},
+		{
+			"null allowedTools",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": null}]`),
+			"allowedTools",
+		},
+		{
+			"non-string tool",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": [1]}]`),
+			"array of tool names",
+		},
+		{
+			"empty tool name",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": [""]}]`),
+			"empty tool name",
+		},
+		{
+			"whitespace tool name",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": [" run "]}]`),
+			"exact",
+		},
+		{
+			"repeated tool",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": ["run_suite", "run_suite"]}]`),
+			"repeats allowedTools",
+		},
+		{
+			"mixed wildcard and name",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": ["*", "run_suite"]}]`),
+			"mixes the wildcard",
+		},
+		{
+			"repeated wildcard",
+			exampleServersOne,
+			withMCP(`[{"server": "api-check", "allowedTools": ["*", "*"]}]`),
+			"repeats the wildcard",
 		},
 		{
 			"absolute path",
@@ -559,7 +700,7 @@ func TestParseRefusesAMalformedMCPBlock(t *testing.T) {
 		{
 			"bad name",
 			`{"API Check": {"path": "tools/api-check", "build": ["go"]}}`,
-			strings.Replace(exampleAgents, `["api-check"]`, `["API Check"]`, 1),
+			strings.Replace(exampleAgents, `{"server": "api-check", "allowedTools": ["run_suite", "run_case"]}`, `{"server": "API Check", "allowedTools": ["*"]}`, 1),
 			"must match",
 		},
 	}

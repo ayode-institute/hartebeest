@@ -685,7 +685,7 @@ removes all of them, leaving `providers` and each agent's `selection`/`choices`.
     }
   },
   "agents": {
-    "planner": {"mcp": ["puku"]}
+    "planner": {"mcp": [{"server": "puku", "allowedTools": ["*"]}]}
   }
 }
 ```
@@ -708,12 +708,28 @@ documents, its skill names, and the operations it owns or may call.
 
 `mcp.servers` defines the servers a configuration knows: each entry names a
 clean path inside the worktree, a build command, fixed arguments and an optional
-readiness path. Each agent may list permitted names under its own `mcp` field,
-and a route step names a subset of its agent's permitted set. A step that names
-none gets none. Hartebeest writes `mcp.worktree.json` in the visit's instance
-directory and passes it to Klipspringer as `--mcp-worktree`; Klipspringer builds
-each server from the worktree's committed HEAD, starts it on loopback and stops
-it with the step. R10 refuses an unknown or unpermitted server name.
+readiness path. Each agent may declare permitted servers under its own `mcp`
+field as an array of objects, each with exactly `server` and `allowedTools`:
+
+```json
+"mcp": [
+  {"server": "ops-console", "allowedTools": ["build_stacks"]},
+  {"server": "puku", "allowedTools": ["*"]}
+]
+```
+
+`server` must name a server defined in `mcp.servers`, and an agent may not list
+the same server twice. `allowedTools` is either exactly `["*"]`, permitting
+every tool on that server, or a non-empty list of unique exact non-empty tool
+names; mixing `"*"` with named tools is refused. The legacy string-entry form
+`["puku"]` is refused rather than converted, so a configuration must use the
+object form. The permitted server set used by route validation is derived from
+these entries, a route step names a subset of its agent's permitted set, and a
+step that names none gets none. Hartebeest writes `mcp.worktree.json` in the
+visit's instance directory and passes it to Klipspringer as `--mcp-worktree`;
+Klipspringer builds each server from the worktree's committed HEAD, starts it on
+loopback and stops it with the step. R10 refuses an unknown or unpermitted
+server name.
 
 Before planner launch, preparation checks containment for every MCP server the
 planner may use and probes puku's HTTP MCP; it does not build the declared MCP
@@ -764,7 +780,9 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | the catalog was built from different contract documents than the packet carries | refused, naming the document and the remedy |
 | a role declares no mission line, or more than one | refused at `catalog build` |
 | an MCP server path is absolute or its build command is empty | refused |
-| an agent permits an MCP server the configuration does not define | refused |
+| an agent permits an MCP server the configuration does not define, or repeats the same server | refused |
+| a per-agent `mcp` entry uses the legacy string form, lacks `server` or `allowedTools`, or carries an unknown key | refused |
+| `allowedTools` is empty, repeats a tool, contains an empty tool name, mixes `"*"` with named tools, or is not the exact `["*"]` wildcard | refused |
 | **P1:** a top-level preparation script is not a regular contained file, is a symlink or unreadable, fails `bash -n`, or init/de-init is not executable | preparation refused before planner launch |
 | **P2:** top-level `environment.sh` exits, execs or fails before after-capture, times out or is canceled, or its run-time exported-name set differs from the frozen set | preparation or execution refused, naming the changed names where applicable |
 | **P3:** the route config is not a regular contained file, the worktree is not Git, an untracked config lacks verified provenance, a tracked config differs from `HEAD`, or an output/source provenance digest mismatches | preparation refused; Hartebeest does not repair or materialize the config |

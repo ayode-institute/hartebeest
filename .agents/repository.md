@@ -94,7 +94,8 @@ evidence. Puku is a static index: verify cited files and never treat an
 unavailable or stale index as coverage.
 
 `.agents/agents.json` declares the `puku` MCP server and permits it for `planner`,
-`plan-reviewer`, `implementer` and `reviewer`; a step names `puku` in its `mcp`
+`plan-reviewer`, `implementer` and `reviewer` through object-form entries
+(`{"server": "puku", "allowedTools": ["*"]}`); a step names `puku` in its `mcp`
 list. The `utilities/puku-mcp` wrapper execs the installed puku from `PATH` or
 `PUKU_BIN`, pinned to the worktree root, and Klipspringer appends `--listen`.
 The wrapper must be committed because Klipspringer refuses a server path with
