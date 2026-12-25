@@ -36,7 +36,7 @@ func TestStepPromptStatesWhatTheRouterReads(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("plan-reviewed-1", "plan-reviewed",
 		route.Step{Agent: "agent-plan-reviewer", Objective: "review the plan"}, state, document,
-		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, nil, ""))
 
 	for _, want := range []string{
 		"What the router reads from your artifacts",
@@ -65,7 +65,7 @@ func TestStepPromptNamesTheAcceptedPlan(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("feature-reviewed-1", "feature-reviewed",
 		route.Step{Agent: "agent-feature-reviewer", Objective: "review the change"}, state, document,
-		env, "/tmp/instance", "", "", nil, nil, ""))
+		env, "/tmp/instance", "", "", nil, nil, nil, ""))
 	if !strings.Contains(prompt, "/run/planned-2/plan.accepted") {
 		t.Fatalf("the prompt does not name the newest accepted plan:\n%s", prompt)
 	}
@@ -84,7 +84,7 @@ func TestStepPromptOmitsTheContractWithoutGuards(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("implemented-1", "implemented",
 		route.Step{Agent: "agent-implementation", Objective: "implement"}, state, document,
-		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	if strings.Contains(prompt, "What the router reads from your artifacts") {
 		t.Fatalf("an unguarded state rendered a contract:\n%s", prompt)
 	}
@@ -112,13 +112,13 @@ func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
 	}
 	prompt := string(stepPrompt("disposition-1", "disposition",
 		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
-		router.Env{History: spent}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{History: spent}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	if !strings.Contains(prompt, "gate SHUT") || !strings.Contains(prompt, "revise cycles") {
 		t.Fatalf("the prompt hides a shut gate:\n%s", prompt)
 	}
 	fresh := string(stepPrompt("disposition-1", "disposition",
 		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
-		router.Env{History: []router.Evidence{{Name: "plan.accepted"}}}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{History: []router.Evidence{{Name: "plan.accepted"}}}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	if !strings.Contains(fresh, "gate OPEN") {
 		t.Fatalf("the prompt hides an open gate:\n%s", fresh)
 	}
@@ -133,7 +133,7 @@ func TestStepPromptDefersPlanCheckAndNamesTheOnlyAuthority(t *testing.T) {
 		"planned": state, "implemented": {Agents: []string{"implementer"}},
 	}}
 	prompt := string(stepPrompt("planned-1", "planned", route.Step{Agent: "planner", Objective: "plan"}, state, document,
-		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	for _, want := range []string{
 		"gate DEFERRED", "final plan.accepted", "steps/<step>/plan-check.result.json",
 		"plan-check.log and events.log PASS lines are advisory only", "never satisfy",
@@ -156,7 +156,7 @@ func TestStepPromptRendersTheFrozenSelection(t *testing.T) {
 	spec.Digest = route.StepSpecDigest(spec)
 	prompt := string(stepPrompt("api-checked-1", "api-checked",
 		route.Step{Agent: "agent-delivery", Objective: "run the surface", Spec: spec}, state, document,
-		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	for _, want := range []string{"Frozen api-check selection", spec.Digest, "10-things.yaml", "10-things.yaml#things list", "selectionDigest"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("the step prompt does not carry %q", want)
@@ -184,7 +184,7 @@ func TestPromptRendersBooleanGuardsUnquoted(t *testing.T) {
 	}}
 	prompt := string(stepPrompt("api-checked-1", "api-checked",
 		route.Step{Agent: "agent-delivery", Objective: "run the BVT"}, state, document,
-		router.Env{}, "/tmp/instance", "", "", nil, nil, ""))
+		router.Env{}, "/tmp/instance", "", "", nil, nil, nil, ""))
 	if !strings.Contains(prompt, "`true` (boolean)") || !strings.Contains(prompt, "`false` (boolean)") {
 		t.Fatalf("the boolean guard values are not rendered as booleans:\n%s", prompt)
 	}

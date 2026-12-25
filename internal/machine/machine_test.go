@@ -140,18 +140,31 @@ func TestDigestIsOfTheAcceptedBytes(t *testing.T) {
 // convention the router applies to every evidence artifact.
 func TestConvergencePolicyIsValidated(t *testing.T) {
 	policy := `"convergence":{"evidence":"plan.accepted","findings":"findings","id":"id","after":2,"route":"done"}`
+	fingerprint := `"convergence":{"evidence":"plan.accepted","findings":"findings","fingerprint":["class","scope"],"after":2,"route":"done"}`
 	withPolicy := func(value string) []byte {
 		return []byte(strings.Replace(valid, `"exit": ["plan.accepted"]`, `"exit": ["plan.accepted"], `+value, 1))
 	}
-	if _, err := Parse(withPolicy(policy)); err != nil {
-		t.Fatalf("valid convergence policy refused: %v", err)
+	for name, accepted := range map[string]string{
+		"id policy":          policy,
+		"fingerprint policy": fingerprint,
+	} {
+		t.Run("accepts "+name, func(t *testing.T) {
+			if _, err := Parse(withPolicy(accepted)); err != nil {
+				t.Fatalf("valid convergence policy refused: %v", err)
+			}
+		})
 	}
 	for name, replacement := range map[string]string{
-		"wrong evidence": strings.Replace(policy, `"evidence":"plan.accepted"`, `"evidence":"delivered"`, 1),
-		"no findings":    strings.Replace(policy, `"findings":"findings"`, `"findings":""`, 1),
-		"short after":    strings.Replace(policy, `"after":2`, `"after":1`, 1),
-		"unknown route":  strings.Replace(policy, `"route":"done"`, `"route":"absent"`, 1),
-		"self route":     strings.Replace(policy, `"route":"done"`, `"route":"plan"`, 1),
+		"wrong evidence":           strings.Replace(policy, `"evidence":"plan.accepted"`, `"evidence":"delivered"`, 1),
+		"no findings":              strings.Replace(policy, `"findings":"findings"`, `"findings":""`, 1),
+		"no identity":              strings.Replace(policy, `,"id":"id"`, ``, 1),
+		"both identities":          strings.Replace(policy, `"id":"id"`, `"id":"id","fingerprint":["class"]`, 1),
+		"empty fingerprint member": strings.Replace(fingerprint, `["class","scope"]`, `["class",""]`, 1),
+		"blank fingerprint member": strings.Replace(fingerprint, `["class","scope"]`, `["class","  "]`, 1),
+		"duplicate fingerprint":    strings.Replace(fingerprint, `["class","scope"]`, `["class","class"]`, 1),
+		"short after":              strings.Replace(policy, `"after":2`, `"after":1`, 1),
+		"unknown route":            strings.Replace(policy, `"route":"done"`, `"route":"absent"`, 1),
+		"self route":               strings.Replace(policy, `"route":"done"`, `"route":"plan"`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse(withPolicy(replacement)); !errors.Is(err, ErrMachine) {

@@ -261,6 +261,10 @@ type walk struct {
 	// infrastructure failure: a provider that closed mid-stream is not a
 	// seventh attempt at the work.
 	workAttempts map[string]int
+	// convergence is the record of the convergence that routed the walk into
+	// the current state, reconstructed from the routed journal row on resume.
+	// It is prompt context only; it changes no gate, handoff or evidence rule.
+	convergence *ConvergenceRecord
 }
 
 // recordStop accounts one failed attempt. Only a failure the work caused spends
@@ -385,6 +389,7 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 					ErrExecution, index+1, entry.FromState, entry.ToState, previous)
 			}
 			current = entry.ToState
+			position.convergence = entry.Convergence
 			position.enteredState(current)
 			continue
 		default:
@@ -763,7 +768,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			resume += decisionSection(options.Decision)
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
-			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, resume), 0600); err != nil {
+			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, position.convergence, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("write step prompt: %w", err))
 		}
@@ -1371,6 +1376,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		decision := router.Decision{}
 		next := ""
 		convergenceReason := ""
+		var convergenceRecord *ConvergenceRecord
 		var visitPlanCheck *PlanCheckRecord
 		var completion TerminalCompletion
 		if machineDocument.IsTerminal(current) {
@@ -1397,11 +1403,20 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			// A declared convergence policy wins over the verdict's edge: two
 			// consecutive reviews naming the same finding are not progress, even
 			// when a commit landed between them. The dispatcher gets the decision
-			// instead of another fixing visit.
-			if target, repeated := convergenceRoute(machineDocument, current, records, journal.Entries()); target != "" && target != decision.To {
+			// instead of another fixing visit. The record is kept even when the
+			// convergence route equals the verdict's edge, so the repetition is
+			// never silently lost.
+			if target, repeated := convergenceRoute(machineDocument, current, records, journal.Entries()); target != "" {
+				policy := machineDocument.States[current].Convergence
 				next = target
+				convergenceRecord = &ConvergenceRecord{
+					Evidence: policy.Evidence,
+					Findings: append([]string(nil), repeated...),
+					After:    policy.After,
+					Route:    target,
+				}
 				convergenceReason = fmt.Sprintf("convergence: finding(s) %s repeated in %d reviews; routed to %s",
-					strings.Join(repeated, ", "), machineDocument.States[current].Convergence.After, target)
+					strings.Join(repeated, ", "), policy.After, target)
 			}
 			if err := checkHandoffTarget(handoff, decision.To, machineDocument); err != nil {
 				return halt(err)
@@ -1474,6 +1489,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		position.upstream = records
 		position.handoff = handoff
 		position.lastState = current
+		position.convergence = convergenceRecord
 		if machineDocument.IsHolding(current) {
 			if recorded := decisionFromEvidence(records); recorded != nil {
 				position.decision = recorded
@@ -1518,7 +1534,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		}
 		if err := journal.Append(Entry{
 			RunID: planning.RunID, State: current, FromState: current, ToState: next,
-			Outcome: "routed", Reason: reason,
+			Outcome: "routed", Reason: reason, Convergence: convergenceRecord,
 			At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)

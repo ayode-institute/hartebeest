@@ -215,3 +215,49 @@ func TestReplayReadsAContractCorrectionAndContinues(t *testing.T) {
 		t.Fatalf("attempts[planned] = %d, want 1: a correction is not a visit", position.attempts["planned"])
 	}
 }
+
+// A convergence record lives on the routed row, so a resumed run must restore it
+// for the state the convergence entered. A following routed row without a record
+// clears it: the notice belongs only to the visit created by convergence.
+func TestReplayRestoresAndClearsTheConvergenceRecord(t *testing.T) {
+	document := &machine.Machine{
+		MaxVisits: 6,
+		States: map[string]machine.State{
+			"reviewed":    {Agents: []string{"reviewer"}, Next: []machine.Edge{{To: "disposition"}}},
+			"disposition": {Agents: []string{"planner"}, Next: []machine.Edge{{To: "reviewed"}}},
+		},
+	}
+	accepted := &route.Route{Entry: "reviewed", Steps: map[string]route.Step{
+		"reviewed":    {Agent: "reviewer", Objective: "review"},
+		"disposition": {Agent: "planner", Objective: "dispose"},
+	}}
+	record := &ConvergenceRecord{Evidence: "review.verdict", Findings: []string{"F2"}, After: 2, Route: "disposition"}
+	entries := []Entry{
+		{StepID: "reviewed-1", State: "reviewed", Outcome: "completed"},
+		{StepID: "reviewed-1", State: "reviewed", FromState: "reviewed", ToState: "disposition", Outcome: "routed", Convergence: record},
+	}
+	position, current, _, err := replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if current != "disposition" {
+		t.Fatalf("current = %q, want disposition", current)
+	}
+	if position.convergence == nil || len(position.convergence.Findings) != 1 || position.convergence.Findings[0] != "F2" {
+		t.Fatalf("convergence = %+v, want restored F2", position.convergence)
+	}
+	entries = append(entries,
+		Entry{StepID: "disposition-1", State: "disposition", Outcome: "completed"},
+		Entry{StepID: "disposition-1", State: "disposition", FromState: "disposition", ToState: "reviewed", Outcome: "routed"},
+	)
+	position, current, _, err = replay(document, accepted, entries)
+	if err != nil {
+		t.Fatalf("replay after the next route: %v", err)
+	}
+	if current != "reviewed" {
+		t.Fatalf("current = %q, want reviewed", current)
+	}
+	if position.convergence != nil {
+		t.Fatalf("convergence notice survived an ordinary routed row: %+v", position.convergence)
+	}
+}

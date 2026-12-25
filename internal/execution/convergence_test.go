@@ -71,3 +71,83 @@ func TestConvergenceNeedsThePriorReviewAndARepeatedID(t *testing.T) {
 		t.Fatalf("a changed finding set converged to %q", target)
 	}
 }
+
+func fingerprintDocument(members ...string) *machine.Machine {
+	return &machine.Machine{States: map[string]machine.State{
+		"feature-reviewed": {
+			Exit: []string{"feature-review.verdict"},
+			Convergence: &machine.Convergence{
+				Evidence: "feature-review.verdict", Findings: "findings", Fingerprint: members, After: 2, Route: "disposition",
+			},
+		},
+		"disposition": {},
+	}}
+}
+
+func findingFile(t *testing.T, findings string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "feature-review.verdict")
+	body := `{"verdict":"request_changes","findings":[` + findings + `]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConvergenceMatchesAStableFingerprintAcrossChangedIDs(t *testing.T) {
+	document := fingerprintDocument("class", "scope")
+	prior := Entry{Outcome: "completed", State: "feature-reviewed", Evidence: []EvidenceRecord{
+		{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"ROUND-ONE","class":"contract","scope":"owner"},{"id":"OTHER","class":"contract","scope":"elsewhere"}`)},
+	}}
+	current := []EvidenceRecord{{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"ROUND-TWO","class":"contract","scope":"owner"}`)}}
+	target, repeated := convergenceRoute(document, "feature-reviewed", current, []Entry{prior})
+	if target != "disposition" || len(repeated) != 1 || repeated[0] != `["contract","owner"]` {
+		t.Fatalf("target = %q repeated = %v", target, repeated)
+	}
+	changed := []EvidenceRecord{{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"ROUND-TWO","class":"contract","scope":"different"}`)}}
+	if target, repeated := convergenceRoute(document, "feature-reviewed", changed, []Entry{prior}); target != "" || len(repeated) != 0 {
+		t.Fatalf("a changed fingerprint converged to %q with %v", target, repeated)
+	}
+}
+
+func TestConvergenceFingerprintSkipsMissingNullAndEmptyMembers(t *testing.T) {
+	document := fingerprintDocument("class", "scope")
+	prior := Entry{Outcome: "completed", State: "feature-reviewed", Evidence: []EvidenceRecord{
+		{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"A","class":"contract","scope":"owner"}`)},
+	}}
+	for name, finding := range map[string]string{
+		"missing member": `{"id":"B","class":"contract"}`,
+		"null member":    `{"id":"B","class":"contract","scope":null}`,
+		"empty member":   `{"id":"B","class":"contract","scope":""}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			current := []EvidenceRecord{{Name: "feature-review.verdict", Artifact: findingFile(t, finding)}}
+			if target, repeated := convergenceRoute(document, "feature-reviewed", current, []Entry{prior}); target != "" || len(repeated) != 0 {
+				t.Fatalf("finding with %s converged to %q with %v", name, target, repeated)
+			}
+		})
+	}
+}
+
+func TestConvergenceFingerprintCanonicalizesJSONValues(t *testing.T) {
+	document := fingerprintDocument("topic")
+	prior := Entry{Outcome: "completed", State: "feature-reviewed", Evidence: []EvidenceRecord{
+		{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"A","topic":{"b":2,"a":1}}`)},
+	}}
+	current := []EvidenceRecord{{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"B","topic":{ "a" : 1, "b" : 2 }}`)}}
+	target, repeated := convergenceRoute(document, "feature-reviewed", current, []Entry{prior})
+	if target != "disposition" || len(repeated) != 1 || repeated[0] != `[{"a":1,"b":2}]` {
+		t.Fatalf("target = %q repeated = %v", target, repeated)
+	}
+}
+
+func TestConvergenceFingerprintPreservesLargeJSONNumbers(t *testing.T) {
+	document := fingerprintDocument("topic")
+	prior := Entry{Outcome: "completed", State: "feature-reviewed", Evidence: []EvidenceRecord{
+		{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"A","topic":9007199254740993}`)},
+	}}
+	current := []EvidenceRecord{{Name: "feature-review.verdict", Artifact: findingFile(t, `{"id":"B","topic":9007199254740992}`)}}
+	if target, repeated := convergenceRoute(document, "feature-reviewed", current, []Entry{prior}); target != "" || len(repeated) != 0 {
+		t.Fatalf("distinct large integers shared a fingerprint: %q %v", target, repeated)
+	}
+}

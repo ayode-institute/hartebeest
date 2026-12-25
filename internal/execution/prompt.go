@@ -20,7 +20,7 @@ import (
 // stepPrompt is the exact input one step's agent receives: the objective, the
 // state that must be left, the evidence that ends it, the brief its predecessor
 // wrote for this phase, and the edges its result will choose between.
-func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, env router.Env, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, resume string) []byte {
+func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, env router.Env, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, convergence *ConvergenceRecord, resume string) []byte {
 	terminal := len(state.Next) == 0
 	var builder strings.Builder
 
@@ -66,6 +66,9 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 			fmt.Fprintf(&builder, "- %s: %s (sha256 %s, %d bytes)\n", record.Name, record.Artifact, record.SHA256, record.Bytes)
 		}
 		builder.WriteString("\n")
+	}
+	if convergence != nil {
+		renderConvergence(&builder, convergence)
 	}
 
 	// The substrate is stated, not inferred. A live PR review spent 51 minutes
@@ -194,6 +197,15 @@ func renderGates(builder *strings.Builder, edge machine.Edge, env router.Env) {
 			fmt.Fprintf(builder, "    gate SHUT: %s (%s): %s\n", status.Condition, status.Check, status.Detail)
 		}
 	}
+}
+
+// renderConvergence states why the previous review routed here through its
+// convergence policy. The notice is context for the decision this state owns;
+// it adds no gate and changes no evidence requirement.
+func renderConvergence(builder *strings.Builder, convergence *ConvergenceRecord) {
+	builder.WriteString("## Convergence notice\n\n")
+	fmt.Fprintf(builder, "The preceding review repeated finding identity(ies) `%s` in %d consecutive reviews of `%s`, and the state's declared convergence policy routed the walk to `%s`. This notice is context for this phase's decision; it changes no gate, handoff or evidence requirement.\n\n",
+		strings.Join(convergence.Findings, "`, `"), convergence.After, convergence.Evidence, convergence.Route)
 }
 
 // renderBrief states the predecessor's brief for this phase.
