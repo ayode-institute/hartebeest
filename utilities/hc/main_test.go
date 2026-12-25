@@ -503,6 +503,11 @@ func TestRepositoryDeclaresLaunchablePukuMCP(t *testing.T) {
 		if !found {
 			t.Errorf("agent %q is not permitted to use puku", agent)
 		}
+		permissions := cfg.MCPPermissionsFor(agent)
+		if len(permissions) != 1 || permissions[0].Server != "puku" ||
+			len(permissions[0].AllowedTools) != 1 || permissions[0].AllowedTools[0] != "*" {
+			t.Errorf("agent %q puku allowlist = %+v, want wildcard", agent, permissions)
+		}
 	}
 	for _, agent := range []string{"merger", "route-planner"} {
 		if permitted := cfg.MCPPermittedFor(agent); len(permitted) != 0 {

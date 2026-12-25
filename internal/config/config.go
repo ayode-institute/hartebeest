@@ -428,20 +428,61 @@ type MCPServer struct {
 	Ready string   `json:"ready,omitempty"`
 }
 
+// MCPPermission is one MCP server an agent may declare on a step, together
+// with the tools the agent may call on it. AllowedTools is either exactly
+// ["*"] or a non-empty list of unique exact tool names.
+type MCPPermission struct {
+	Server       string   `json:"server"`
+	AllowedTools []string `json:"allowedTools"`
+}
+
 // MCP is the configuration's known servers and the subset each agent may
 // declare on a step. The three levels are nested by construction: a step's
 // declaration must sit inside its agent's subset, which must sit inside this
-// known set. A name absent here cannot be launched at all.
+// known set. A name absent here cannot be launched at all. Permissions keeps
+// the full per-role allowlist, while Permitted is the server-name subset
+// derived from it for route validation.
 type MCP struct {
-	Servers   map[string]MCPServer
-	Permitted map[string][]string
+	Servers     map[string]MCPServer
+	Permitted   map[string][]string
+	Permissions map[string][]MCPPermission
 }
 
 // MCPServers is the known server set, keyed by name.
 func (c *Config) MCPServers() map[string]MCPServer { return c.mcp.Servers }
 
-// MCPPermitted is each agent's permitted subset.
+// MCPPermitted is each agent's permitted server subset, derived from its mcp
+// entries for route validation.
 func (c *Config) MCPPermitted() map[string][]string { return c.mcp.Permitted }
+
+// MCPPermissions is each agent's declared MCP permissions in document order.
+func (c *Config) MCPPermissions() map[string][]MCPPermission {
+	permissions := make(map[string][]MCPPermission, len(c.mcp.Permissions))
+	for agent, entries := range c.mcp.Permissions {
+		permissions[agent] = cloneMCPPermissions(entries)
+	}
+	return permissions
+}
+
+// MCPPermissionsFor is one agent's declared MCP permissions, or nil.
+func (c *Config) MCPPermissionsFor(agent string) []MCPPermission {
+	entries, ok := c.mcp.Permissions[agent]
+	if !ok {
+		return nil
+	}
+	return cloneMCPPermissions(entries)
+}
+
+func cloneMCPPermissions(entries []MCPPermission) []MCPPermission {
+	cloned := make([]MCPPermission, len(entries))
+	for index, entry := range entries {
+		cloned[index] = MCPPermission{
+			Server:       entry.Server,
+			AllowedTools: append([]string(nil), entry.AllowedTools...),
+		}
+	}
+	return cloned
+}
 
 // LeasePermitted is each agent's permitted lease keys. A plan chooses WHEN a key
 // is held; the configuration limits WHAT an agent may require. A missing agent
@@ -453,9 +494,14 @@ func (c *Config) MCPPermittedFor(agent string) []string { return c.mcp.Permitted
 
 // parseMCP reads the known servers and each agent's permitted subset. A
 // declaration may only name a permitted server, so the subset has to be valid
-// before any route is accepted.
+// before any route is accepted. Each per-agent entry is an object naming one
+// server and its allowed tools; the legacy string form is refused.
 func parseMCP(raw json.RawMessage, agents map[string]json.RawMessage) (MCP, error) {
-	mcp := MCP{Servers: map[string]MCPServer{}, Permitted: map[string][]string{}}
+	mcp := MCP{
+		Servers:     map[string]MCPServer{},
+		Permitted:   map[string][]string{},
+		Permissions: map[string][]MCPPermission{},
+	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return mcp, nil
 	}
@@ -478,33 +524,139 @@ func parseMCP(raw json.RawMessage, agents map[string]json.RawMessage) (MCP, erro
 	}
 	mcp.Servers = block.Servers
 
-	for agent, body := range agents {
+	for _, agent := range sortedKeys(agents) {
+		body := agents[agent]
 		if len(bytes.TrimSpace(body)) == 0 {
 			continue
 		}
 		var entry struct {
-			MCP []string `json:"mcp,omitempty"`
+			MCP json.RawMessage `json:"mcp,omitempty"`
 		}
 		if err := json.Unmarshal(body, &entry); err != nil {
 			return mcp, refuse("agents.%s is not a valid document: %v", agent, err)
 		}
+		if len(bytes.TrimSpace(entry.MCP)) == 0 || bytes.Equal(bytes.TrimSpace(entry.MCP), []byte("null")) {
+			continue
+		}
+		var rawEntries []json.RawMessage
+		if err := json.Unmarshal(entry.MCP, &rawEntries); err != nil {
+			return mcp, refuse("agents.%s.mcp must be an array of objects with \"server\" and \"allowedTools\"", agent)
+		}
 		seen := map[string]bool{}
-		permitted := make([]string, 0, len(entry.MCP))
-		for _, name := range entry.MCP {
-			if seen[name] {
-				return mcp, refuse("agents.%s repeats mcp server %q", agent, name)
+		permitted := make([]string, 0, len(rawEntries))
+		permissions := make([]MCPPermission, 0, len(rawEntries))
+		for _, rawEntry := range rawEntries {
+			permission, err := parseMCPPermission(agent, rawEntry, block.Servers)
+			if err != nil {
+				return mcp, err
 			}
-			seen[name] = true
-			if _, ok := block.Servers[name]; !ok {
-				return mcp, refuse("agents.%s permits mcp server %q, which mcp.servers does not define", agent, name)
+			if seen[permission.Server] {
+				return mcp, refuse("agents.%s repeats mcp server %q", agent, permission.Server)
 			}
-			permitted = append(permitted, name)
+			seen[permission.Server] = true
+			permitted = append(permitted, permission.Server)
+			permissions = append(permissions, permission)
 		}
 		if len(permitted) > 0 {
 			mcp.Permitted[agent] = permitted
+			mcp.Permissions[agent] = permissions
 		}
 	}
 	return mcp, nil
+}
+
+// parseMCPPermission reads one per-role mcp entry. It has exactly the keys
+// "server" and "allowedTools": a legacy string entry is refused rather than
+// converted, so a cutover cannot leave a half-understood allowlist behind.
+func parseMCPPermission(agent string, raw json.RawMessage, servers map[string]MCPServer) (MCPPermission, error) {
+	var permission MCPPermission
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			return permission, refuse("agents.%s.mcp entry is a string; entries must be objects with \"server\" and \"allowedTools\"", agent)
+		}
+		return permission, refuse("agents.%s.mcp entry must be an object with \"server\" and \"allowedTools\"", agent)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return permission, refuse("agents.%s.mcp entry is not a valid object: %v", agent, err)
+	}
+	for key := range fields {
+		if key != "server" && key != "allowedTools" {
+			return permission, refuse("agents.%s.mcp entry declares unknown key %q; an entry has exactly \"server\" and \"allowedTools\"", agent, key)
+		}
+	}
+	serverRaw, hasServer := fields["server"]
+	toolsRaw, hasTools := fields["allowedTools"]
+	if !hasServer || !hasTools {
+		return permission, refuse("agents.%s.mcp entry must declare both \"server\" and \"allowedTools\"", agent)
+	}
+	if bytes.Equal(bytes.TrimSpace(serverRaw), []byte("null")) {
+		return permission, refuse("agents.%s.mcp entry server must be a non-empty server name", agent)
+	}
+	var server string
+	if err := json.Unmarshal(serverRaw, &server); err != nil || strings.TrimSpace(server) == "" {
+		return permission, refuse("agents.%s.mcp entry server must be a non-empty server name", agent)
+	}
+	if _, ok := servers[server]; !ok {
+		return permission, refuse("agents.%s permits mcp server %q, which mcp.servers does not define", agent, server)
+	}
+	tools, err := parseAllowedTools(agent, server, toolsRaw)
+	if err != nil {
+		return permission, err
+	}
+	permission.Server = server
+	permission.AllowedTools = tools
+	return permission, nil
+}
+
+// parseAllowedTools validates one server's tool allowlist. The wildcard is
+// all or nothing: exactly ["*"] permits every tool, while any other list names
+// one or more unique, non-empty exact tool names.
+func parseAllowedTools(agent, server string, raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '[' {
+		return nil, refuse("agents.%s.mcp server %q allowedTools must be either [\"*\"] or a non-empty array of unique tool names", agent, server)
+	}
+	var tools []string
+	if err := json.Unmarshal(trimmed, &tools); err != nil {
+		return nil, refuse("agents.%s.mcp server %q allowedTools must be an array of tool names: %v", agent, server, err)
+	}
+	if len(tools) == 0 {
+		return nil, refuse("agents.%s.mcp server %q allowedTools must not be empty; use [\"*\"] or name tools", agent, server)
+	}
+	hasWildcard := false
+	hasName := false
+	for _, tool := range tools {
+		if tool == "*" {
+			hasWildcard = true
+			continue
+		}
+		hasName = true
+	}
+	if hasWildcard {
+		if hasName {
+			return nil, refuse("agents.%s.mcp server %q allowedTools mixes the wildcard \"*\" with named tools; use exactly [\"*\"] or a list of tool names", agent, server)
+		}
+		if len(tools) > 1 {
+			return nil, refuse("agents.%s.mcp server %q allowedTools repeats the wildcard \"*\"; use exactly [\"*\"]", agent, server)
+		}
+		return []string{"*"}, nil
+	}
+	seen := map[string]bool{}
+	for _, tool := range tools {
+		if strings.TrimSpace(tool) == "" {
+			return nil, refuse("agents.%s.mcp server %q allowedTools declares an empty tool name", agent, server)
+		}
+		if tool != strings.TrimSpace(tool) {
+			return nil, refuse("agents.%s.mcp server %q allowedTools tool name %q has surrounding whitespace; tool names are exact", agent, server, tool)
+		}
+		if seen[tool] {
+			return nil, refuse("agents.%s.mcp server %q repeats allowedTools entry %q", agent, server, tool)
+		}
+		seen[tool] = true
+	}
+	return append([]string(nil), tools...), nil
 }
 
 // parseLeases reads each agent's permitted lease keys. A key is a free-form

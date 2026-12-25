@@ -120,7 +120,7 @@ func TestProjectionDropsAgentExitSchema(t *testing.T) {
 func TestProjectionDropsMCPFromBothLevels(t *testing.T) {
 	raw := []byte(`{
   "providers": {"example": {}},
-  "agents": {"implementer": {"selection": "preferred", "choices": [], "mcp": ["api-check"]}},
+  "agents": {"implementer": {"selection": "preferred", "choices": [], "mcp": [{"server": "api-check", "allowedTools": ["run_suite"]}]}},
   "mcp": {"servers": {"api-check": {"path": "tools/api-check", "build": ["go", "build", "."]}}}
 }`)
 	cfg := &Config{raw: raw}

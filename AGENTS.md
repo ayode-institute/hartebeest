@@ -75,7 +75,8 @@ docs/design.md. **Preparation is not a role hook:** special agents run no role
 hooks, while #115 ordinary role hooks are unchanged.
 
 `.agents/agents.json` declares the `puku` MCP server and permits it for `planner`,
-`plan-reviewer`, `implementer` and `reviewer`; a step may declare that permitted
+`plan-reviewer`, `implementer` and `reviewer` with an object-form `mcp` entry
+(`{"server": "puku", "allowedTools": ["*"]}`); a step may declare that permitted
 server. Preparation also reports stack-graph readiness or unavailability. This
 repository has no stack-graph provider, so puku provider status reports none.
 

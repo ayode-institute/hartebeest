@@ -97,6 +97,35 @@ document that was validated. Provider/model resolution is *not* re-implemented
 here: Blesbok's resolver remains the single authority, and Hartebeest delegates to
 it before a launch (`blesbok -config … -resolve-choice -role …`).
 
+The optional `mcp` node declares the servers a configuration knows and, on each
+agent, the servers that agent may declare on a step together with each server's
+tool allowlist:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "ops-console": {"path": "tools/ops-console", "build": ["go", "build", "."]}
+    }
+  },
+  "agents": {
+    "implementer": {
+      "mcp": [{"server": "ops-console", "allowedTools": ["build_stacks"]}]
+    }
+  }
+}
+```
+
+Per-agent `mcp` entries are objects with exactly `server` and `allowedTools`.
+`server` must exist in `mcp.servers` and may appear only once per agent.
+`allowedTools` is either exactly `["*"]` or a non-empty list of unique exact
+non-empty tool names; a mix of `"*"` with named tools is refused. Legacy string
+entries are refused rather than converted. The permitted server set used by R10
+route validation is derived from the `server` fields of these entries, so
+existing route validation continues to require only server names. The launch
+projection drops `mcp` at both levels because Blesbok's policy document declares
+neither node.
+
 ## 4. Instruction references — settled: reference, never inline
 
 ### What the tree actually is (measured)

@@ -129,7 +129,12 @@
         }
       ],
       "mcp": [
-        "puku"
+        {
+          "server": "puku",
+          "allowedTools": [
+            "*"
+          ]
+        }
       ]
     },
     "plan-reviewer": {
@@ -145,7 +150,12 @@
         }
       ],
       "mcp": [
-        "puku"
+        {
+          "server": "puku",
+          "allowedTools": [
+            "*"
+          ]
+        }
       ]
     },
     "implementer": {
@@ -161,7 +171,12 @@
         }
       ],
       "mcp": [
-        "puku"
+        {
+          "server": "puku",
+          "allowedTools": [
+            "*"
+          ]
+        }
       ]
     },
     "reviewer": {
@@ -177,7 +192,12 @@
         }
       ],
       "mcp": [
-        "puku"
+        {
+          "server": "puku",
+          "allowedTools": [
+            "*"
+          ]
+        }
       ]
     },
     "merger": {
