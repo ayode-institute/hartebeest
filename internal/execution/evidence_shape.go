@@ -9,6 +9,7 @@ package execution
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 )
 
@@ -33,12 +34,13 @@ func validateEvidenceShape(stepID string, contract map[string]map[string]string,
 		if err != nil {
 			return fmt.Errorf("%w: step %s evidence %q: %v", ErrExecution, stepID, name, err)
 		}
-		var document map[string]any
-		if err := json.Unmarshal(body, &document); err != nil {
+		document, err := decodeContractDocument(body)
+		if err != nil {
 			return fmt.Errorf("%w: step %s evidence %q must be a JSON object to carry a declared shape: %v", ErrExecution, stepID, name, err)
 		}
+		object := document.(map[string]any)
 		for field, kind := range fields {
-			value, ok := document[field]
+			value, ok := object[field]
 			if !ok {
 				return fmt.Errorf("%w: step %s evidence %q: field %q is required by the machine and absent", ErrExecution, stepID, name, field)
 			}
@@ -60,8 +62,20 @@ func hasJSONType(value any, kind string) bool {
 		_, ok := value.(string)
 		return ok
 	case "number":
-		_, ok := value.(float64)
-		return ok
+		switch value.(type) {
+		case json.Number, float64:
+			return true
+		}
+		return false
+	case "integer":
+		switch value := value.(type) {
+		case json.Number:
+			parsed, err := value.Float64()
+			return err == nil && parsed == math.Trunc(parsed)
+		case float64:
+			return value == math.Trunc(value)
+		}
+		return false
 	case "object":
 		_, ok := value.(map[string]any)
 		return ok
