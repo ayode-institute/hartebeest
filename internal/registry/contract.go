@@ -22,8 +22,9 @@ import "time"
 // contract rather than a conversation.
 
 // Publication cadence and the readiness allowance. A record older than three missed
-// publications has stopped being written, and a writer that has stopped writing is
-// dead rather than quiet: it runs on its own timer.
+// publications is stale: its verdict and counters are no longer fresh enough to act
+// on, and a reader falls back to other liveness evidence instead of declaring the
+// agent dead from a publication gap alone.
 const (
 	// LivenessEvery is how often an instance publishes @liveness.
 	LivenessEvery = 10 * time.Second
