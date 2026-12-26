@@ -221,6 +221,10 @@ func TestEvidenceShapeDeclarations(t *testing.T) {
 	if err := validateEvidenceShape("s", undeclared); err == nil {
 		t.Fatal("a shape for evidence outside the exit list was accepted")
 	}
+	integer := State{Exit: []string{"a.opened"}, Evidence: map[string]map[string]string{"a.opened": {"count": "integer"}}}
+	if err := validateEvidenceShape("s", integer); err != nil {
+		t.Fatalf("an integer evidence field was refused: %v", err)
+	}
 	unknownType := State{Exit: []string{"a.opened"}, Evidence: map[string]map[string]string{"a.opened": {"opened": "bool"}}}
 	if err := validateEvidenceShape("s", unknownType); err == nil {
 		t.Fatal("an unchecked type name was accepted")

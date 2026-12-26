@@ -54,7 +54,7 @@ type State struct {
 	Next   []Edge   `json:"next"`
 	Exit   []string `json:"exit"`
 	// Evidence declares the SHAPE of each exit artifact: evidence name -> field ->
-	// JSON type (boolean, string, number, object, array). The exit list says which
+	// JSON type (boolean, string, number, integer, object, array). The exit list says which
 	// artifacts must exist; this says what they must contain. Without it a step can
 	// answer with the right name and the wrong type and the failure only surfaces at
 	// routing, one state later and after the expensive work (#8426: `"opened":
@@ -268,7 +268,7 @@ func (m *Machine) validate() error {
 
 // evidenceTypes is closed: a declared field type must be one the validator can
 // check, so a typo in the machine refuses rather than silently skipping.
-var evidenceTypes = map[string]bool{"boolean": true, "string": true, "number": true, "object": true, "array": true}
+var evidenceTypes = map[string]bool{"boolean": true, "string": true, "number": true, "integer": true, "object": true, "array": true}
 
 func validateEvidenceShape(name string, state State) error {
 	declared := map[string]bool{}
@@ -284,7 +284,7 @@ func validateEvidenceShape(name string, state State) error {
 		}
 		for field, kind := range fields {
 			if !evidenceTypes[kind] {
-				return refuse("state %q evidence %q field %q declares type %q; allowed: array, boolean, number, object, string", name, evidence, field, kind)
+				return refuse("state %q evidence %q field %q declares type %q; allowed: array, boolean, integer, number, object, string", name, evidence, field, kind)
 			}
 		}
 	}

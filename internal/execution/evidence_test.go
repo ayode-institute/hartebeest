@@ -135,3 +135,36 @@ func TestAMalformedEvidenceFieldIsRefusedInTheStep(t *testing.T) {
 		t.Fatal("an absent required field was accepted")
 	}
 }
+
+// A machine may declare an integer field (#8751: deployment.phase.conflictCount).
+// The shape check decodes JSON with UseNumber, so an integer is recognised rather
+// than always reported as found float64.
+func TestAnIntegerEvidenceFieldIsValidatedAsAnInteger(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "deployment.phase.json")
+	contract := map[string]map[string]string{"deployment.phase": {"outcome": "string", "conflictCount": "integer"}}
+	records := []EvidenceRecord{{Name: "deployment.phase", Artifact: path}}
+	validate := func(body string) error {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return validateEvidenceShape("deploying-1", contract, records)
+	}
+	for _, body := range []string{
+		`{"outcome":"next-build","conflictCount":0}`,
+		`{"outcome":"next-build","conflictCount":2}`,
+	} {
+		if err := validate(body); err != nil {
+			t.Fatalf("%s was refused: %v", body, err)
+		}
+	}
+	for _, body := range []string{
+		`{"outcome":"next-build","conflictCount":0.5}`,
+		`{"outcome":"next-build","conflictCount":"0"}`,
+		`{"outcome":"next-build","conflictCount":true}`,
+	} {
+		if err := validate(body); err == nil {
+			t.Fatalf("%s was accepted as an integer", body)
+		}
+	}
+}
