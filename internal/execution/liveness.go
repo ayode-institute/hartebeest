@@ -163,11 +163,18 @@ func livenessDeclaration(leaf, stateDir, toolsPath, instance string) func(contex
 			row.SinceStart.ToolArgChars, row.SinceStart.EndedToolCalls, row.SinceStart.Turns)
 		idle := time.Duration(row.IdleMs) * time.Millisecond
 		lastProgress := row.LastProgressAt
-		// A record that has stopped being written is not a quiet instance: the
-		// writer runs on its own timer, so silence means the writer is gone.
-		if published, ok := parseTimestamp(row.TS); ok && time.Since(published) > livenessStale {
-			verdict = "dead"
-			evidence = fmt.Sprintf("%s; the record has not been published for %s", evidence, time.Since(published).Round(time.Second))
+		// A stale record means the writer is delayed, not that the agent is
+		// dead. Only a verdict of "dead" is the writer's own evidence of process
+		// death; otherwise the supervisor supplies the process fact and a live
+		// or silent supervisor leaves the decision to the reply/activity window.
+		if published, ok := parseTimestamp(row.TS); ok && time.Since(published) > livenessStale && verdict != "dead" {
+			if dead, why := supervisedDead(supervisionPath, instance); dead {
+				verdict = "dead"
+				evidence = fmt.Sprintf("%s; the record has not been published for %s; %s",
+					evidence, time.Since(published).Round(time.Second), why)
+			} else {
+				return reply.Declaration{}, false
+			}
 		}
 		// A tool call that was handed to its tool and has not ended keeps the
 		// instance working: the stream is silent because the tool is running, and

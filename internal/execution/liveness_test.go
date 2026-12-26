@@ -49,19 +49,49 @@ func TestLivenessDeclarationReadsTheNewestRow(t *testing.T) {
 	}
 }
 
-// A record that stopped being published means the writer is gone, not that the
-// agent is quiet: the writer runs on its own timer.
-func TestLivenessDeclarationCallsAStaleRecordDead(t *testing.T) {
+// A stale record means the writer is delayed, not that the agent is dead. With
+// no supervisor evidence of death the reader produces no declaration and lets
+// the reply/activity window decide; the supervisor can still establish death.
+func TestLivenessDeclarationTreatsAStaleRecordAsFallback(t *testing.T) {
 	leaf := t.TempDir()
 	old := time.Now().Add(-5 * livenessStale).UTC().Format(time.RFC3339Nano)
 	writeCollection(t, leaf, "@liveness",
 		`{"v":1,"ts":"`+old+`","state":"thinking","verdict":"working","instance":"instance-fixture","idleMs":100}`)
+	if declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background()); ok {
+		t.Fatalf("a stale record with no supervisor evidence produced %+v", declaration)
+	}
+
+	// A live supervisor does not turn the stale row into a dead declaration.
+	writeCollection(t, leaf, "@supervision",
+		`{"v":1,"ts":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","alive":true,"instance":"instance-fixture"}`)
+	if declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background()); ok {
+		t.Fatalf("a stale record with a live supervisor produced %+v", declaration)
+	}
+
+	// The supervisor's proof still wins over the stale row.
+	writeCollection(t, leaf, "@supervision",
+		`{"v":1,"ts":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","alive":false,"instance":"instance-fixture"}`)
 	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
 	if !ok || declaration.Verdict != "dead" {
-		t.Fatalf("a stale record read as %+v", declaration)
+		t.Fatalf("a stale record with a dead supervisor read as %+v %v", declaration, ok)
 	}
-	if !strings.Contains(declaration.Evidence, "has not been published") {
-		t.Fatalf("the refusal does not say why: %q", declaration.Evidence)
+	for _, want := range []string{"has not been published", "supervisor"} {
+		if !strings.Contains(declaration.Evidence, want) {
+			t.Fatalf("the refusal does not say %q: %q", want, declaration.Evidence)
+		}
+	}
+}
+
+// The writer's own dead verdict is evidence of process death even when the row
+// is old, and it remains authoritative with no supervisor record.
+func TestLivenessDeclarationKeepsAStaleDeadVerdict(t *testing.T) {
+	leaf := t.TempDir()
+	old := time.Now().Add(-5 * livenessStale).UTC().Format(time.RFC3339Nano)
+	writeCollection(t, leaf, "@liveness",
+		`{"v":1,"ts":"`+old+`","state":"idle","verdict":"dead","instance":"instance-fixture","idleMs":100}`)
+	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
+	if !ok || declaration.Verdict != "dead" {
+		t.Fatalf("a stale dead verdict read as %+v %v", declaration, ok)
 	}
 }
 
