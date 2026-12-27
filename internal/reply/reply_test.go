@@ -381,3 +381,65 @@ func TestNextAssistantWaitsForTheTurnAfterTheRefusal(t *testing.T) {
 		t.Fatalf("next answer = %+v", second)
 	}
 }
+
+// A deliberate pause holds a live session indefinitely. The snapshot stays flat
+// across the idle window while the agent is paused, so a reader that counted
+// that window would abandon the step before resume.
+func TestLastAssistantWaitsThroughAPausedDeclarationPastTheIdleWindow(t *testing.T) {
+	const idle = 80 * time.Millisecond
+	started := time.Now()
+	handler := server(t, func(int) string {
+		if time.Since(started) > 4*idle {
+			return `{"data":[{"id":"msg_done","type":"assistant","finish":"stop","text":"{\"version\":1}"}]}`
+		}
+		return `{"data":[{"id":"msg_pause","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture",
+		IdleTimeout: idle, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			if time.Since(started) < 3*idle {
+				return Declaration{Verdict: "paused", Idle: 0}, true
+			}
+			return Declaration{Verdict: "working", Idle: time.Second}, true
+		},
+	}
+	text, err := reader.LastAssistant(context.Background())
+	if err != nil || string(text) != `{"version":1}` {
+		t.Fatalf("paused wait: %q %v", text, err)
+	}
+	if elapsed := time.Since(started); elapsed < 3*idle {
+		t.Fatalf("returned after %s, before the pause elapsed", elapsed)
+	}
+}
+
+// The hard cap bounds active work, not a deliberate pause: a plan paused for
+// longer than its cap must still be alive when it resumes.
+func TestLastAssistantExcludesPausedTimeFromTheHardCap(t *testing.T) {
+	const idle = 10 * time.Second
+	const cap = 150 * time.Millisecond
+	started := time.Now()
+	handler := server(t, func(int) string {
+		if time.Since(started) > 350*time.Millisecond {
+			return `{"data":[{"id":"msg_done","type":"assistant","finish":"stop","text":"{\"version\":1}"}]}`
+		}
+		return `{"data":[{"id":"msg_pause","type":"assistant","finish":"tool-calls","text":"working"}]}`
+	})
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture",
+		IdleTimeout: idle, MaxDuration: cap, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			if time.Since(started) < 300*time.Millisecond {
+				return Declaration{Verdict: "paused"}, true
+			}
+			return Declaration{Verdict: "working"}, true
+		},
+	}
+	text, err := reader.LastAssistant(context.Background())
+	if err != nil || string(text) != `{"version":1}` {
+		t.Fatalf("paused hard-cap wait: %q %v", text, err)
+	}
+	if elapsed := time.Since(started); elapsed <= cap {
+		t.Fatalf("returned after %s, too soon to prove the pause exceeded the cap", elapsed)
+	}
+}

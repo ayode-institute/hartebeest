@@ -414,3 +414,55 @@ func TestUsageAdvertisesTheCurrentDependencyAndDecisionFlags(t *testing.T) {
 		t.Fatal("usage does not advertise the decision file")
 	}
 }
+
+// The live pause/resume control rides the ready-file path, while the existing
+// route resume remains selected by its --run/--accept invocation.
+func TestPauseAndResumeControlALiveStepByReadyFile(t *testing.T) {
+	runDir := t.TempDir()
+	stepDir := filepath.Join(runDir, "steps", "planned-1")
+	if err := os.MkdirAll(stepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stepDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(stepDir, "ready.json")
+	body, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_control", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\ncase \"$1\" in\n  pause) printf '{\"paused\":true}\\n' ;;\n  resume) printf '{\"paused\":false}\\n' ;;\n  *) exit 9 ;;\nesac\n"
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"pause", "resume"} {
+		var stdout, stderr strings.Builder
+		if err := run([]string{action, "--ready-file", readyPath, "--klipspringer", binary}, &stdout, &stderr); err != nil {
+			t.Fatalf("%s: %v (%s)", action, err, stderr.String())
+		}
+		wantPaused := action == "pause"
+		want := fmt.Sprintf("%s planned-1 ses_control paused=%t\n", action, wantPaused)
+		if stdout.String() != want {
+			t.Fatalf("%s stdout = %q, want %q", action, stdout.String(), want)
+		}
+		args, err := os.ReadFile(argsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(strings.Fields(string(args)), " "); got != action+" --ready-file "+readyPath {
+			t.Fatalf("%s called klipspringer as %q", action, got)
+		}
+	}
+}
+
+func TestResumeWithoutAReadyFileStillSelectsTheRouteResume(t *testing.T) {
+	var stdout, stderr strings.Builder
+	err := run([]string{"resume", "--run", t.TempDir()}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "--accept evidence is required") {
+		t.Fatalf("route resume dispatch = %v", err)
+	}
+}

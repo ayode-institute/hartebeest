@@ -80,6 +80,10 @@ func (s *nudgeSession) handler() http.Handler {
 }
 
 func startNudge(t *testing.T, session *nudgeSession, interval time.Duration, turns, limit int, spacing time.Duration) (string, func(), *Journal) {
+	return startNudgeWithPause(t, session, interval, turns, limit, spacing, nil)
+}
+
+func startNudgeWithPause(t *testing.T, session *nudgeSession, interval time.Duration, turns, limit int, spacing time.Duration, paused func() bool) (string, func(), *Journal) {
 	t.Helper()
 	previousInterval, previousTurns, previousLimit, previousSpacing := nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing
 	nudgeInterval, nudgeTurns, nudgeLimit, nudgeSpacing = interval, turns, limit, spacing
@@ -98,7 +102,7 @@ func startNudge(t *testing.T, session *nudgeSession, interval time.Duration, tur
 	stop := watchNudge(context.Background(), journal, path, Entry{
 		RunID: "run-nudge", StepID: "planned-1", State: "planned", Agent: "agent-planning",
 		InstanceRunDir: runDir,
-	}, sessionClient{URL: server.URL, SessionID: "ses_1", Password: "pw"})
+	}, sessionClient{URL: server.URL, SessionID: "ses_1", Password: "pw"}, paused)
 	return path, stop, journal
 }
 
@@ -284,5 +288,27 @@ func TestNudgeRespectsTheSpacingBetweenNudges(t *testing.T) {
 	waitForSamples(t, session, session.reads.Load()+6)
 	if steers := countSteers(journal); steers != 1 {
 		t.Fatalf("nudges issued: %d, want 1 inside the spacing window", steers)
+	}
+}
+
+// A paused step is not failing to checkpoint, so the watcher must not steer it
+// while the pause holds; once resumed, an ordinary over-budget step is nudged.
+func TestNudgeStaysSilentWhilePaused(t *testing.T) {
+	var paused atomic.Bool
+	paused.Store(true)
+	session := &nudgeSession{counts: []int{0, 3, 3, 3, 3}}
+	_, stop, journal := startNudgeWithPause(t, session, 10*time.Millisecond, 3, 3, 0, paused.Load)
+	defer stop()
+	waitForSamples(t, session, 1)
+	time.Sleep(60 * time.Millisecond)
+	if steers := countSteers(journal); steers != 0 {
+		t.Fatalf("a paused step was nudged %d times", steers)
+	}
+	if delivered := session.steersCopy(); len(delivered) != 0 {
+		t.Fatalf("a paused step received steers: %v", delivered)
+	}
+	paused.Store(false)
+	if steers := waitForNudge(t, journal, 1); len(steers) != 1 {
+		t.Fatalf("a resumed step was not nudged: %v", steers)
 	}
 }

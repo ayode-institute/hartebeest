@@ -74,9 +74,11 @@ type HTTP struct {
 }
 
 // Declaration is one instance's own statement about whether it is producing
-// anything. Verdict is `working`, `stalled` or `dead`; the rest is the evidence a
-// refusal cites, so the next investigation begins from a sentence rather than from
-// payload forensics.
+// anything. Verdict is `working`, `paused`, `stalled` or `dead`; the rest is the
+// evidence a refusal cites, so the next investigation begins from a sentence
+// rather than from payload forensics. A paused instance is alive and deliberately
+// held at a boundary: its wait is not cut by idle or wall-time budgets, and a
+// dead process still reports dead.
 type Declaration struct {
 	Verdict        string
 	Idle           time.Duration
@@ -238,6 +240,8 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 	started := time.Now()
 	lastProgress := started
 	signature := ""
+	var pausedSince time.Time
+	var pausedTotal time.Duration
 	var lastErr error
 	for {
 		text, id, done, progress, err := r.read(ctx, client)
@@ -251,6 +255,7 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 				lastProgress = at
 			}
 		}
+		paused := false
 		if r.Declaration != nil {
 			if declaration, exists := r.Declaration(ctx); exists {
 				switch declaration.Verdict {
@@ -258,10 +263,29 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 					// The instance says it is producing. The snapshot's blind spot is
 					// not evidence about it, so the window measures from now.
 					lastProgress = now
+				case "paused":
+					// A deliberate pause is alive and held at a boundary. Neither the
+					// idle window nor the wall-time cap may advance while it lasts.
+					paused = true
 				case "stalled", "dead":
 					return Answer{}, fmt.Errorf("%w: %s", ErrReply, declaration.describe())
 				}
 			}
+		}
+		if paused {
+			if pausedSince.IsZero() {
+				pausedSince = now
+			}
+		} else if !pausedSince.IsZero() {
+			// Resuming restores the pre-pause idle baseline: the pause is
+			// excluded from elapsed time rather than treated as progress.
+			pausedFor := now.Sub(pausedSince)
+			pausedTotal += pausedFor
+			lastProgress = lastProgress.Add(pausedFor)
+			if lastProgress.After(now) {
+				lastProgress = now
+			}
+			pausedSince = time.Time{}
 		}
 		if done && (since == "" || id != since) {
 			return Answer{Text: text, ID: id}, nil
@@ -273,10 +297,14 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 				return Answer{}, err
 			}
 		}
-		if r.MaxDuration > 0 && now.Sub(started) > r.MaxDuration {
+		active := now.Sub(started) - pausedTotal
+		if !pausedSince.IsZero() {
+			active -= now.Sub(pausedSince)
+		}
+		if r.MaxDuration > 0 && active > r.MaxDuration && pausedSince.IsZero() {
 			return Answer{}, fmt.Errorf("%w: no completed assistant turn within the %s hard cap", ErrReply, r.MaxDuration)
 		}
-		if now.Sub(lastProgress) > idle {
+		if pausedSince.IsZero() && now.Sub(lastProgress) > idle {
 			if lastErr != nil {
 				return Answer{}, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
 			}

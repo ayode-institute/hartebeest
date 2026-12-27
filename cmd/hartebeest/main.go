@@ -96,6 +96,11 @@ usage:
                    [--ready-file PATH]      (recover the run from a step ready file)
                    [--interrupt]           interrupt the current turn and deliver immediately
                    [--klipspringer PATH]
+  hartebeest pause --ready-file PATH       hold the live instance at its next response/tool boundary
+                   [--run DIR]              (or select the live step in a run)
+                   [--klipspringer PATH]
+  hartebeest resume --ready-file PATH      release a paused live instance
+                   [--klipspringer PATH]
   hartebeest stop --ready-file PATH         stop the Klipspringer a step ready file names
                    [--force] [--timeout D]  (SIGKILL after the wait; default 30s)
   hartebeest forgive --run DIR --step ID   stop charging a state for a stop the harness caused
@@ -156,6 +161,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "run":
 		return runCommand(args[1:], stdout, stderr, false)
 	case "resume":
+		// `resume --run DIR --accept evidence` continues a stopped route;
+		// `resume --ready-file PATH` releases a paused live instance.
+		if hasReadyFileFlag(args[1:]) {
+			return controlCommand(args[1:], stdout, stderr, false)
+		}
 		return runCommand(args[1:], stdout, stderr, true)
 	case "env":
 		return envCommand(args[1:], stdout, stderr)
@@ -165,6 +175,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return archiveCommand(args[1:], stdout, stderr)
 	case "steer":
 		return steerCommand(args[1:], stdout, stderr)
+	case "pause":
+		return controlCommand(args[1:], stdout, stderr, true)
 	case "stop":
 		return stopCommand(args[1:], stdout, stderr)
 	case "forgive":
@@ -246,6 +258,82 @@ func steerCommand(args []string, stdout, stderr io.Writer) error {
 		recorded = "unrecorded"
 	}
 	fmt.Fprintf(stdout, "steer %s %s %s interrupted=%t recorded=%s\n", result.StepID, result.SessionID, result.InboxID, result.Interrupted, recorded)
+	return nil
+}
+
+// hasReadyFileFlag distinguishes the live pause/resume control from the route
+// resume command that already owns `resume --run DIR`.
+func hasReadyFileFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--ready-file" || strings.HasPrefix(arg, "--ready-file=") {
+			return true
+		}
+	}
+	return false
+}
+
+// controlCommand holds or releases a live step instance through Klipspringer's
+// ready-file control. It mirrors steer's --run/--ready-file targeting: a plan's
+// ready file sits at the run root and a route step's under steps/.
+func controlCommand(args []string, stdout, stderr io.Writer, paused bool) error {
+	action := "resume"
+	if paused {
+		action = "pause"
+	}
+	set := flag.NewFlagSet(action, flag.ContinueOnError)
+	set.SetOutput(stderr)
+	set.Usage = func() { fmt.Fprint(stderr, usage) }
+	runDir := set.String("run", "", "the run whose live instance is controlled")
+	readyFile := set.String("ready-file", "", "the step ready file to control; the run is recovered from it")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary")
+	if err := set.Parse(args); err != nil {
+		return errUsage
+	}
+	if set.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
+	}
+	if (strings.TrimSpace(*runDir) == "") == (strings.TrimSpace(*readyFile) == "") {
+		return fmt.Errorf("%w: %s takes exactly one of --run or --ready-file", errUsage, action)
+	}
+	provided := map[string]bool{}
+	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+	policy, policyErr := runtimePolicy()
+	if policyErr != nil {
+		return policyErr
+	}
+	options := execution.ControlOptions{
+		RunDir:       *runDir,
+		Klipspringer: resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries),
+	}
+	viaReadyFile := strings.TrimSpace(*readyFile) != ""
+	if viaReadyFile {
+		if !filepath.IsAbs(*readyFile) || filepath.Clean(*readyFile) != *readyFile {
+			return fmt.Errorf("%w: --ready-file must be a clean absolute path", errUsage)
+		}
+		derived, err := runDirForReadyFile(*readyFile)
+		if err != nil {
+			return err
+		}
+		options.RunDir = derived
+		options.ReadyFile = *readyFile
+		options.StepID = stepForReadyFile(*readyFile)
+	}
+	var result *execution.ControlResult
+	var err error
+	switch {
+	case paused && viaReadyFile:
+		result, err = execution.PauseReadyFile(context.Background(), options)
+	case paused:
+		result, err = execution.Pause(context.Background(), options)
+	case viaReadyFile:
+		result, err = execution.ResumeReadyFile(context.Background(), options)
+	default:
+		result, err = execution.Resume(context.Background(), options)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s %s %s paused=%t\n", action, result.StepID, result.SessionID, result.Paused)
 	return nil
 }
 

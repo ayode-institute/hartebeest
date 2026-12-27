@@ -40,6 +40,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/request"
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/run"
+	"github.com/ayode-institute/hartebeest/internal/stepwatch"
 	"github.com/ayode-institute/hartebeest/internal/storage"
 )
 
@@ -468,7 +469,16 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 
 	source := options.Reply
 	if source == nil {
-		source = &reply.HTTP{URL: session.URL, SessionID: session.SessionID, Password: password, IdleTimeout: options.IdleTimeout, MaxDuration: options.MaxDuration}
+		stateDir, logDir := "", ""
+		if paths != nil {
+			stateDir, logDir = paths.StateDir, paths.LogDir
+		}
+		source = &reply.HTTP{
+			URL: session.URL, SessionID: session.SessionID, Password: password,
+			IdleTimeout: options.IdleTimeout, MaxDuration: options.MaxDuration,
+			Activity:    stepwatch.Activity(session.Ready.Gateway.TraceDir),
+			Declaration: stepwatch.Declaration(options.RegistryLeaf, stateDir, stepwatch.ToolTelemetryPath(logDir), filepath.Base(session.Ready.RunDir)),
+		}
 	}
 	reply, err := source.LastAssistant(ctx)
 	if err != nil {

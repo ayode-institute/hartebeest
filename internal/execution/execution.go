@@ -1187,26 +1187,34 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// delivered to a live step — are folded into the journal on the run's own
 		// clock, so the journal stays the single record of what the agent was told.
 		stopSteers := watchSteers(ctx, journal, filepath.Join(runDir, "journal.jsonl"), runDir)
+		// The worker's row identity is the Klipspringer run name. A supervisor
+		// observer may be publishing to the same leaf at the same time, so the
+		// declaration must select this instance rather than the newest row.
+		instance := filepath.Base(session.Ready.RunDir)
+		declaration := livenessDeclaration(leaf, planning.StateDir, toolTelemetryPath(planning.LogDir), instance)
+		pausedNow := func() bool {
+			if declaration == nil {
+				return false
+			}
+			current, ok := declaration(ctx)
+			return ok && current.Verdict == "paused"
+		}
 		stopNudge := func() {}
 		if !options.DisableNudge {
 			stopNudge = watchNudge(ctx, journal, filepath.Join(runDir, "journal.jsonl"), Entry{
 				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 				InstanceRunDir: instanceDir,
-			}, sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password})
+			}, sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password}, pausedNow)
 		}
 		maxDuration := options.MaxDuration
 		if maxDuration == 0 && planning.MaxDurationSeconds > 0 {
 			maxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
 		}
-		// The worker's row identity is the Klipspringer run name. A supervisor
-		// observer may be publishing to the same leaf at the same time, so the
-		// declaration must select this instance rather than the newest row.
-		instance := filepath.Base(session.Ready.RunDir)
 		source := &reply.HTTP{
 			URL: session.URL, SessionID: session.SessionID, Password: password,
 			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
 			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
-			Declaration: livenessDeclaration(leaf, planning.StateDir, toolTelemetryPath(planning.LogDir), instance),
+			Declaration: declaration,
 		}
 		answer, replyErr := source.LastAssistantAnswer(ctx)
 		raw := answer.Text
