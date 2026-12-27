@@ -466,3 +466,51 @@ func TestResumeWithoutAReadyFileStillSelectsTheRouteResume(t *testing.T) {
 		t.Fatalf("route resume dispatch = %v", err)
 	}
 }
+
+func TestStatusReadyFilePrintsJSON(t *testing.T) {
+	runDir := t.TempDir()
+	stepDir := filepath.Join(runDir, "steps", "planned-1")
+	if err := os.MkdirAll(stepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stepDir, "launch.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(stepDir, "ready.json")
+	body, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_status", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	response, _ := json.Marshal(map[string]any{
+		"readyFile": readyPath, "pid": os.Getpid(), "sessionID": "ses_status",
+		"alive": true, "paused": true, "agent": map[string]any{"state": "paused", "verdict": "paused"},
+	})
+	binary := filepath.Join(t.TempDir(), "klipspringer")
+	script := "#!/bin/sh\ncat <<'EOF'\n" + string(response) + "\nEOF\n"
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	if err := run([]string{"status", "--ready-file", readyPath, "--json", "--klipspringer", binary}, &stdout, &stderr); err != nil {
+		t.Fatalf("status: %v (%s)", err, stderr.String())
+	}
+	var report execution.InstanceStatusReport
+	if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
+		t.Fatalf("status json: %v (%s)", err, stdout.String())
+	}
+	if report.StepID != "planned-1" || report.RunDir != runDir || report.Klipspringer == nil || !report.Klipspringer.Paused {
+		t.Fatalf("report = %+v", report)
+	}
+}
+
+func TestStatusRequiresExactlyOneTarget(t *testing.T) {
+	var stdout, stderr strings.Builder
+	if err := run([]string{"status"}, &stdout, &stderr); err == nil {
+		t.Fatal("status accepted no target")
+	}
+	if err := run([]string{"status", "--run", "/run", "--ready-file", "/ready.json"}, &stdout, &stderr); err == nil {
+		t.Fatal("status accepted both targets")
+	}
+}

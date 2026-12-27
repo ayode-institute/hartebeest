@@ -183,19 +183,19 @@ func freezeReport(path, runDir string) (string, error) {
 	return target, nil
 }
 
-// Report is the read-only view `status` prints.
+// Report is the read-only view `status` prints and serializes as JSON.
 type Report struct {
-	RunID    string
-	Route    *route.Route
-	Entries  []Entry
-	IssueDir string
+	RunID    string       `json:"runId"`
+	Route    *route.Route `json:"route,omitempty"`
+	Entries  []Entry      `json:"entries,omitempty"`
+	IssueDir string       `json:"issueDir,omitempty"`
 	// State is the last @state row: the current route state/result. It is nil
 	// when the run has not selected an issue or has no row yet.
-	State *StateRow
+	State *StateRow `json:"state,omitempty"`
 	// Lease is the writer's local lease snapshot, when one was recorded. A nil
 	// value with LeaseError empty means the writer recorded nothing.
-	Lease      *LeaseRecord
-	LeaseError string
+	Lease      *LeaseRecord `json:"lease,omitempty"`
+	LeaseError string       `json:"leaseError,omitempty"`
 }
 
 type planningRecord struct {

@@ -76,7 +76,8 @@ bin/hartebeest plan --config examples/agents.json --machine examples/machine.jso
   [--tracker-locator group/project!42] \
   --prompt "Resolve issue #42 from repo"
 bin/hartebeest run --route <run>/route.accepted.json --accept evidence --storage-root ~/eland
-bin/hartebeest status --run <run> --storage-root ~/eland
+bin/hartebeest status --run <run> --storage-root ~/eland [--json]
+bin/hartebeest status --ready-file <step>/ready.json [--json] [--klipspringer PATH]
 bin/hartebeest resume --run <run> --accept evidence --storage-root ~/eland
 bin/hartebeest archive --run <run> [--stop]
 bin/hartebeest env --run <run> --step <step>
@@ -105,6 +106,15 @@ call Klipspringer's `pause`/`resume --ready-file` control, which posts the
 launcher-authenticated Blesbok liveness control and publishes or clears the
 boundary gate. The resume control is selected by `--ready-file`; the existing
 `hartebeest resume --run <run> --accept evidence` continues a stopped route.
+
+`status --run <run> --json` prints the run report as JSON (`runId`, `route`,
+`entries`, `state`, `lease`, `leaseError`). `status --ready-file PATH --json`
+prints a read-only report for one live planning or route-step instance: the
+route journal position (`state`, `agent`, `outcome`, `reason`) plus the
+Klipspringer status of its processes, pause gate and Blesbok agent liveness
+snapshot (`klipspringer`, or `klipspringerError` when that status command
+fails). This is the status path Eland collects through Hartebeest; it reaches
+Klipspringer only through Klipspringer's CLI.
 
 `hartebeest help` lists the command surface. `bin/hc` (`utilities/hc`) is the
 repository's own instruction compiler: `make hc` builds it,
