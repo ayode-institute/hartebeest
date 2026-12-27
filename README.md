@@ -511,7 +511,8 @@ there with its outcome.
 | `v`, `ts`, `issue`, `run`, `step`, `instance` | row version, writing instant, and the route and visit the row describes |
 | `state` | `none`, `lease-pending`, or `held` |
 | `leaseId`, `keys`, `acquiredAt`, `expiresAt` | present when `held`; `expiresAt` moves with each renewal |
-| `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `attempt`, `since` and `deadline` |
+| `choices` | the durable `(choice, option, span, leases)` bindings selected for open or previously bound choice spans |
+| `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `candidates` (each complete option key set with its own blockers), `attempt`, `since` and `deadline` |
 
 The writer records `none` from the first step onward, so a reader can
 distinguish "no lease held" from a missing record ("not recorded"). A route
@@ -522,6 +523,18 @@ suspended. The retry interval and pending deadline are launch parameters
 cancellation is a clean stop whose reason names the blocking key and holder. A
 write failure is logged and never fails the route; the reader then reports
 "not recorded" rather than a guessed value.
+
+A route may replace fixed keys on a span with a generic **N-way lease choice**:
+`leaseChoices` declares named sets of complete option key sets (N >= 1), and a
+`nodeLeases` span references one with `choice` (optionally `option` to restrict
+it, or `reuse` to share an earlier span's binding). Each distinct-consuming span
+binds a different option by default; the executor tries each eligible complete
+option key set atomically rather than flattening options, persists the chosen
+binding in the journal, the lease record and `state/lease-choices.json` before a
+step starts, and exposes the active open binding to the step as the JSON
+environment variable `KUDU_LEASE_CHOICES` (`choice set -> {option, leases}`).
+Bindings survive loop re-entry, resume and replay and are never re-rolled. The
+existing fixed `leases` span shape remains valid and unchanged.
 
 A lease span is a **region of the walk**, not a pair of one-shot flags. A
 `fromNode`..`throughNode` span opens on entry to `fromNode`, stays open while the
@@ -655,8 +668,8 @@ time from the evidence the state produced. The planner never takes a step itself
 
 The route rules are R1–R12 and R14 (R13 does not exist): shape and machine
 binding, admitted agents, prompt fidelity, size and state bounds, MCP servers
-(R10), lock keys (R11), a frozen `api-check` selection (R12) and lease spans
-(R14). For R8, the planner harness fills `prompt` from the exact operator prompt
+(R10), lock keys (R11), a frozen `api-check` selection (R12) and lease spans and
+N-way lease choices (R14). For R8, the planner harness fills `prompt` from the exact operator prompt
 bytes before validation; an externally supplied route validated with `--prompt`
 is still refused when its prompt does not match.
 

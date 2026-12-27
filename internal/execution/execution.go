@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ayode-institute/hartebeest/internal/announcement"
@@ -599,6 +600,8 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	leaseStep, leaseInstance := "", ""
 	leaseRecordStarted := false
 	schedule := newSpanSchedule(accepted)
+	var choicesMu sync.RWMutex
+	var choicesSnapshot []LeaseChoiceBinding
 	defer func() {
 		if holder == nil {
 			return
@@ -676,6 +679,16 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	for _, state := range position.visited {
 		schedule.advance(state)
 	}
+	// A resume restores every durable choice binding before any span is
+	// re-evaluated, so replay never re-rolls an option already selected. The
+	// journal is authoritative; the run-state file is the same binding written
+	// before the step started.
+	if !schedule.restoreBindingsFromEntries(accepted, journal.Entries()) {
+		if saved, saveErr := readLeaseChoicesState(planning); saveErr == nil && saved != nil {
+			schedule.restoreBindings(accepted, saved.Bindings)
+		}
+	}
+	choicesSnapshot = schedule.choiceBindings(accepted)
 	outcome.Steps = replayed
 	// A resume or a new run is the operator acting on the issue: the previous
 	// run's finished mark — succeeded or suspended — is the result being
@@ -834,22 +847,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				"KLIP_HARTEBEEST_TOKEN="+questionBroker.Token(),
 				"KLIP_QUESTION_TIMEOUT_MS=330000")
 		}
-		// In span mode the step's keys are whatever spans are open here, and the run
-		// holds ONE lease, taken when the first span opens. It cannot be widened once
-		// taken and a key a later span needs cannot be handed back, so the set is the
-		// spans this walk can still open and it is held to the end of the walk. Before
-		// the first span opens the run holds nothing at all — a merge lease held
-		// through triage is exclusivity a sibling route could be using.
-		// Legacy routes still declare per-step locks.
+		// In span mode the step's keys are whatever spans are open here; a choice
+		// span yields candidate complete option key sets rather than a flattened
+		// union of every option. The run holds ONE lease and acquires one complete
+		// candidate set atomically. Before the first span opens the run holds
+		// nothing at all. Legacy routes still declare per-step locks.
 		spanMode := len(accepted.NodeLeases) > 0
-		stepKeys := step.Locks
 		ensureKeys := step.Locks
 		purpose := "route segment " + current
+		var candidates []leaseCandidate
 		if spanMode {
 			schedule.advance(current)
-			stepKeys = accepted.NodeLeaseKeys(schedule.states)
-			ensureKeys = schedule.acquisition(stepKeys)
+			candidates = schedule.candidateLeases(accepted)
+			ensureKeys = candidateKeyUnion(candidates)
 			purpose = "route lease, first span open at " + current
+		} else if len(step.Locks) > 0 {
+			candidates = []leaseCandidate{{keys: append([]string(nil), step.Locks...)}}
 		}
 		leaseStep, leaseInstance = current, id
 		// The run writer owns the board's live link: the leaf is live from the
@@ -900,7 +913,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 			}
 		}
-		if len(ensureKeys) > 0 {
+		if len(candidates) > 0 {
 			if holder == nil {
 				client := options.LeaseClient
 				if client == nil {
@@ -920,7 +933,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				// the renewer as well as the run loop, so a renewal moves expiresAt
 				// without a reader computing it.
 				holderOptions = append(holderOptions, lease.WithObserver(func(snapshot lease.Snapshot) {
-					if recordErr := writeLeaseRecord(planning, heldLeaseRecord(snapshot, leaseStep, leaseInstance), now); recordErr != nil {
+					record := heldLeaseRecord(snapshot, leaseStep, leaseInstance)
+					choicesMu.RLock()
+					record.Choices = append([]LeaseChoiceBinding(nil), choicesSnapshot...)
+					choicesMu.RUnlock()
+					if recordErr := writeLeaseRecord(planning, record, now); recordErr != nil {
 						warnState("lease record: %v", recordErr)
 					}
 				}))
@@ -947,32 +964,73 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			var pendingSince time.Time
 			attempt := 0
 			leaseID := ""
+			var selected leaseCandidate
 			for {
-				acquired, leaseErr := ensure(ctx, ensureKeys, kudu.HolderInput{
-					Producer: "hartebeest",
-					Subject:  issueRef,
-					Run:      planning.RunID,
-					Instance: id,
-				}, purpose)
-				if leaseErr == nil {
-					leaseID = acquired
+				if spanMode {
+					if recomputed := schedule.candidateLeases(accepted); len(recomputed) > 0 {
+						candidates = recomputed
+					}
+				}
+				var pendingCandidates []LeasePendingCandidate
+				var acquiredID string
+				found := false
+				for _, candidate := range candidates {
+					if len(candidate.keys) == 0 {
+						continue
+					}
+					acquired, leaseErr := ensure(ctx, candidate.keys, kudu.HolderInput{
+						Producer: "hartebeest",
+						Subject:  issueRef,
+						Run:      planning.RunID,
+						Instance: id,
+					}, purpose)
+					if leaseErr == nil {
+						selected = candidate
+						acquiredID = acquired
+						found = true
+						break
+					}
+					var denied *kudu.DeniedError
+					if !errors.As(leaseErr, &denied) {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+					}
+					pendingCandidates = append(pendingCandidates, schedule.pendingCandidate(accepted, candidate, leaseBlockers(denied.Blockers)))
+				}
+				if found {
+					leaseID = acquiredID
+					if len(selected.bindings) > 0 {
+						schedule.applyBindings(selected.bindings)
+						list := schedule.choiceBindings(accepted)
+						choicesMu.Lock()
+						choicesSnapshot = list
+						choicesMu.Unlock()
+						if stateErr := writeLeaseChoicesState(planning, list, now); stateErr != nil {
+							warnState("lease choices state: %v", stateErr)
+						}
+						record := heldLeaseRecord(holder.Snapshot(), leaseStep, leaseInstance)
+						record.Choices = append([]LeaseChoiceBinding(nil), list...)
+						if recordErr := writeLeaseRecord(planning, record, now); recordErr != nil {
+							warnState("lease record: %v", recordErr)
+						}
+					}
 					break
 				}
-				var denied *kudu.DeniedError
-				if !errors.As(leaseErr, &denied) {
-					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+				if len(pendingCandidates) == 0 {
+					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+						infrastructure(fmt.Errorf("no lease candidate is available for %s", current)))
 				}
 				attempt++
 				if pendingSince.IsZero() {
 					pendingSince = now()
 				}
-				blockers := leaseBlockers(denied.Blockers)
+				blockers := flattenCandidateBlockers(pendingCandidates)
+				pendingKeys := candidateKeyUnion(candidates)
 				recordWorkflow(planning, current, id, WorkflowRecord{
 					State: current, StateKind: kind, Status: StatusSuspended,
 					Suspension: &Suspension{
 						Reason: ReasonLease, Since: pendingSince.UTC().Format(time.RFC3339Nano),
 						Lease: &LeaseSuspension{
-							Pending: append([]string(nil), ensureKeys...), RetryCount: attempt,
+							Pending: append([]string(nil), pendingKeys...), RetryCount: attempt,
 							HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
 						},
 					},
@@ -982,17 +1040,22 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					deadline = pendingSince.Add(pendingTimeout)
 				}
 				pending := &LeasePending{
-					Keys:     append([]string(nil), ensureKeys...),
+					Keys:     append([]string(nil), pendingKeys...),
 					Blockers: blockers,
 					Attempt:  attempt,
 					Since:    pendingSince.UTC().Format(time.RFC3339Nano),
 				}
+				if len(pendingCandidates) > 1 || (len(pendingCandidates) == 1 && len(pendingCandidates[0].Choices) > 0) {
+					pending.Candidates = pendingCandidates
+				}
 				if !deadline.IsZero() {
 					pending.Deadline = deadline.UTC().Format(time.RFC3339Nano)
 				}
-				if recordErr := writeLeaseRecord(planning, LeaseRecord{
-					State: LeaseStatePending, Step: current, Instance: id, Pending: pending,
-				}, now); recordErr != nil {
+				pendingRecord := LeaseRecord{State: LeaseStatePending, Step: current, Instance: id, Pending: pending}
+				choicesMu.RLock()
+				pendingRecord.Choices = append([]LeaseChoiceBinding(nil), choicesSnapshot...)
+				choicesMu.RUnlock()
+				if recordErr := writeLeaseRecord(planning, pendingRecord, now); recordErr != nil {
 					warnState("lease record: %v", recordErr)
 				}
 				if !deadline.IsZero() && !now().Before(deadline) {
@@ -1000,7 +1063,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 						warnState("lease record: %v", recordErr)
 					}
 					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
-						infrastructure(fmt.Errorf("lease pending deadline expired after %s: %s", pendingTimeout, leaseBlockerSummary(blockers))))
+						infrastructure(fmt.Errorf("lease pending deadline expired after %s: %s", pendingTimeout, leaseCandidatesSummary(pendingCandidates))))
 				}
 				timer := time.NewTimer(leaseRetryDelay(retryInterval, attempt))
 				select {
@@ -1010,20 +1073,30 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 						warnState("lease record: %v", recordErr)
 					}
 					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
-						infrastructure(fmt.Errorf("lease pending canceled: %s", leaseBlockerSummary(blockers))))
+						infrastructure(fmt.Errorf("lease pending canceled: %s", leaseCandidatesSummary(pendingCandidates))))
 				case <-timer.C:
 				}
 			}
 			stepEnv = append(stepEnv, "KUDU_LEASE_ID="+leaseID)
+			if spanMode {
+				if choices := schedule.activeLeaseChoices(accepted); len(choices) > 0 {
+					if encoded, encodeErr := json.Marshal(choices); encodeErr == nil {
+						stepEnv = append(stepEnv, "KUDU_LEASE_CHOICES="+string(encoded))
+					} else {
+						warnState("lease choices environment: %v", encodeErr)
+					}
+				}
+			}
 			recordWorkflow(planning, current, id, WorkflowRecord{
 				State: current, StateKind: kind, Status: StatusRunning,
 			}, now)
 			if spanMode {
-				schedule.held = ensureKeys
+				schedule.held = append([]string(nil), selected.keys...)
 			}
 			if entryErr := journal.Append(Entry{
 				RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 				InstanceRunDir: instanceDir, Outcome: "lease", Reason: leaseID,
+				LeaseChoices: schedule.choiceBindings(accepted),
 			}); entryErr != nil {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, entryErr)
 			}

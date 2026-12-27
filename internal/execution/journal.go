@@ -105,6 +105,10 @@ type Entry struct {
 	// directory. It is set only on outcome "progress", which is a checkpoint and
 	// never a completed step.
 	Artifacts []Artifact `json:"artifacts,omitempty"`
+	// LeaseChoices is the durable option binding for each bound lease-choice
+	// span, recorded on the lease row before the step starts. Replay restores
+	// these bindings and never re-rolls an already selected option.
+	LeaseChoices []LeaseChoiceBinding `json:"leaseChoices,omitempty"`
 	// Steer is set only on outcome "steer": one out-of-band instruction delivered
 	// to a live instance, with the inbox item that carried it.
 	Steer          *SteerRecord     `json:"steer,omitempty"`

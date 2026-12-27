@@ -111,7 +111,7 @@ func TestObserverSeesTheHoldAndItsRelease(t *testing.T) {
 	holder := New(client, WithTTL(time.Hour), WithObserver(func(snapshot Snapshot) {
 		snapshots = append(snapshots, snapshot)
 	}))
-	if _, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery"); err != nil {
+	if _, err := holder.Ensure(context.Background(), []string{"build:global", "resource:dev/api/alpha"}, holderInput, "delivery"); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
 	if len(snapshots) != 1 {
@@ -123,7 +123,7 @@ func TestObserverSeesTheHoldAndItsRelease(t *testing.T) {
 	if err := holder.Shrink(context.Background(), []string{"build:global"}); err != nil {
 		t.Fatalf("Shrink() error = %v", err)
 	}
-	if len(snapshots) != 2 || len(snapshots[1].Keys) != 1 || snapshots[1].Keys[0] != "stack:dev/api/blue" {
+	if len(snapshots) != 2 || len(snapshots[1].Keys) != 1 || snapshots[1].Keys[0] != "resource:dev/api/alpha" {
 		t.Fatalf("shrink snapshot = %+v", snapshots)
 	}
 	if err := holder.Release(context.Background()); err != nil {
@@ -140,14 +140,14 @@ func TestEnsureAcquiresOnceForTheSegment(t *testing.T) {
 	client := &fakeClient{}
 	holder := New(client, WithTTL(time.Hour))
 
-	id, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery")
+	id, err := holder.Ensure(context.Background(), []string{"build:global", "resource:dev/api/alpha"}, holderInput, "delivery")
 	if err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
 	if id != "lse_1" {
 		t.Fatalf("id = %q", id)
 	}
-	again, err := holder.Ensure(context.Background(), []string{"stack:dev/api/blue"}, holderInput, "delivery")
+	again, err := holder.Ensure(context.Background(), []string{"resource:dev/api/alpha"}, holderInput, "delivery")
 	if err != nil {
 		t.Fatalf("second Ensure() error = %v", err)
 	}
@@ -157,7 +157,7 @@ func TestEnsureAcquiresOnceForTheSegment(t *testing.T) {
 	if acquire, _, _, _ := client.counts(); acquire != 1 {
 		t.Fatalf("acquires = %d, want exactly one for the segment", acquire)
 	}
-	if got := holder.Keys(); len(got) != 2 || got[0] != "build:global" || got[1] != "stack:dev/api/blue" {
+	if got := holder.Keys(); len(got) != 2 || got[0] != "build:global" || got[1] != "resource:dev/api/alpha" {
 		t.Fatalf("keys = %v, want the first step's sorted set", got)
 	}
 }
@@ -171,7 +171,7 @@ func TestEnsureExpandsTheSegment(t *testing.T) {
 	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
-	id, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	id, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "resource:dev/api/beta"}, holderInput, "delivery")
 	if err != nil {
 		t.Fatalf("expanding Ensure() error = %v", err)
 	}
@@ -181,7 +181,7 @@ func TestEnsureExpandsTheSegment(t *testing.T) {
 	if got := client.expandCount(); got != 1 {
 		t.Fatalf("expands = %d, want 1", got)
 	}
-	if got := holder.Keys(); len(got) != 2 || got[0] != "build:global" || got[1] != "stack:dev/api/green" {
+	if got := holder.Keys(); len(got) != 2 || got[0] != "build:global" || got[1] != "resource:dev/api/beta" {
 		t.Fatalf("keys = %v, want the expanded set", got)
 	}
 	if acquire, _, _, _ := client.counts(); acquire != 1 {
@@ -258,13 +258,13 @@ func TestFailedRenewalIsALostHold(t *testing.T) {
 func TestShrinkDropsAKey(t *testing.T) {
 	client := &fakeClient{}
 	holder := New(client, WithTTL(time.Hour))
-	if _, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/blue"}, holderInput, "delivery"); err != nil {
+	if _, err := holder.Ensure(context.Background(), []string{"build:global", "resource:dev/api/alpha"}, holderInput, "delivery"); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
 	if err := holder.Shrink(context.Background(), []string{"build:global"}); err != nil {
 		t.Fatalf("Shrink() error = %v", err)
 	}
-	if got := holder.Keys(); len(got) != 1 || got[0] != "stack:dev/api/blue" {
+	if got := holder.Keys(); len(got) != 1 || got[0] != "resource:dev/api/alpha" {
 		t.Fatalf("keys after shrink = %v", got)
 	}
 	if _, _, _, shrink := client.counts(); shrink != 1 {
@@ -343,10 +343,10 @@ func TestEnsureExpansionDenialLeavesTheHoldIntact(t *testing.T) {
 		t.Fatalf("Ensure() error = %v", err)
 	}
 	client.expandErr = &kudu.DeniedError{Blockers: []kudu.Blocker{{
-		Resource: "stack:dev/api/green", LeaseID: "lse_other",
+		Resource: "resource:dev/api/beta", LeaseID: "lse_other",
 		ExpiresAt: time.Now().Add(time.Hour),
 	}}}
-	_, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	_, err := holder.EnsureExpanding(context.Background(), []string{"build:global", "resource:dev/api/beta"}, holderInput, "delivery")
 	if !errors.Is(err, kudu.ErrDenied) {
 		t.Fatalf("error = %v, want the denied expansion", err)
 	}
@@ -363,7 +363,7 @@ func TestEnsureRefusesLegacyWidening(t *testing.T) {
 	if _, err := holder.Ensure(context.Background(), []string{"build:global"}, holderInput, "delivery"); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
-	_, err := holder.Ensure(context.Background(), []string{"build:global", "stack:dev/api/green"}, holderInput, "delivery")
+	_, err := holder.Ensure(context.Background(), []string{"build:global", "resource:dev/api/beta"}, holderInput, "delivery")
 	if !errors.Is(err, ErrWidens) {
 		t.Fatalf("error = %v, want ErrWidens", err)
 	}

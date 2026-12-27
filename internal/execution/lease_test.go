@@ -128,7 +128,7 @@ func TestALockedStepRunsUnderALeaseAndGivesItBack(t *testing.T) {
 		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
 		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
 		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
-	}, map[string][]string{"implemented": {"build:global", "stack:development/api/blue"}})
+	}, map[string][]string{"implemented": {"build:global", "resource:zone/alpha"}})
 
 	client := &recordingLease{}
 	options := fixture.options(fixture.planning)
@@ -145,7 +145,7 @@ func TestALockedStepRunsUnderALeaseAndGivesItBack(t *testing.T) {
 	if len(acquires) != 1 {
 		t.Fatalf("acquires = %d, want exactly one for the segment", len(acquires))
 	}
-	if got := acquires[0].Resources; len(got) != 2 || got[0] != "build:global" || got[1] != "stack:development/api/blue" {
+	if got := acquires[0].Resources; len(got) != 2 || got[0] != "build:global" || got[1] != "resource:zone/alpha" {
 		t.Fatalf("acquired resources = %v, want the step's own sorted keys", got)
 	}
 

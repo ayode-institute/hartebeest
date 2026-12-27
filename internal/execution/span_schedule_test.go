@@ -18,8 +18,8 @@ func forkFixture() *route.Route {
 		Edges: []string{"triaged->build", "build->left", "build->right", "left->merge", "right->merge"},
 		NodeLeases: []route.NodeLease{
 			{FromNode: "build", ThroughNode: "build", Leases: []string{"build:global"}},
-			{AtNode: "left", Leases: []string{"stack:sil/x/blue"}},
-			{AtNode: "right", Leases: []string{"stack:sil/y/green"}},
+			{AtNode: "left", Leases: []string{"resource:x/alpha"}},
+			{AtNode: "right", Leases: []string{"resource:y/beta"}},
 			{AtNode: "merge", Leases: []string{"merge:development"}},
 		},
 	}
@@ -41,7 +41,7 @@ func TestSpanScheduleKeysFollowTheOpenSpans(t *testing.T) {
 		t.Fatalf("at build: %v, want the build span's key", keys)
 	}
 	s.advance("left")
-	if keys := r.NodeLeaseKeys(s.states); len(keys) != 1 || keys[0] != "stack:sil/x/blue" {
+	if keys := r.NodeLeaseKeys(s.states); len(keys) != 1 || keys[0] != "resource:x/alpha" {
 		t.Fatalf("at left: %v, want only the left arm's key", keys)
 	}
 	s.advance("merge")
@@ -82,7 +82,7 @@ func TestSpanScheduleHandsBackSpansTheWalkLeftBehind(t *testing.T) {
 	}
 	s.advance("left")
 	keep := s.acquisition(r.NodeLeaseKeys(s.states))
-	if len(keep) != 1 || keep[0] != "stack:sil/x/blue" {
+	if len(keep) != 1 || keep[0] != "resource:x/alpha" {
 		t.Fatalf("keep at left = %v, want the left arm", keep)
 	}
 	stale := subtract(s.held, keep)
@@ -129,7 +129,7 @@ func TestSpanScheduleCanBeSeededFromAReplay(t *testing.T) {
 	for _, state := range []string{"triaged", "build", "left"} {
 		s.advance(state)
 	}
-	if keys := r.NodeLeaseKeys(s.states); len(keys) != 1 || keys[0] != "stack:sil/x/blue" {
+	if keys := r.NodeLeaseKeys(s.states); len(keys) != 1 || keys[0] != "resource:x/alpha" {
 		t.Fatalf("replayed schedule keys = %v, want the left arm", keys)
 	}
 }
@@ -202,15 +202,15 @@ func TestBuildLeaseIsReleasedWhenTheRouteLoopsBackToPlanning(t *testing.T) {
 			"triaged->planned", "planned->plan-reviewed", "plan-reviewed->implemented",
 			"plan-reviewed->disposition", "disposition->planned", "disposition->implemented",
 			"implemented->feature-reviewed", "feature-reviewed->disposition",
-			"feature-reviewed->api-checked", "api-checked->infra-checked-blue",
-			"infra-checked-blue->infra-checked-green", "infra-checked-green->pull-request",
+			"feature-reviewed->api-checked", "api-checked->check-alpha",
+			"check-alpha->check-beta", "check-beta->pull-request",
 			"pull-request->pull-request-reviewed", "pull-request-reviewed->merged",
 			"merged->deployed", "deployed->archived",
 		},
 		NodeLeases: []route.NodeLease{
-			{AtNode: "implemented", Leases: []string{"build:global", "stack:development/x/blue"}},
+			{AtNode: "implemented", Leases: []string{"build:global", "resource:x/alpha"}},
 			{AtNode: "merged", Leases: []string{"merge:development"}},
-			{AtNode: "deployed", Leases: []string{"stack:development/x/blue"}},
+			{AtNode: "deployed", Leases: []string{"resource:x/alpha"}},
 		},
 	}
 	s := newSpanSchedule(r)
@@ -218,7 +218,7 @@ func TestBuildLeaseIsReleasedWhenTheRouteLoopsBackToPlanning(t *testing.T) {
 		s.advance(state)
 	}
 	atBuild := s.acquisition(r.NodeLeaseKeys(s.states))
-	if len(atBuild) != 2 || atBuild[0] != "build:global" || atBuild[1] != "stack:development/x/blue" {
+	if len(atBuild) != 2 || atBuild[0] != "build:global" || atBuild[1] != "resource:x/alpha" {
 		t.Fatalf("at implemented = %v, want the build and stack keys only", atBuild)
 	}
 	for _, state := range []string{"feature-reviewed", "disposition", "planned", "plan-reviewed"} {
@@ -231,7 +231,7 @@ func TestBuildLeaseIsReleasedWhenTheRouteLoopsBackToPlanning(t *testing.T) {
 	if keys := s.acquisition(r.NodeLeaseKeys(s.states)); len(keys) != 2 || keys[0] != "build:global" {
 		t.Fatalf("re-entry to implemented = %v, want a fresh build lease", keys)
 	}
-	for _, state := range []string{"feature-reviewed", "api-checked", "infra-checked-blue", "infra-checked-green", "pull-request", "pull-request-reviewed", "merged"} {
+	for _, state := range []string{"feature-reviewed", "api-checked", "check-alpha", "check-beta", "pull-request", "pull-request-reviewed", "merged"} {
 		s.advance(state)
 	}
 	if keys := s.acquisition(r.NodeLeaseKeys(s.states)); len(keys) != 1 || keys[0] != "merge:development" {

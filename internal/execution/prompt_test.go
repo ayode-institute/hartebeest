@@ -173,14 +173,14 @@ func TestPromptRendersBooleanGuardsUnquoted(t *testing.T) {
 		Exit:     []string{"api-check.passed"},
 		Evidence: map[string]map[string]string{"api-check.passed": {"passed": "boolean", "waived": "boolean"}},
 		Next: []machine.Edge{
-			{To: "infra-checked-blue", When: []machine.Guard{{Evidence: "api-check.passed", Field: "passed", Equals: json.RawMessage(`true`)}}},
+			{To: "check-alpha", When: []machine.Guard{{Evidence: "api-check.passed", Field: "passed", Equals: json.RawMessage(`true`)}}},
 			{To: "disposition", When: []machine.Guard{{Evidence: "api-check.passed", Field: "passed", Equals: json.RawMessage(`false`)}}},
 		},
 	}
 	document := &machine.Machine{States: map[string]machine.State{
-		"api-checked":        state,
-		"infra-checked-blue": {Agents: []string{"agent-delivery"}},
-		"disposition":        {Agents: []string{"dispatcher"}},
+		"api-checked": state,
+		"check-alpha": {Agents: []string{"agent-delivery"}},
+		"disposition": {Agents: []string{"dispatcher"}},
 	}}
 	prompt := string(stepPrompt("api-checked-1", "api-checked",
 		route.Step{Agent: "agent-delivery", Objective: "run the BVT"}, state, document,

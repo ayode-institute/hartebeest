@@ -88,8 +88,12 @@ type Route struct {
 	// A route with spans needs no per-step `locks`: the schedule says when each key
 	// is held, and the holder adjusts one lease as spans open and close.
 	NodeLeases []NodeLease `json:"nodeLeases,omitempty"`
-	Terminal   []string    `json:"terminal,omitempty"`
-	Rationale  string      `json:"rationale"`
+	// LeaseChoices declares N-way named option sets (N >= 1). A NodeLease span
+	// may reference a set instead of fixed leases; the executor binds one option
+	// per span for the run and acquires that option's complete key set atomically.
+	LeaseChoices []LeaseChoiceSet `json:"leaseChoices,omitempty"`
+	Terminal     []string         `json:"terminal,omitempty"`
+	Rationale    string           `json:"rationale"`
 
 	Path   string `json:"-"`
 	Digest string `json:"-"`

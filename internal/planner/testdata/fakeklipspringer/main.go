@@ -48,6 +48,7 @@ func main() {
 		// The lease id a locked step was launched with, recorded so the fixture
 		// can prove the route published it rather than assuming it did.
 		"leaseId":       os.Getenv("KUDU_LEASE_ID"),
+		"leaseChoices":  os.Getenv("KUDU_LEASE_CHOICES"),
 		"configuration": map[string]any{},
 		// The arbiter's read-only contract is passed in the child environment;
 		// recording it lets a test prove the launch actually carried it.
