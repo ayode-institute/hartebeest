@@ -87,7 +87,9 @@ usage:
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
             [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
   hartebeest status --run DIR              print a run's route and journal
-            [--storage-root DIR]             (reconcile the issue leaf's @state rows)
+            [--storage-root DIR] [--json]    (reconcile the issue leaf's @state rows)
+  hartebeest status --ready-file PATH      report one live instance's route and
+            [--json] [--klipspringer PATH]   Klipspringer/Blesbok status
   hartebeest archive --run DIR             write the run's archivist record
             [--stop]                         (backfill a stop archive)
   hartebeest env --run DIR --step STEP      print the effective child environment for a step
@@ -1155,15 +1157,64 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	runDir := set.String("run", "", "path to the run directory")
+	readyFile := set.String("ready-file", "", "the live step ready file to report")
 	storageRoot := set.String("storage-root", "", "the fleet storage root (absolute; the fleet uses ~/eland)")
+	klipspringerBinary := set.String("klipspringer", "", "the Klipspringer binary for --ready-file status")
+	asJSON := set.Bool("json", false, "print the status document as JSON")
 	if err := set.Parse(args); err != nil {
 		return errUsage
 	}
 	if set.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected argument %q", errUsage, set.Arg(0))
 	}
-	if strings.TrimSpace(*runDir) == "" {
-		return fmt.Errorf("%w: --run is required", errUsage)
+	if (strings.TrimSpace(*runDir) == "") == (strings.TrimSpace(*readyFile) == "") {
+		return fmt.Errorf("%w: status takes exactly one of --run or --ready-file", errUsage)
+	}
+	if strings.TrimSpace(*readyFile) != "" {
+		if !filepath.IsAbs(*readyFile) || filepath.Clean(*readyFile) != *readyFile {
+			return fmt.Errorf("%w: --ready-file must be a clean absolute path", errUsage)
+		}
+		derived, err := runDirForReadyFile(*readyFile)
+		if err != nil {
+			return err
+		}
+		provided := map[string]bool{}
+		set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
+		policy, policyErr := runtimePolicy()
+		if policyErr != nil {
+			return policyErr
+		}
+		report, err := execution.InstanceStatus(context.Background(), execution.InstanceStatusOptions{
+			RunDir: derived, ReadyFile: *readyFile, StepID: stepForReadyFile(*readyFile),
+			Klipspringer: resolveKlipspringer(*klipspringerBinary, provided["klipspringer"], policy.Binaries),
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(stdout).Encode(report)
+		}
+		fmt.Fprintf(stdout, "instance %s step %s\n", report.ReadyFile, report.StepID)
+		if report.State != "" {
+			fmt.Fprintf(stdout, "route %s agent=%s outcome=%s\n", report.State, report.Agent, report.Outcome)
+		}
+		if report.Klipspringer != nil {
+			status := report.Klipspringer
+			fmt.Fprintf(stdout, "klipspringer pid %d alive=%t paused=%t\n", status.PID, status.Alive, status.Paused)
+			for _, name := range sortedKeys(status.Processes) {
+				process := status.Processes[name]
+				fmt.Fprintf(stdout, "process %s pid=%d alive=%t\n", name, process.PID, process.Alive)
+			}
+			if len(status.Agent) > 0 {
+				fmt.Fprintf(stdout, "agent %s\n", string(status.Agent))
+			}
+			if status.AgentError != "" {
+				fmt.Fprintf(stdout, "agent error: %s\n", status.AgentError)
+			}
+		} else if report.KlipspringerError != "" {
+			fmt.Fprintf(stdout, "klipspringer error: %s\n", report.KlipspringerError)
+		}
+		return nil
 	}
 	if strings.TrimSpace(*storageRoot) != "" && !filepath.IsAbs(*storageRoot) {
 		return fmt.Errorf("%w: --storage-root must be an absolute path", errUsage)
@@ -1171,6 +1222,9 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 	report, err := execution.Status(*runDir, *storageRoot)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(stdout).Encode(report)
 	}
 	fmt.Fprintf(stdout, "run %s states %d entry %s\n", report.RunID, len(report.Route.Steps), report.Route.Entry)
 	if report.IssueDir != "" {
