@@ -269,3 +269,22 @@ func TestOpenCallSelectsThisInstancesUnfinishedCall(t *testing.T) {
 		t.Fatal("a closed call was reported open")
 	}
 }
+
+// Blesbok publishes a deliberate pause as verdict "paused" for as long as the
+// process is alive. Hartebeest passes that verdict to the reply reader, but a
+// supervisor that reports the process gone still wins.
+func TestLivenessDeclarationKeepsPausedUnlessTheSupervisorReportsDead(t *testing.T) {
+	leaf := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	writeCollection(t, leaf, "@liveness",
+		`{"v":1,"ts":"`+now+`","state":"paused","verdict":"paused","instance":"instance-fixture","idleMs":100}`)
+	declaration, ok := livenessDeclaration(leaf, "", "", testInstance)(context.Background())
+	if !ok || declaration.Verdict != "paused" {
+		t.Fatalf("a paused record read as %+v %v", declaration, ok)
+	}
+	writeCollection(t, leaf, "@supervision", `{"v":1,"ts":"`+now+`","alive":false,"instance":"instance-fixture"}`)
+	declaration, ok = livenessDeclaration(leaf, "", "", testInstance)(context.Background())
+	if !ok || declaration.Verdict != "dead" || !strings.Contains(declaration.Evidence, "supervisor") {
+		t.Fatalf("a paused instance the supervisor reports gone read as %+v %v", declaration, ok)
+	}
+}

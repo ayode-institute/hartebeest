@@ -155,8 +155,10 @@ func progressCount(path, stepID string) int {
 
 // watchNudge issues at most nudgeLimit checkpoint steers while a step runs, one
 // turn-budget apart, and only when the step has recorded no new checkpoint since
-// the last one. It returns a function that waits for the watcher to stop.
-func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry Entry, session sessionClient) func() {
+// the last one. A deliberate pause suppresses the nudge: the agent is not
+// failing to checkpoint, it is held. It returns a function that waits for the
+// watcher to stop.
+func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry Entry, session sessionClient, paused func() bool) func() {
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	go func() {
@@ -177,6 +179,9 @@ func watchNudge(ctx context.Context, journal *Journal, journalPath string, entry
 			case <-stop:
 				return
 			case <-timer.C:
+				if paused != nil && paused() {
+					continue
+				}
 				turns, err := session.turns(ctx)
 				if err != nil {
 					continue

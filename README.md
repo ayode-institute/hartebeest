@@ -82,6 +82,9 @@ bin/hartebeest archive --run <run> [--stop]
 bin/hartebeest env --run <run> --step <step>
 bin/hartebeest steer --run <run> --text "<instruction>" [--interrupt]
 bin/hartebeest steer --ready-file <step>/ready.json --text "<instruction>"
+bin/hartebeest pause --ready-file <step>/ready.json [--klipspringer PATH]
+bin/hartebeest pause --run <run> [--klipspringer PATH]
+bin/hartebeest resume --ready-file <step>/ready.json [--klipspringer PATH]
 bin/hartebeest stop --ready-file <step>/ready.json [--force] [--timeout 30s]
 bin/hartebeest forgive --run <run> --step <step> --reason "<why>"
 bin/hartebeest repin --run <run> --reason "<why>"
@@ -95,6 +98,13 @@ observes a live instance does not have to know the run directory. `stop
 refused), sends SIGINT, waits, optionally SIGKILLs, and prints a JSON result
 with `pid`, `readyFile`, `runDir`, `outcome` and `message`; an expected refusal
 is a result, not a command failure.
+
+`pause` and `resume --ready-file` hold and release a live planning or route-step
+instance at its next response/tool boundary without freezing any process. They
+call Klipspringer's `pause`/`resume --ready-file` control, which posts the
+launcher-authenticated Blesbok liveness control and publishes or clears the
+boundary gate. The resume control is selected by `--ready-file`; the existing
+`hartebeest resume --run <run> --accept evidence` continues a stopped route.
 
 `hartebeest help` lists the command surface. `bin/hc` (`utilities/hc`) is the
 repository's own instruction compiler: `make hc` builds it,
@@ -188,7 +198,10 @@ the run directory, and is recorded by SHA-256.
   a supervisor reports it not alive; otherwise it stops after `--idle-timeout`
   (default 20m) with no new completed turn, text, reasoning, tool call or
   provider frame. `--max-duration` caps the whole step and defaults to the plan's
-  value, or none.
+  value, or none. A deliberate pause reported as liveness verdict `paused` holds
+  the wait indefinitely: paused time is excluded from both budgets, the
+  checkpoint nudge stays silent, and a supervisor reporting the process gone
+  still declares the instance `dead`.
 - The configuration, machine and projection are re-verified against the digests
   frozen at planning time; a changed input refuses the run.
 - Every completed or stopped route visit appends one `@state` row to the issue

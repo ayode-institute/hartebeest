@@ -616,3 +616,53 @@ func TestPromptShowsTheSelectionFreezeAndR12(t *testing.T) {
 		t.Fatalf("a two-digit rule was not located: %q", rule)
 	}
 }
+
+// The planner is a live step too: Blesbok's paused verdict holds it past the
+// reply window, and the reply that completes after the pause is accepted.
+func TestPlanWaitsThroughAPausedDeclaration(t *testing.T) {
+	document := routeDocument(t, "../../examples/machine.json", "Resolve issue #8121 from repo")
+	const idle = 100 * time.Millisecond
+	const pause = 1200 * time.Millisecond
+	var started time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/api/session/ses_fixture/message" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		if time.Since(started) < pause {
+			_ = json.NewEncoder(writer).Encode(map[string]any{"data": []any{map[string]any{
+				"id": "msg_working", "type": "assistant", "text": "working", "finish": "tool-calls",
+			}}})
+			return
+		}
+		_ = json.NewEncoder(writer).Encode(map[string]any{"data": []any{map[string]any{
+			"id": "msg_answer", "type": "assistant", "text": string(document), "finish": "stop",
+		}}})
+	}))
+	defer server.Close()
+	instanceRunDir := filepath.Join(t.TempDir(), "planner-instance")
+	options := fixture(t, string(document))
+	options.Env = []string{"FAKE_URL=" + server.URL, "FAKE_RUN_DIR=" + instanceRunDir}
+	options.IdleTimeout = idle
+	leaf := options.RegistryLeaf
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	started = time.Now()
+	now := started.UTC().Format(time.RFC3339Nano)
+	row := `{"v":1,"ts":"` + now + `","state":"paused","verdict":"paused","instance":"planner-instance","idleMs":0}` + "\n"
+	if err := os.WriteFile(filepath.Join(leaf, "@liveness"), []byte(row), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := Plan(context.Background(), options)
+	if err != nil {
+		t.Fatalf("paused planning was cut by the idle window: %v", err)
+	}
+	if outcome.Route == nil || outcome.Refusal != nil {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	if elapsed := time.Since(started); elapsed < pause {
+		t.Fatalf("plan returned after %s, before the pause elapsed", elapsed)
+	}
+}
