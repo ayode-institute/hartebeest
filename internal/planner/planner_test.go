@@ -600,6 +600,24 @@ func TestPromptDeclaresSpansAndASubgraph(t *testing.T) {
 	}
 }
 
+// Lease choices are generic and N-way: the prompt names arbitrary opaque
+// options (alpha/beta/gamma) and carries no backend-specific vocabulary.
+func TestPromptDescribesGenericNwayLeaseChoices(t *testing.T) {
+	document := &machine.Machine{ID: "fixture", Version: 1}
+	body := string(composePrompt("Resolve issue #1", request.Data{}, []byte("{}"), []byte("{}"), document, nil, nil))
+	for _, want := range []string{`"leaseChoices"`, "alpha", "beta", "gamma", "R14 (lease choices)"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the route prompt does not describe lease choices (%q missing)", want)
+		}
+	}
+	lower := strings.ToLower(body)
+	for _, forbidden := range []string{"bl" + "ue", "gre" + "en", "colo" + "ur", "col" + "or", "part" + "ition", "comple" + "ment"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("the generic route prompt contains backend vocabulary %q", forbidden)
+		}
+	}
+}
+
 // A frozen api-check selection is a member the model may write, so the prompt
 // must show it; R12 is the rule it is held to, and the refusal locator must
 // understand a two-digit rule name.

@@ -52,31 +52,41 @@ type LeaseBlocker struct {
 	Fence     uint64 `json:"fence,omitempty"`
 }
 
+// LeasePendingCandidate is one complete candidate key set tried during a
+// blocked acquisition: with its choice bindings and the store's blockers.
+type LeasePendingCandidate struct {
+	Keys     []string             `json:"keys"`
+	Choices  []LeaseChoiceBinding `json:"choices,omitempty"`
+	Blockers []LeaseBlocker       `json:"blockers,omitempty"`
+}
+
 // LeasePending is the state a blocked acquisition records.
 type LeasePending struct {
-	Keys     []string       `json:"keys"`
-	Blockers []LeaseBlocker `json:"blockers,omitempty"`
-	Attempt  int            `json:"attempt"`
-	Since    string         `json:"since,omitempty"`
-	Deadline string         `json:"deadline,omitempty"`
+	Keys       []string                `json:"keys"`
+	Blockers   []LeaseBlocker          `json:"blockers,omitempty"`
+	Candidates []LeasePendingCandidate `json:"candidates,omitempty"`
+	Attempt    int                     `json:"attempt"`
+	Since      string                  `json:"since,omitempty"`
+	Deadline   string                  `json:"deadline,omitempty"`
 }
 
 // LeaseRecord is the local snapshot at <stateDir>/lease.json. It is written
 // atomically beside liveness.json and supervision.json, and every live route has
 // one: state "none" is a recorded fact, not an absent file.
 type LeaseRecord struct {
-	V          int           `json:"v"`
-	TS         string        `json:"ts"`
-	Issue      string        `json:"issue,omitempty"`
-	Run        string        `json:"run"`
-	Step       string        `json:"step,omitempty"`
-	Instance   string        `json:"instance,omitempty"`
-	State      string        `json:"state"`
-	LeaseID    string        `json:"leaseId,omitempty"`
-	Keys       []string      `json:"keys,omitempty"`
-	AcquiredAt string        `json:"acquiredAt,omitempty"`
-	ExpiresAt  string        `json:"expiresAt,omitempty"`
-	Pending    *LeasePending `json:"pending,omitempty"`
+	V          int                  `json:"v"`
+	TS         string               `json:"ts"`
+	Issue      string               `json:"issue,omitempty"`
+	Run        string               `json:"run"`
+	Step       string               `json:"step,omitempty"`
+	Instance   string               `json:"instance,omitempty"`
+	State      string               `json:"state"`
+	LeaseID    string               `json:"leaseId,omitempty"`
+	Keys       []string             `json:"keys,omitempty"`
+	Choices    []LeaseChoiceBinding `json:"choices,omitempty"`
+	AcquiredAt string               `json:"acquiredAt,omitempty"`
+	ExpiresAt  string               `json:"expiresAt,omitempty"`
+	Pending    *LeasePending        `json:"pending,omitempty"`
 }
 
 // leaseRecordMu serialises snapshot replacement: the run loop writes on every

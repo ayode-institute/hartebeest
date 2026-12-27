@@ -7,6 +7,7 @@
 package route
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/machine"
@@ -29,10 +30,34 @@ import (
 // A span is a POLICY, not an inference: a plan may deliberately cover a node that
 // does not touch the resource, and only an explicit span can say so.
 type NodeLease struct {
+	// ID is an optional stable span identifier used by a later span's reuse
+	// selector. When omitted, SpanID derives a stable identity from the span's
+	// index and anchors.
+	ID          string   `json:"id,omitempty"`
 	FromNode    string   `json:"fromNode,omitempty"`
 	ThroughNode string   `json:"throughNode,omitempty"`
 	AtNode      string   `json:"atNode,omitempty"`
-	Leases      []string `json:"leases"`
+	Leases      []string `json:"leases,omitempty"`
+	// Choice references a route-level LeaseChoiceSet. The span requires one of
+	// that set's options' complete key sets rather than fixed Leases.
+	Choice string `json:"choice,omitempty"`
+	// Option restricts a choice span to one named option of its choice set.
+	Option string `json:"option,omitempty"`
+	// Reuse names an earlier choice span whose selected option this span shares.
+	Reuse string `json:"reuse,omitempty"`
+}
+
+// LeaseChoiceOption is one named option of a LeaseChoiceSet: a complete,
+// non-empty lease key set.
+type LeaseChoiceOption struct {
+	Name   string   `json:"name"`
+	Leases []string `json:"leases"`
+}
+
+// LeaseChoiceSet is a named N-way choice among complete lease key sets.
+type LeaseChoiceSet struct {
+	Name    string              `json:"name"`
+	Options []LeaseChoiceOption `json:"options"`
 }
 
 // ends returns the span's first and last state.
@@ -100,13 +125,14 @@ func (r *Route) AdvanceSpans(states []SpanState, now string) {
 	}
 }
 
-// NodeLeaseKeys is the key set a step must hold: the spans that are open at the
-// current state.
+// NodeLeaseKeys is the fixed key set a step must hold: the fixed-lease spans
+// that are open at the current state. It does not include choice-span keys;
+// option-aware callers use the candidate option sets.
 func (r *Route) NodeLeaseKeys(states []SpanState) []string {
 	seen := map[string]bool{}
 	var keys []string
 	for index, span := range r.NodeLeases {
-		if index >= len(states) || states[index] != SpanOpen {
+		if index >= len(states) || states[index] != SpanOpen || span.Choice != "" {
 			continue
 		}
 		for _, key := range span.Leases {
@@ -117,6 +143,126 @@ func (r *Route) NodeLeaseKeys(states []SpanState) []string {
 			seen[key] = true
 			keys = append(keys, key)
 		}
+	}
+	return keys
+}
+
+// LeaseChoiceSet returns the named choice set.
+func (r *Route) LeaseChoiceSet(name string) (LeaseChoiceSet, bool) {
+	name = strings.TrimSpace(name)
+	for _, set := range r.LeaseChoices {
+		if strings.TrimSpace(set.Name) == name {
+			return set, true
+		}
+	}
+	return LeaseChoiceSet{}, false
+}
+
+// ChoiceOption returns the named option of a choice set.
+func (r *Route) ChoiceOption(choice, option string) (LeaseChoiceOption, bool) {
+	set, ok := r.LeaseChoiceSet(choice)
+	if !ok {
+		return LeaseChoiceOption{}, false
+	}
+	option = strings.TrimSpace(option)
+	for _, candidate := range set.Options {
+		if strings.TrimSpace(candidate.Name) == option {
+			return candidate, true
+		}
+	}
+	return LeaseChoiceOption{}, false
+}
+
+// ChoiceOptionKeys returns the trimmed keys of one option.
+func (r *Route) ChoiceOptionKeys(choice, option string) []string {
+	chosen, ok := r.ChoiceOption(choice, option)
+	if !ok {
+		return nil
+	}
+	return trimmedKeys(chosen.Leases)
+}
+
+// SpanID is a span's stable identity for persistence and reuse selectors.
+func (r *Route) SpanID(index int) string {
+	if index < 0 || index >= len(r.NodeLeases) {
+		return ""
+	}
+	span := r.NodeLeases[index]
+	if id := strings.TrimSpace(span.ID); id != "" {
+		return id
+	}
+	from, through := span.ends()
+	if from == through {
+		return fmt.Sprintf("#%d:at:%s", index, from)
+	}
+	return fmt.Sprintf("#%d:from:%s..to:%s", index, from, through)
+}
+
+// SpanLeaseKeys returns the keys for a span under the selected option. A fixed
+// span ignores the option; a choice span returns that option's complete key set.
+func (r *Route) SpanLeaseKeys(index int, option string) []string {
+	if index < 0 || index >= len(r.NodeLeases) {
+		return nil
+	}
+	span := r.NodeLeases[index]
+	if span.Choice == "" {
+		return trimmedKeys(span.Leases)
+	}
+	return r.ChoiceOptionKeys(span.Choice, option)
+}
+
+// ReuseTargetIndex resolves a span's reuse identifier to an earlier span index,
+// or -1 when the span has no reuse selector or the identifier does not match a
+// prior span.
+func (r *Route) ReuseTargetIndex(index int) int {
+	if index < 0 || index >= len(r.NodeLeases) {
+		return -1
+	}
+	reuse := strings.TrimSpace(r.NodeLeases[index].Reuse)
+	if reuse == "" {
+		return -1
+	}
+	for prior := 0; prior < index; prior++ {
+		if r.SpanID(prior) == reuse || strings.TrimSpace(r.NodeLeases[prior].ID) == reuse {
+			return prior
+		}
+	}
+	return -1
+}
+
+// SpanChoiceRoot follows reuse selectors to the consuming span whose binding a
+// reuse span shares. A non-reuse span is its own root.
+func (r *Route) SpanChoiceRoot(index int) int {
+	if index < 0 || index >= len(r.NodeLeases) {
+		return index
+	}
+	root := index
+	for steps := 0; steps <= len(r.NodeLeases); steps++ {
+		span := r.NodeLeases[root]
+		if span.Choice == "" || strings.TrimSpace(span.Reuse) == "" {
+			return root
+		}
+		target := r.ReuseTargetIndex(root)
+		if target < 0 {
+			return root
+		}
+		root = target
+	}
+	return root
+}
+
+// trimmedKeys trims keys and removes blanks and duplicates while preserving
+// declaration order.
+func trimmedKeys(raw []string) []string {
+	seen := map[string]bool{}
+	var keys []string
+	for _, value := range raw {
+		key := strings.TrimSpace(value)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		keys = append(keys, key)
 	}
 	return keys
 }
@@ -165,9 +311,56 @@ func allowsKey(allowed []string, key string) bool {
 	return false
 }
 
+// validateLeaseChoices checks the route-level choice sets.
+func (r *Route) validateLeaseChoices() error {
+	seenSets := map[string]int{}
+	for index, set := range r.LeaseChoices {
+		name := strings.TrimSpace(set.Name)
+		if name == "" {
+			return refuse("R14: leaseChoices[%d] declares no name", index)
+		}
+		if _, duplicate := seenSets[name]; duplicate {
+			return refuse("R14: leaseChoices declares %q twice", name)
+		}
+		seenSets[name] = index
+		if len(set.Options) == 0 {
+			return refuse("R14: leaseChoices %q declares no options", name)
+		}
+		seenOptions := map[string]bool{}
+		for optionIndex, option := range set.Options {
+			optionName := strings.TrimSpace(option.Name)
+			if optionName == "" {
+				return refuse("R14: leaseChoices %q option %d declares no name", name, optionIndex)
+			}
+			if seenOptions[optionName] {
+				return refuse("R14: leaseChoices %q declares option %q twice", name, optionName)
+			}
+			seenOptions[optionName] = true
+			if len(option.Leases) == 0 {
+				return refuse("R14: leaseChoices %q option %q declares no leases", name, optionName)
+			}
+			seenKeys := map[string]bool{}
+			for _, raw := range option.Leases {
+				key := strings.TrimSpace(raw)
+				if key == "" {
+					return refuse("R14: leaseChoices %q option %q declares an empty key", name, optionName)
+				}
+				if seenKeys[key] {
+					return refuse("R14: leaseChoices %q option %q declares %q twice", name, optionName, key)
+				}
+				seenKeys[key] = true
+			}
+		}
+	}
+	return nil
+}
+
 // validateNodeLeases refuses a span the machine cannot execute and a key the
 // configuration does not allow. It knows nothing about what a key means.
 func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string) error {
+	if err := r.validateLeaseChoices(); err != nil {
+		return err
+	}
 	declared := map[string]bool{}
 	for _, name := range r.States() {
 		declared[name] = true
@@ -177,6 +370,76 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		key           string
 	}
 	var held []spanKeys
+
+	// Validate span identifiers are unique and choice references resolve.
+	seenIDs := map[string]int{}
+	for index := range r.NodeLeases {
+		id := r.SpanID(index)
+		if prior, duplicate := seenIDs[id]; duplicate {
+			return refuse("R14: nodeLeases span %d reuses span id %q of span %d", index, id, prior)
+		}
+		seenIDs[id] = index
+	}
+	distinctConsumers := map[string]int{}
+	explicitOwner := map[string]map[string]int{}
+	for index, span := range r.NodeLeases {
+		if span.Choice == "" {
+			if span.Option != "" || span.Reuse != "" {
+				return refuse("R14: span %d names option or reuse without a choice", index)
+			}
+			continue
+		}
+		if span.Leases != nil {
+			return refuse("R14: span %d names both leases and choice", index)
+		}
+		set, exists := r.LeaseChoiceSet(span.Choice)
+		if !exists {
+			return refuse("R14: span %d references undeclared choice %q", index, span.Choice)
+		}
+		if span.Reuse != "" {
+			if span.Option != "" {
+				return refuse("R14: span %d names both option and reuse", index)
+			}
+			target := r.ReuseTargetIndex(index)
+			if target < 0 {
+				return refuse("R14: span %d reuses %q, which does not name a prior span", index, span.Reuse)
+			}
+			if r.NodeLeases[target].Choice == "" {
+				return refuse("R14: span %d reuses fixed span %d", index, target)
+			}
+			if r.NodeLeases[target].Choice != span.Choice {
+				return refuse("R14: span %d reuses span %d from choice %q, not %q", index, target, r.NodeLeases[target].Choice, span.Choice)
+			}
+			continue
+		}
+		distinctConsumers[strings.TrimSpace(span.Choice)]++
+		if span.Option != "" {
+			found := false
+			for _, option := range set.Options {
+				if strings.TrimSpace(option.Name) == strings.TrimSpace(span.Option) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return refuse("R14: span %d selects option %q, which choice %q does not declare", index, span.Option, span.Choice)
+			}
+			if explicitOwner[span.Choice] == nil {
+				explicitOwner[span.Choice] = map[string]int{}
+			}
+			if prior, duplicate := explicitOwner[span.Choice][strings.TrimSpace(span.Option)]; duplicate {
+				return refuse("R14: choice %q option %q is selected by spans %d and %d", span.Choice, span.Option, prior, index)
+			}
+			explicitOwner[span.Choice][strings.TrimSpace(span.Option)] = index
+		}
+	}
+	for choice, count := range distinctConsumers {
+		set, _ := r.LeaseChoiceSet(choice)
+		if count > len(set.Options) {
+			return refuse("R14: choice %q has %d distinct-consuming spans but only %d options", choice, count, len(set.Options))
+		}
+	}
+
 	for _, span := range r.NodeLeases {
 		from, through := span.ends()
 		if span.AtNode != "" && (span.FromNode != "" || span.ThroughNode != "") {
@@ -197,66 +460,164 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		if !r.reaches(from, through) {
 			return refuse("R14: span %s..%s can never open: %q does not reach %q along the route's edges", from, through, from, through)
 		}
-		if len(span.Leases) == 0 {
-			return refuse("R14: span %s..%s declares no leases", from, through)
+		if span.Choice == "" {
+			if len(span.Leases) == 0 {
+				return refuse("R14: span %s..%s declares no leases", from, through)
+			}
+			seenKey := map[string]bool{}
+			for _, raw := range span.Leases {
+				key := strings.TrimSpace(raw)
+				if key == "" {
+					return refuse("R14: span %s..%s declares an empty key", from, through)
+				}
+				if seenKey[key] {
+					return refuse("R14: span %s..%s declares %q twice", from, through, key)
+				}
+				seenKey[key] = true
+				agent := r.Steps[from].Agent
+				if allow != nil && !allowsKey(allow[agent], key) {
+					allowed := strings.Join(allow[agent], ", ")
+					if allowed == "" {
+						allowed = "none"
+					}
+					return refuse("R14: agent %q may not require %q (allowed: %s)", agent, key, allowed)
+				}
+				for _, prior := range held {
+					if prior.key != key {
+						continue
+					}
+					nested := (prior.from == from && prior.through == through) ||
+						(prior.from == from && through <= prior.through) ||
+						(prior.from <= from && prior.through == through)
+					if !nested && (prior.from == from || prior.through == through) {
+						return refuse("R14: key %q is held by overlapping spans %s..%s and %s..%s: a gap would release and re-acquire it mid-walk",
+							key, prior.from, prior.through, from, through)
+					}
+				}
+				held = append(held, spanKeys{from: from, through: through, key: key})
+			}
+			continue
 		}
-		seenKey := map[string]bool{}
-		for _, raw := range span.Leases {
-			key := strings.TrimSpace(raw)
-			if key == "" {
-				return refuse("R14: span %s..%s declares an empty key", from, through)
-			}
-			if seenKey[key] {
-				return refuse("R14: span %s..%s declares %q twice", from, through, key)
-			}
-			seenKey[key] = true
-			// The allow-list binds what the agent that OPENS the span may require.
-			// A missing entry means "may require none": an undeclared requirement is
-			// the thing this check exists to prevent. A nil map is a caller that
-			// supplied no configuration at all; a non-nil map, even an empty one, is a
-			// configuration that declares what agents may require, so it fails closed.
-			agent := r.Steps[from].Agent
-			if allow != nil && !allowsKey(allow[agent], key) {
-				allowed := strings.Join(allow[agent], ", ")
-				if allowed == "" {
-					allowed = "none"
-				}
-				return refuse("R14: agent %q may not require %q (allowed: %s)", agent, key, allowed)
-			}
-			// Two spans on one key are fine only when nested; a gap would release
-			// and re-acquire the key mid-walk, and a re-acquire can fail.
-			for _, prior := range held {
-				if prior.key != key {
-					continue
-				}
-				nested := (prior.from == from && prior.through == through) ||
-					(prior.from == from && through <= prior.through) ||
-					(prior.from <= from && prior.through == through)
-				if !nested && (prior.from == from || prior.through == through) {
-					return refuse("R14: key %q is held by overlapping spans %s..%s and %s..%s: a gap would release and re-acquire it mid-walk",
-						key, prior.from, prior.through, from, through)
+		set, _ := r.LeaseChoiceSet(span.Choice)
+		agent := r.Steps[from].Agent
+		for _, option := range set.Options {
+			optionName := strings.TrimSpace(option.Name)
+			for _, raw := range option.Leases {
+				key := strings.TrimSpace(raw)
+				if allow != nil && !allowsKey(allow[agent], key) {
+					allowed := strings.Join(allow[agent], ", ")
+					if allowed == "" {
+						allowed = "none"
+					}
+					return refuse("R14: agent %q may not require %q for choice %q option %q (allowed: %s)",
+						agent, key, span.Choice, optionName, allowed)
 				}
 			}
-			held = append(held, spanKeys{from: from, through: through, key: key})
+		}
+	}
+
+	// Pairwise overlap check across every allowed binding. Two spans that can be
+	// open across the same anchor boundary must not require a common key unless
+	// one nests inside the other; a gap would release and re-acquire the key.
+	type possibleBinding struct {
+		option string
+		keys   []string
+	}
+	possible := make([][]possibleBinding, len(r.NodeLeases))
+	for index, span := range r.NodeLeases {
+		if span.Choice == "" {
+			possible[index] = []possibleBinding{{keys: trimmedKeys(span.Leases)}}
+			continue
+		}
+		set, _ := r.LeaseChoiceSet(span.Choice)
+		if span.Reuse != "" {
+			target := r.SpanChoiceRoot(index)
+			possible[index] = possible[target]
+			continue
+		}
+		if span.Option != "" {
+			possible[index] = []possibleBinding{{option: strings.TrimSpace(span.Option), keys: r.ChoiceOptionKeys(span.Choice, span.Option)}}
+			continue
+		}
+		for _, option := range set.Options {
+			optionName := strings.TrimSpace(option.Name)
+			possible[index] = append(possible[index], possibleBinding{
+				option: optionName,
+				keys:   trimmedKeys(option.Leases),
+			})
+		}
+	}
+	for i := 0; i < len(r.NodeLeases); i++ {
+		for j := i + 1; j < len(r.NodeLeases); j++ {
+			first, second := r.NodeLeases[i], r.NodeLeases[j]
+			fromA, throughA := first.ends()
+			fromB, throughB := second.ends()
+			nested := (fromA == fromB && throughA == throughB) ||
+				(fromA == fromB && throughB <= throughA) ||
+				(fromA <= fromB && throughA == throughB)
+			if nested || (fromA != fromB && throughA != throughB) {
+				continue
+			}
+			rootsDiffer := false
+			if first.Choice != "" && second.Choice != "" && first.Choice == second.Choice {
+				rootsDiffer = r.SpanChoiceRoot(i) != r.SpanChoiceRoot(j)
+			}
+			for _, bindingA := range possible[i] {
+				for _, bindingB := range possible[j] {
+					if rootsDiffer && bindingA.option == bindingB.option {
+						continue // distinct-consuming spans bind distinct options
+					}
+					var shared string
+					for _, keyA := range bindingA.keys {
+						for _, keyB := range bindingB.keys {
+							if keyA == keyB {
+								shared = keyA
+								break
+							}
+						}
+						if shared != "" {
+							break
+						}
+					}
+					if shared != "" {
+						return refuse("R14: key %q is held by overlapping spans %s..%s and %s..%s: a gap would release and re-acquire it mid-walk",
+							shared, fromA, throughA, fromB, throughB)
+					}
+				}
+			}
 		}
 	}
 	return nil
 }
 
-// NodeLeaseUnion is every key any span of this route can require. The run holds
-// one lease, and a lease cannot be widened once taken, so the holder acquires the
-// union when the first span opens and shrinks it as spans close.
+// NodeLeaseUnion is every key any span of this route can require, including every
+// option of every referenced choice set. It is a review/audit view, never an
+// acquisition set: the executor acquires one complete candidate option set at a
+// time and never flattens options of one choice into a single hold.
 func (r *Route) NodeLeaseUnion() []string {
 	seen := map[string]bool{}
 	var keys []string
-	for _, span := range r.NodeLeases {
-		for _, key := range span.Leases {
-			key = strings.TrimSpace(key)
+	add := func(raw []string) {
+		for _, value := range raw {
+			key := strings.TrimSpace(value)
 			if key == "" || seen[key] {
 				continue
 			}
 			seen[key] = true
 			keys = append(keys, key)
+		}
+	}
+	for _, span := range r.NodeLeases {
+		if span.Choice == "" {
+			add(span.Leases)
+			continue
+		}
+		set, ok := r.LeaseChoiceSet(span.Choice)
+		if !ok {
+			continue
+		}
+		for _, option := range set.Options {
+			add(option.Leases)
 		}
 	}
 	return keys

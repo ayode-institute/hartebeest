@@ -660,7 +660,7 @@ func parseAllowedTools(agent, server string, raw json.RawMessage) ([]string, err
 }
 
 // parseLeases reads each agent's permitted lease keys. A key is a free-form
-// resource name (build:global, merge:development, stack:<silo>/<stack>/<colour>);
+// resource name (build:global, merge:development, resource:<scope>/<name>/<variant>);
 // what matters here is that every requirement a plan can express is declared by
 // the agent that will require it, so an undeclared requirement cannot appear at
 // runtime.

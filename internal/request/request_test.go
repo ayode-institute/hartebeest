@@ -23,7 +23,7 @@ func TestParseSplitsBackgroundFromFacts(t *testing.T) {
 // A plain-text request keeps working: it is all facts, and no phase is told to
 // read a background it was never given.
 func TestParseTreatsPlainTextAsFacts(t *testing.T) {
-	data, err := Parse([]byte("issue #1, head abc, stack partition/x"))
+	data, err := Parse([]byte("issue #1, head abc, resource alpha/x"))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}

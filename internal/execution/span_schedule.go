@@ -14,16 +14,18 @@ import "github.com/ayode-institute/hartebeest/internal/route"
 // new epoch, which the holder satisfies by expanding the current lease or, when
 // the run holds none, by acquiring a new one.
 type spanSchedule struct {
-	route  *route.Route
-	states []route.SpanState
-	last   string
-	held   []string
+	route    *route.Route
+	states   []route.SpanState
+	last     string
+	held     []string
+	bindings map[int]string
 }
 
 func newSpanSchedule(r *route.Route) *spanSchedule {
 	return &spanSchedule{
-		route:  r,
-		states: make([]route.SpanState, len(r.NodeLeases)),
+		route:    r,
+		states:   make([]route.SpanState, len(r.NodeLeases)),
+		bindings: map[int]string{},
 	}
 }
 
