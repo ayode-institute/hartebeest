@@ -51,7 +51,7 @@ func statusRunFixture(t *testing.T, script string) (string, string, string, stri
 }
 
 func TestInstanceStatusCombinesJournalKlipspringerAndAgent(t *testing.T) {
-	runDir, ready, binary, argsPath := statusRunFixture(t, `printf '{"readyFile":"%s","pid":42,"sessionID":"ses_status","alive":true,"paused":true,"pauseState":"pending","pausePendingOn":["modelRequest"],"activeToolCalls":[{"callId":"c1","tool":"shell","phase":"start"}],"agent":{"state":"paused","verdict":"paused","paused":true,"activeRequests":1}}\n' "$3"`)
+	runDir, ready, binary, argsPath := statusRunFixture(t, `printf '{"readyFile":"%s","pid":42,"sessionID":"ses_status","alive":true,"paused":true,"pauseState":"pending","pausePendingOn":["modelRequest"],"controlState":"pause-requested","controlPendingOn":["modelRequest"],"controlAuditPath":"/telemetry/control-events.jsonl","activeToolCalls":[{"callId":"c1","tool":"shell","phase":"start"}],"agent":{"state":"paused","verdict":"paused","paused":true,"activeRequests":1}}\n' "$3"`)
 	report, err := InstanceStatus(context.Background(), InstanceStatusOptions{
 		RunDir: runDir, ReadyFile: ready, Klipspringer: binary,
 	})
@@ -67,6 +67,10 @@ func TestInstanceStatusCombinesJournalKlipspringerAndAgent(t *testing.T) {
 	if report.Klipspringer.PauseState != "pending" || len(report.Klipspringer.PausePendingOn) != 1 || report.Klipspringer.PausePendingOn[0] != "modelRequest" ||
 		len(report.Klipspringer.ActiveToolCalls) != 1 || report.Klipspringer.ActiveToolCalls[0].CallID != "c1" {
 		t.Fatalf("pause classification = %+v", report.Klipspringer)
+	}
+	if report.Klipspringer.ControlState != "pause-requested" || len(report.Klipspringer.ControlPendingOn) != 1 ||
+		report.Klipspringer.ControlPendingOn[0] != "modelRequest" || report.Klipspringer.ControlAuditPath != "/telemetry/control-events.jsonl" {
+		t.Fatalf("control state = %+v", report.Klipspringer)
 	}
 	var agent map[string]any
 	if err := json.Unmarshal(report.Klipspringer.Agent, &agent); err != nil || agent["verdict"] != "paused" {
