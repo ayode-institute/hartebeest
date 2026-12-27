@@ -36,21 +36,24 @@ type ActiveToolCallStatus struct {
 // is kept as raw JSON so additive fields from the Blesbok gateway status pass
 // through without a second decoder in Hartebeest.
 type KlipspringerStatus struct {
-	ReadyFile       string                   `json:"readyFile"`
-	PID             int                      `json:"pid"`
-	SessionID       string                   `json:"sessionID"`
-	RunDir          string                   `json:"runDir,omitempty"`
-	Model           string                   `json:"model,omitempty"`
-	Alive           bool                     `json:"alive"`
-	Paused          bool                     `json:"paused"`
-	PauseState      string                   `json:"pauseState,omitempty"`
-	PausePendingOn  []string                 `json:"pausePendingOn,omitempty"`
-	Processes       map[string]ProcessStatus `json:"processes,omitempty"`
-	ToolsPath       string                   `json:"toolsPath,omitempty"`
-	ToolsError      string                   `json:"toolsError,omitempty"`
-	ActiveToolCalls []ActiveToolCallStatus   `json:"activeToolCalls,omitempty"`
-	Agent           json.RawMessage          `json:"agent,omitempty"`
-	AgentError      string                   `json:"agentError,omitempty"`
+	ReadyFile        string                   `json:"readyFile"`
+	PID              int                      `json:"pid"`
+	SessionID        string                   `json:"sessionID"`
+	RunDir           string                   `json:"runDir,omitempty"`
+	Model            string                   `json:"model,omitempty"`
+	Alive            bool                     `json:"alive"`
+	Paused           bool                     `json:"paused"`
+	PauseState       string                   `json:"pauseState,omitempty"`
+	PausePendingOn   []string                 `json:"pausePendingOn,omitempty"`
+	ControlState     string                   `json:"controlState,omitempty"`
+	ControlPendingOn []string                 `json:"controlPendingOn,omitempty"`
+	ControlAuditPath string                   `json:"controlAuditPath,omitempty"`
+	Processes        map[string]ProcessStatus `json:"processes,omitempty"`
+	ToolsPath        string                   `json:"toolsPath,omitempty"`
+	ToolsError       string                   `json:"toolsError,omitempty"`
+	ActiveToolCalls  []ActiveToolCallStatus   `json:"activeToolCalls,omitempty"`
+	Agent            json.RawMessage          `json:"agent,omitempty"`
+	AgentError       string                   `json:"agentError,omitempty"`
 }
 
 // InstanceStatusOptions names one live instance by ready file or run.

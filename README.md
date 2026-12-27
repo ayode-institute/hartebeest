@@ -113,9 +113,10 @@ prints a read-only report for one live planning or route-step instance: the
 route journal position (`state`, `agent`, `outcome`, `reason`) plus the
 Klipspringer status of its processes, pause gate, pause classification
 (`pauseState`: `none`, `pending`, `effective` or `unknown`, with
-`pausePendingOn` naming an active `modelRequest` and/or `tool`), active tool
-calls and Blesbok agent liveness snapshot (`klipspringer`, or
-`klipspringerError` when that status command fails). This is the status path
+`pausePendingOn` naming an active `modelRequest` and/or `tool`), the current
+Sassaby `@control` state (`controlState`, `controlPendingOn`) and flat audit
+path (`controlAuditPath`), active tool calls and Blesbok agent liveness snapshot
+(`klipspringer`, or `klipspringerError` when that status command fails). This is the status path
 Eland collects through Hartebeest; it reaches Klipspringer only through
 Klipspringer's CLI.
 
