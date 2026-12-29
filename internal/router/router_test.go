@@ -179,33 +179,76 @@ func TestEntryRefusesAnUnknownCheck(t *testing.T) {
 	}
 }
 
-// A probe a machine may name must be registered, not merely defined: an
-// unregistered one refuses every transition that names it.
-func TestPlanRevisionBudgetIsRegistered(t *testing.T) {
-	if !KnownCheck("plan-revision-budget") {
-		t.Fatal("plan-revision-budget is not a registered check")
+// A budget requirement is resolved from the client's machine declaration, not
+// from a probe name baked into the router.
+func TestBudgetCheckIsDeclaredByMachine(t *testing.T) {
+	document := &machine.Machine{
+		States: map[string]machine.State{"custom-step": {Exit: []string{"custom.done"}}},
+		Budgets: map[string]machine.Budget{
+			"custom-budget": {TargetStep: "custom-step", Limit: 2},
+		},
+	}
+	if !KnownCheckFor(document, "budget:custom-budget") {
+		t.Fatal("declared budget check is not known")
+	}
+	if KnownCheckFor(document, "budget:missing-budget") {
+		t.Fatal("undeclared budget check was reported known")
+	}
+	if KnownCheckFor(&machine.Machine{}, "budget:custom-budget") {
+		t.Fatal("budget check was known without its declaration")
+	}
+	edge := machine.Edge{To: "custom-step", Requires: []machine.Requirement{
+		{Condition: "P1", Check: "budget:custom-budget"},
+	}}
+	if err := Entry(context.Background(), edge, Env{Machine: document}); err != nil {
+		t.Fatalf("declared budget refused an unspent machine: %v", err)
 	}
 }
 
-// The plan loop is bounded by the machine, not only by the reviewer's prose:
-// the initial plan and planRevisionsAllowed revisions are allowed, and the run
-// after them is refused however the edge was declared. The number is the
-// constant, not a literal: the test pinned 2 and a real plan needed 3.
-func TestPlanRevisionBudgetRefusesTheRunPastItsRevisions(t *testing.T) {
-	plans := func(count int) []Evidence {
-		history := make([]Evidence, count)
-		for index := range history {
-			history[index] = Evidence{Name: "plan.accepted"}
-		}
-		return history
+// A step budget counts completed visits to its declared target step: evidence
+// from another state does not spend it, and the run at the limit is refused.
+func TestDeclaredBudgetCountsCompletedTargetStepVisits(t *testing.T) {
+	document := &machine.Machine{
+		States: map[string]machine.State{"custom-step": {Exit: []string{"custom.done"}}},
+		Budgets: map[string]machine.Budget{
+			"custom-budget": {TargetStep: "custom-step", Limit: 2, Description: "custom visits"},
+		},
 	}
-	for count := 0; count <= planRevisionsAllowed; count++ {
-		if err := probePlanRevisionBudget(context.Background(), Env{History: plans(count)}); err != nil {
-			t.Fatalf("%d accepted plans failed the probe: %v", count, err)
+	history := func(count int) []Evidence {
+		items := make([]Evidence, count)
+		for index := range items {
+			items[index] = Evidence{Name: "custom.done"}
+		}
+		return items
+	}
+	for count := 0; count < 2; count++ {
+		if err := probeBudget(context.Background(), Env{Machine: document, History: history(count)}, "custom-budget"); err != nil {
+			t.Fatalf("%d completed visits failed the budget: %v", count, err)
 		}
 	}
-	if err := probePlanRevisionBudget(context.Background(), Env{History: plans(planRevisionsAllowed + 1)}); err == nil {
-		t.Fatalf("planning run %d passed the revise budget", planRevisionsAllowed+1)
+	err := probeBudget(context.Background(), Env{Machine: document, History: history(2)}, "custom-budget")
+	if err == nil {
+		t.Fatal("a route at its declared budget was allowed another visit")
+	}
+	for _, want := range []string{`budget "custom-budget" exhausted`, "2 of 2", `"custom-step"`, "custom visits"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if err := probeBudget(context.Background(), Env{Machine: document, History: []Evidence{
+		{Name: "other.evidence"}, {Name: "plan.accepted"},
+	}}, "custom-budget"); err != nil {
+		t.Fatalf("unrelated evidence spent the budget: %v", err)
+	}
+}
+
+// The old probe names remain only for frozen machine documents until Phase 4
+// removes the compatibility path.
+func TestLegacyBudgetProbesRemainRegistered(t *testing.T) {
+	for _, name := range []string{"plan-revision-budget", "route-cycle-budget"} {
+		if !KnownCheck(name) {
+			t.Fatalf("legacy probe %s is not registered", name)
+		}
 	}
 }
 
@@ -250,16 +293,25 @@ func TestExplainReportsOpenShutAndUnverifiable(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(directory, ".git"), 0700); err != nil {
 		t.Fatalf("fixture: %v", err)
 	}
+	document := &machine.Machine{
+		States: map[string]machine.State{
+			"planning": {Exit: []string{"plan.accepted"}},
+			"planned":  {Agents: []string{"agent-planning"}},
+		},
+		Budgets: map[string]machine.Budget{
+			"planning-visits": {TargetStep: "planning", Limit: 4, Description: "planning visits"},
+		},
+	}
 	edge := machine.Edge{To: "planned", Requires: []machine.Requirement{
 		{Condition: "agent-planning:P2", Check: "checkout-present"},
-		{Condition: "agent-plan-reviewer:two-revise-cycles", Check: "plan-revision-budget"},
+		{Condition: "agent-planning:P5", Check: "budget:planning-visits"},
 		{Condition: "P3", Check: "vibes"},
 	}}
-	spent := make([]Evidence, planRevisionsAllowed+1)
+	spent := make([]Evidence, 4)
 	for index := range spent {
 		spent[index] = Evidence{Name: "plan.accepted"}
 	}
-	statuses := Explain(context.Background(), edge, Env{Cwd: directory, History: spent})
+	statuses := Explain(context.Background(), edge, Env{Cwd: directory, Machine: document, History: spent})
 	if len(statuses) != 3 {
 		t.Fatalf("Explain returned %d statuses, want 3", len(statuses))
 	}
@@ -267,48 +319,13 @@ func TestExplainReportsOpenShutAndUnverifiable(t *testing.T) {
 		t.Fatalf("checkout-present reported shut: %+v", statuses[0])
 	}
 	if statuses[1].Satisfied || statuses[1].Unverifiable {
-		t.Fatalf("a spent revise budget reported usable: %+v", statuses[1])
+		t.Fatalf("a spent declared budget reported usable: %+v", statuses[1])
 	}
-	if !strings.Contains(statuses[1].Detail, "revise cycles") {
+	if !strings.Contains(statuses[1].Detail, "budget \"planning-visits\" exhausted") {
 		t.Fatalf("the shut gate does not say why: %+v", statuses[1])
 	}
 	if !statuses[2].Unverifiable || statuses[2].Satisfied {
 		t.Fatalf("an undecidable check reported usable: %+v", statuses[2])
-	}
-}
-
-// The route cycle budget is a cost guard: after routeCyclesAllowed dispositions
-// a route may still accept, deliver or abandon, but not go back to planning or
-// implementation. On 2026-12-12 one change whose code never failed a review spent
-// five routes and its review cycles because the loop had no counter but the plan
-// revisions', and a plan can be approved and still come back.
-func TestRouteCycleBudgetRefusesAnotherLoop(t *testing.T) {
-	history := func(count int) []Evidence {
-		items := make([]Evidence, count)
-		for index := range items {
-			items[index] = Evidence{Name: "findings.disposed"}
-		}
-		return items
-	}
-	for count := 0; count < routeCyclesAllowed; count++ {
-		if err := probeRouteCycleBudget(context.Background(), Env{History: history(count)}); err != nil {
-			t.Fatalf("%d dispositions failed the probe: %v", count, err)
-		}
-	}
-	err := probeRouteCycleBudget(context.Background(), Env{History: history(routeCyclesAllowed)})
-	if err == nil {
-		t.Fatal("a route past its cycle budget was allowed another loop")
-	}
-	for _, want := range []string{"review cycles", "accept the work", "cut a new route", "abandon"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("the refusal does not say %q: %v", want, err)
-		}
-	}
-	// Other evidence does not spend the budget.
-	if err := probeRouteCycleBudget(context.Background(), Env{History: []Evidence{
-		{Name: "plan.accepted"}, {Name: "feature-review.verdict"}, {Name: "pull-request.opened"},
-	}}); err != nil {
-		t.Fatalf("unrelated evidence spent the cycle budget: %v", err)
 	}
 }
 

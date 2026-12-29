@@ -781,7 +781,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			resume += decisionSection(options.Decision)
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
-			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, position.convergence, resume), 0600); err != nil {
+			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, Machine: machineDocument, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, position.convergence, resume), 0600); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
 				fmt.Errorf("write step prompt: %w", err))
 		}
@@ -1523,7 +1523,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return halt(err)
 			}
 			if next == decision.To {
-				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, History: position.history, InstanceDir: instanceDir}); err != nil {
+				if err := router.Entry(ctx, decision.Edge, router.Env{Cwd: planning.Cwd, Machine: machineDocument, History: position.history, InstanceDir: instanceDir}); err != nil {
 					return halt(err)
 				}
 				visitPlanCheck, err = planCheckRecordForEdge(decision.Edge, planning.Cwd, instanceDir)

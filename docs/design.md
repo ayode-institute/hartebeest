@@ -345,6 +345,14 @@ Rules:
 - `maxVisits` bounds loops, so a fix or revision cycle is expressible without
   permitting an unbounded route. It counts **completions** of a state, so
   `maxVisits: 6` allows the initial pass and five revisits.
+- **`budgets` declares client-owned step limits.** Each budget names a
+  `targetStep` (a declared state), a positive `limit`, and optional
+  `description` and `waivable` fields. Completed visits to `targetStep` are
+  counted from its accepted exit evidence; an edge requirement
+  `{"condition": "...", "check": "budget:<id>"}` refuses entry when completed
+  visits reach `limit`. The router has no hardcoded step-budget constants and
+  targets a state, not an agent name, because one agent may serve several states.
+  Legacy probe names remain only for frozen pre-budget machine documents.
 - **`requireHandoff` makes every non-terminal step leave a brief** for the phase
   its evidence routes to: what is now true, what that phase must satisfy, what it
   must not reopen, what to read and why. The brief is bounded (8 KiB, 1200-char

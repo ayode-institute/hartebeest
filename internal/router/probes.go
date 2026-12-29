@@ -116,68 +116,6 @@ func probePlanApproved(_ context.Context, env Env) error {
 	return nil
 }
 
-// planRevisionsAllowed is how many times a route may return to planning after
-// its initial plan. The plan reviewer's contract allows a plan a fixed number of
-// revise cycles, but maxVisits bounds the visits to one state, not the
-// plan -> review -> disposition cycle: a run can return to planning on every
-// disposition without ever exhausting one state's budget. This bound makes the
-// contract true of the machine and not only of prose.
-//
-// It is four, not two, on the evidence of 2026-12-12: every route that reached a
-// third plan that night was converging — each review's findings were real, each
-// revision closed them — and every one of them died at "the plan has used its two
-// revise cycles" with a plan one wording pass from approval. The guard against
-// thrash is the repeated-finding rule (the same id across two reviews routes to
-// disposition), not the count: a count that stops converging work costs a whole
-// route to save a plan.
-const planRevisionsAllowed = 4
-
-// routeCyclesAllowed is how many dispositions one route may spend. A disposition
-// is where a review hands the decision owner a choice: revise the plan, fix the
-// code, or end the route. Each one costs two agent sessions, and a route that
-// keeps returning to a review instead of deciding is the shape that spent five
-// routes and a hundred dollars on one change whose code never failed a review
-// (2026-12-12). The cap does not stop a route from MOVING: it refuses only the
-// edges that go back to planning or implementation, so accept, deliver and
-// abandon stay open.
-const routeCyclesAllowed = 6
-
-// probeRouteCycleBudget refuses another loop once the route has spent its
-// dispositions, and names the three exits that remain. It is a cost guard, not a
-// quality one: the repeated-finding rule still decides whether a review is
-// converging.
-func probeRouteCycleBudget(_ context.Context, env Env) error {
-	dispositions := 0
-	for _, item := range env.History {
-		if item.Name == "findings.disposed" {
-			dispositions++
-		}
-	}
-	if dispositions >= routeCyclesAllowed {
-		return fmt.Errorf("the route has spent %d of its %d review cycles; a decision owner must accept the work, cut a new route, or abandon — another review cycle is not progress",
-			dispositions, routeCyclesAllowed)
-	}
-	return nil
-}
-
-// probePlanRevisionBudget requires a return to planning to be inside that
-// budget. The run's own evidence names every plan it accepted, so the count is
-// the run's record: the first plan.accepted is the initial plan and each later
-// one is a return to planning.
-func probePlanRevisionBudget(_ context.Context, env Env) error {
-	plans := 0
-	for _, item := range env.History {
-		if item.Name == "plan.accepted" {
-			plans++
-		}
-	}
-	if revisions := plans - 1; plans > 0 && revisions >= planRevisionsAllowed {
-		return fmt.Errorf("the plan has used %d of its %d revise cycles; accept it or abandon the route",
-			revisions, planRevisionsAllowed)
-	}
-	return nil
-}
-
 // probePlanCheck enforces the repository checker's structured result. Prompt
 // explanation defers it: only entry has the final plan.accepted and a visit
 // directory in which to install the immutable per-visit artifact.
@@ -600,8 +538,3 @@ func disposedItems(document any) (map[string]disposedItem, error) {
 	}
 	return items, nil
 }
-
-// PlanRevisionsAllowed reports the machine's plan-revision budget, so a caller
-// that must spend it (a prompt fixture, an operator report) can ask instead of
-// restating a number that is allowed to change.
-func PlanRevisionsAllowed() int { return planRevisionsAllowed }

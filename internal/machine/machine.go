@@ -88,6 +88,17 @@ type Convergence struct {
 	Route       string   `json:"route"`
 }
 
+// Budget bounds completed visits to one declared state. TargetStep names the
+// state whose accepted exit evidence is counted; Limit is the maximum number of
+// completed visits allowed. The client's machine declares the policy and the
+// router enforces it through a "budget:<id>" requirement.
+type Budget struct {
+	TargetStep  string `json:"targetStep"`
+	Limit       int    `json:"limit"`
+	Description string `json:"description,omitempty"`
+	Waivable    bool   `json:"waivable,omitempty"`
+}
+
 // Guard is one machine-owned condition over the exit evidence a state produced.
 // A guard names an evidence item, a dotted field inside that item's artifact
 // document, and the value(s) the field must hold for the edge to fire.
@@ -139,13 +150,14 @@ func (e *Edge) UnmarshalJSON(data []byte) error {
 
 // Machine is a declared state machine.
 type Machine struct {
-	Version        int              `json:"version"`
-	ID             string           `json:"id"`
-	Start          string           `json:"start"`
-	States         map[string]State `json:"states"`
-	TerminalStates []string         `json:"terminalStates"`
-	HoldingStates  []string         `json:"holdingStates,omitempty"`
-	MaxVisits      int              `json:"maxVisits"`
+	Version        int               `json:"version"`
+	ID             string            `json:"id"`
+	Start          string            `json:"start"`
+	States         map[string]State  `json:"states"`
+	Budgets        map[string]Budget `json:"budgets,omitempty"`
+	TerminalStates []string          `json:"terminalStates"`
+	HoldingStates  []string          `json:"holdingStates,omitempty"`
+	MaxVisits      int               `json:"maxVisits"`
 	// RequireHandoff makes every non-terminal step owe the phase its evidence
 	// routes to a brief. A machine whose steps have nothing to hand on leaves it
 	// unset; this repository's delivery process sets it, so a phase cannot leave
@@ -260,10 +272,64 @@ func (m *Machine) validate() error {
 			return err
 		}
 	}
+	if err := m.validateBudgets(); err != nil {
+		return err
+	}
 	if err := m.reachableFromStart(); err != nil {
 		return err
 	}
 	return m.reachesTerminal()
+}
+
+// validateBudgets checks the client-declared step budgets and every
+// "budget:<id>" requirement that names one.
+func (m *Machine) validateBudgets() error {
+	for id, budget := range m.Budgets {
+		if !idPattern.MatchString(id) {
+			return refuse("budget %q must match %s", id, idPattern)
+		}
+		if strings.TrimSpace(budget.TargetStep) == "" {
+			return refuse("budget %q names no targetStep", id)
+		}
+		target, ok := m.States[budget.TargetStep]
+		if !ok {
+			return refuse("budget %q targetStep %q is not a declared state", id, budget.TargetStep)
+		}
+		if budget.Limit < 1 {
+			return refuse("budget %q limit must be at least 1", id)
+		}
+		// A budget counts accepted evidence, so its target state's exit evidence
+		// must identify that state alone; shared evidence would count another
+		// state's completions as this budget's visits.
+		for otherName, other := range m.States {
+			if otherName == budget.TargetStep {
+				continue
+			}
+			for _, evidence := range target.Exit {
+				if containsString(other.Exit, evidence) {
+					return refuse("budget %q targetStep %q shares exit evidence %q with state %q; counting would be ambiguous",
+						id, budget.TargetStep, evidence, otherName)
+				}
+			}
+		}
+	}
+	for name, state := range m.States {
+		for _, edge := range state.Next {
+			for index, requirement := range edge.Requires {
+				if !strings.HasPrefix(requirement.Check, "budget:") {
+					continue
+				}
+				id := strings.TrimPrefix(requirement.Check, "budget:")
+				if id == "" {
+					return refuse("state %q edge -> %q requirement %d names an empty budget reference", name, edge.To, index+1)
+				}
+				if _, ok := m.Budgets[id]; !ok {
+					return refuse("state %q edge -> %q requirement %d names undeclared budget %q", name, edge.To, index+1, id)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // evidenceTypes is closed: a declared field type must be one the validator can
