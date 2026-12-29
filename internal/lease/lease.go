@@ -39,6 +39,10 @@ type Client interface {
 	Release(ctx context.Context, req kudu.ReleaseRequest) (kudu.ReleaseResult, error)
 	Shrink(ctx context.Context, req kudu.ShrinkRequest) (kudu.ShrinkResult, error)
 	Expand(ctx context.Context, req kudu.ExpandRequest) (kudu.ExpandResult, error)
+	Enqueue(ctx context.Context, req kudu.EnqueueRequest) (kudu.EnqueueResult, error)
+	Claim(ctx context.Context, req kudu.ClaimRequest) (kudu.ClaimResult, error)
+	RenewWait(ctx context.Context, req kudu.RenewWaitRequest) (kudu.RenewWaitResult, error)
+	CancelWait(ctx context.Context, req kudu.CancelWaitRequest) (kudu.CancelWaitResult, error)
 }
 
 var (
@@ -85,6 +89,8 @@ type Holder struct {
 
 	stopRenew chan struct{}
 	renewDone chan struct{}
+
+	tickets map[string]*queueTicket
 }
 
 // Option configures a holder.
@@ -149,7 +155,10 @@ func (h *Holder) notify() {
 
 // New returns a holder that has not yet acquired anything.
 func New(client Client, options ...Option) *Holder {
-	holder := &Holder{client: client, ttl: DefaultTTL, now: time.Now, logf: func(string, ...any) {}}
+	holder := &Holder{
+		client: client, ttl: DefaultTTL, now: time.Now, logf: func(string, ...any) {},
+		tickets: map[string]*queueTicket{},
+	}
 	for _, option := range options {
 		option(holder)
 	}
@@ -257,10 +266,16 @@ func (h *Holder) ensure(ctx context.Context, keys []string, holder kudu.HolderIn
 		return "", fmt.Errorf("lease: acquire %v: %w", normalized, err)
 	}
 
+	h.adoptGrant(grant, normalized)
+	return grant.Lease.ID, nil
+}
+
+// adoptGrant publishes a newly granted lease and starts its renewer.
+func (h *Holder) adoptGrant(grant kudu.Grant, keys []string) {
 	h.mu.Lock()
 	h.id = grant.Lease.ID
 	h.token = grant.Token
-	h.keys = normalized
+	h.keys = append([]string(nil), keys...)
 	h.acquiredAt = grant.Lease.AcquiredAt
 	if h.acquiredAt.IsZero() {
 		h.acquiredAt = h.now().UTC()
@@ -271,10 +286,9 @@ func (h *Holder) ensure(ctx context.Context, keys []string, holder kudu.HolderIn
 	stopRenew, renewDone := h.stopRenew, h.renewDone
 	h.mu.Unlock()
 
-	h.logf("lease %s held for %v, ttl %s", grant.Lease.ID, normalized, h.ttl)
+	h.logf("lease %s held for %v, ttl %s", grant.Lease.ID, keys, h.ttl)
 	h.notify()
 	go h.renew(stopRenew, renewDone)
-	return grant.Lease.ID, nil
 }
 
 // Shrink drops keys from the held set, for a plan whose segment finishes with
@@ -336,14 +350,16 @@ func (h *Holder) Release(ctx context.Context) error {
 	id, token := h.id, h.token
 	stopRenew, renewDone := h.stopRenew, h.renewDone
 	h.stopRenew, h.renewDone = nil, nil
+	tickets := h.takeTicketsLocked()
 	h.mu.Unlock()
 	if stopRenew != nil {
 		close(stopRenew)
 		<-renewDone
 	}
+	cancelErr := h.cancelTickets(ctx, tickets)
 	if id == "" {
 		h.notify()
-		return nil
+		return cancelErr
 	}
 	// The hold is still published until the store confirms the release: a reader
 	// must not show "none" while the lease still prevents a sibling. The renewer
@@ -358,7 +374,7 @@ func (h *Holder) Release(ctx context.Context) error {
 	h.mu.Unlock()
 	h.notify()
 	h.logf("lease %s released", id)
-	return nil
+	return cancelErr
 }
 
 // renew extends the lease at a third of its TTL until the hold is released or

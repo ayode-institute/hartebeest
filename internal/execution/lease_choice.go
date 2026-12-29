@@ -9,6 +9,7 @@ package execution
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -543,14 +544,49 @@ func flattenCandidateBlockers(candidates []LeasePendingCandidate) []LeaseBlocker
 	return blockers
 }
 
+// leaseQueueSummary describes one candidate's queue ticket or waiters-ahead
+// position, or the empty string when the candidate is waiting only on a lease.
+func leaseQueueSummary(candidate LeasePendingCandidate) string {
+	var parts []string
+	if candidate.TicketID != "" {
+		parts = append(parts, "queued ticket "+candidate.TicketID)
+		if candidate.Position > 0 {
+			parts = append(parts, fmt.Sprintf("position %d", candidate.Position))
+		}
+		if candidate.WaitersAhead > 0 {
+			parts = append(parts, fmt.Sprintf("waiters ahead %d", candidate.WaitersAhead))
+		}
+		if candidate.TicketExpiresAt != "" {
+			parts = append(parts, "expires "+candidate.TicketExpiresAt)
+		}
+	} else if candidate.WaitersAhead > 0 {
+		parts = append(parts, fmt.Sprintf("waiting behind %d earlier queue ticket(s)", candidate.WaitersAhead))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// leaseCandidateSummary combines blockers and queue state for one candidate.
+func leaseCandidateSummary(candidate LeasePendingCandidate) string {
+	blockers := leaseBlockerSummary(candidate.Blockers)
+	queue := leaseQueueSummary(candidate)
+	if queue == "" {
+		return blockers
+	}
+	if len(candidate.Blockers) == 0 {
+		return queue
+	}
+	return blockers + "; " + queue
+}
+
 // leaseCandidatesSummary states every candidate's keys and blockers. A fixed
-// route with one candidate yields the same summary as leaseBlockerSummary.
+// route with one candidate yields the same summary as leaseBlockerSummary when
+// no queue ticket is involved.
 func leaseCandidatesSummary(candidates []LeasePendingCandidate) string {
 	if len(candidates) == 0 {
 		return "the store reported no blocker"
 	}
 	if len(candidates) == 1 && len(candidates[0].Choices) == 0 {
-		return leaseBlockerSummary(candidates[0].Blockers)
+		return leaseCandidateSummary(candidates[0])
 	}
 	parts := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -562,7 +598,7 @@ func leaseCandidatesSummary(candidates []LeasePendingCandidate) string {
 			}
 			label = "[" + strings.Join(choices, ", ") + "] " + label
 		}
-		parts = append(parts, label+": "+leaseBlockerSummary(candidate.Blockers))
+		parts = append(parts, label+": "+leaseCandidateSummary(candidate))
 	}
 	return strings.Join(parts, "; ")
 }

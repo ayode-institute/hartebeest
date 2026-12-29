@@ -9,6 +9,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,11 +24,22 @@ import (
 	"github.com/ayode-institute/kudu"
 )
 
+type scriptedTicket struct {
+	keys      []string
+	token     string
+	position  int
+	expiresAt time.Time
+}
+
 type scriptedLease struct {
 	mu       sync.Mutex
 	acquires [][]string
 	held     []string
 	acquire  func(req kudu.AcquireRequest) (kudu.Grant, error)
+	tickets  map[string]*scriptedTicket
+	nextID   int
+	cancels  []kudu.CancelWaitRequest
+	claims   []kudu.ClaimRequest
 }
 
 func grantLease() kudu.Grant {
@@ -52,6 +64,94 @@ func (s *scriptedLease) Acquire(_ context.Context, req kudu.AcquireRequest) (kud
 
 func (s *scriptedLease) Renew(context.Context, kudu.RenewRequest) (kudu.RenewResult, error) {
 	return kudu.RenewResult{}, nil
+}
+
+func (s *scriptedLease) Enqueue(_ context.Context, req kudu.EnqueueRequest) (kudu.EnqueueResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tickets == nil {
+		s.tickets = map[string]*scriptedTicket{}
+	}
+	s.nextID++
+	id := "tkt_" + string(rune('0'+s.nextID))
+	token := "qtok_" + string(rune('0'+s.nextID))
+	expires := time.Now().Add(req.WaitTTL)
+	s.tickets[id] = &scriptedTicket{
+		keys: append([]string(nil), req.Resources...), token: token, position: s.nextID, expiresAt: expires,
+	}
+	view := kudu.WaitTicketView{
+		WaitTicket: kudu.WaitTicket{ID: id, ExpiresAt: expires},
+		Position:   s.nextID,
+	}
+	return kudu.EnqueueResult{Ticket: view, Token: token}, nil
+}
+
+func (s *scriptedLease) Claim(_ context.Context, req kudu.ClaimRequest) (kudu.ClaimResult, error) {
+	s.mu.Lock()
+	ticket := s.tickets[req.TicketID]
+	if ticket == nil || ticket.token != req.Token {
+		s.mu.Unlock()
+		return kudu.ClaimResult{}, kudu.ErrWaitNotFound
+	}
+	keys := append([]string(nil), ticket.keys...)
+	s.claims = append(s.claims, req)
+	s.acquires = append(s.acquires, append([]string(nil), keys...))
+	callback := s.acquire
+	s.mu.Unlock()
+	view := func() kudu.WaitTicketView {
+		return kudu.WaitTicketView{WaitTicket: kudu.WaitTicket{ID: req.TicketID, ExpiresAt: ticket.expiresAt}, Position: ticket.position}
+	}
+	if callback != nil {
+		grant, err := callback(kudu.AcquireRequest{Resources: append([]string(nil), keys...)})
+		if err != nil {
+			var denied *kudu.DeniedError
+			if errors.As(err, &denied) {
+				return kudu.ClaimResult{Ticket: ptrTicket(view()), Blockers: denied.Blockers}, nil
+			}
+			var queueErr *kudu.QueueRequiredError
+			if errors.As(err, &queueErr) {
+				return kudu.ClaimResult{Ticket: ptrTicket(view()), WaitersAhead: len(queueErr.Waiters)}, nil
+			}
+			return kudu.ClaimResult{}, err
+		}
+		s.mu.Lock()
+		s.held = append([]string(nil), keys...)
+		delete(s.tickets, req.TicketID)
+		s.mu.Unlock()
+		lease := grant.Lease
+		return kudu.ClaimResult{Granted: true, Lease: &lease, Token: grant.Token}, nil
+	}
+	s.mu.Lock()
+	s.held = append([]string(nil), keys...)
+	delete(s.tickets, req.TicketID)
+	s.mu.Unlock()
+	lease := grantLease().Lease
+	return kudu.ClaimResult{Granted: true, Lease: &lease, Token: "tok"}, nil
+}
+
+func ptrTicket(view kudu.WaitTicketView) *kudu.WaitTicketView { return &view }
+
+func (s *scriptedLease) RenewWait(_ context.Context, req kudu.RenewWaitRequest) (kudu.RenewWaitResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ticket := s.tickets[req.TicketID]
+	if ticket == nil || ticket.token != req.Token {
+		return kudu.RenewWaitResult{}, kudu.ErrWaitNotFound
+	}
+	ticket.expiresAt = time.Now().Add(req.TTL)
+	view := kudu.WaitTicketView{WaitTicket: kudu.WaitTicket{ID: req.TicketID, ExpiresAt: ticket.expiresAt}, Position: ticket.position}
+	return kudu.RenewWaitResult{Ticket: view}, nil
+}
+
+func (s *scriptedLease) CancelWait(_ context.Context, req kudu.CancelWaitRequest) (kudu.CancelWaitResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancels = append(s.cancels, req)
+	if ticket := s.tickets[req.TicketID]; ticket != nil && ticket.token == req.Token {
+		delete(s.tickets, req.TicketID)
+		return kudu.CancelWaitResult{}, nil
+	}
+	return kudu.CancelWaitResult{}, kudu.ErrWaitNotFound
 }
 
 func (s *scriptedLease) Release(context.Context, kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
@@ -322,6 +422,9 @@ func TestLeaseChoicePendingRetriesAllCandidatesAndReportsEveryBlocker(t *testing
 				len(record.Pending.Candidates[1].Blockers) != 1 || record.Pending.Candidates[1].Blockers[0].Resource != "resource-b" {
 				t.Fatalf("pending candidates = %+v, want blockers for both", record.Pending.Candidates)
 			}
+			if len(record.Pending.Tickets) != 2 || record.Pending.Tickets[0].TicketID == "" || record.Pending.Tickets[1].TicketID == "" {
+				t.Fatalf("pending tickets = %+v, want one ticket per candidate", record.Pending.Tickets)
+			}
 			pendingSeen = true
 		}
 		if attempt <= 2 {
@@ -346,6 +449,9 @@ func TestLeaseChoicePendingRetriesAllCandidatesAndReportsEveryBlocker(t *testing
 	acquires := client.recorded()
 	if len(acquires) != 4 {
 		t.Fatalf("acquisitions = %v, want four (alpha,beta denied then alpha denied, beta granted)", acquires)
+	}
+	if len(client.cancels) != 1 {
+		t.Fatalf("cancels = %+v, want the losing candidate ticket canceled", client.cancels)
 	}
 }
 

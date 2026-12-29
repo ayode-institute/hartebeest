@@ -9,6 +9,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -70,6 +71,22 @@ func readyLeaseID(t *testing.T, runDir, step string) string {
 		t.Fatalf("decode %s ready: %v", step, err)
 	}
 	return ready.LeaseID
+}
+
+func (r *recordingLease) Enqueue(context.Context, kudu.EnqueueRequest) (kudu.EnqueueResult, error) {
+	return kudu.EnqueueResult{}, errors.New("recordingLease: queue not configured")
+}
+
+func (r *recordingLease) Claim(context.Context, kudu.ClaimRequest) (kudu.ClaimResult, error) {
+	return kudu.ClaimResult{}, errors.New("recordingLease: queue not configured")
+}
+
+func (r *recordingLease) RenewWait(context.Context, kudu.RenewWaitRequest) (kudu.RenewWaitResult, error) {
+	return kudu.RenewWaitResult{}, errors.New("recordingLease: queue not configured")
+}
+
+func (r *recordingLease) CancelWait(context.Context, kudu.CancelWaitRequest) (kudu.CancelWaitResult, error) {
+	return kudu.CancelWaitResult{}, errors.New("recordingLease: queue not configured")
 }
 
 func (r *recordingLease) recorded() ([]kudu.AcquireRequest, []kudu.ReleaseRequest) {
