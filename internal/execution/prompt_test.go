@@ -90,30 +90,34 @@ func TestStepPromptOmitsTheContractWithoutGuards(t *testing.T) {
 	}
 }
 
-// The dispatcher chooses the disposition. A spent revise budget must be visible
-// in its prompt before it chooses, because the router enforces it only at entry
-// and a shut door stops the route instead of re-routing it.
+// The dispatcher chooses the disposition. A spent declared budget must be
+// visible in its prompt before it chooses, because the router enforces it only
+// at entry and a shut door stops the route instead of re-routing it.
 func TestStepPromptShowsAShutGateBeforeTheChoice(t *testing.T) {
 	state := machine.State{
 		Agents: []string{"dispatcher"}, Exit: []string{"findings.disposed"},
 		Next: []machine.Edge{{To: "planned", Requires: []machine.Requirement{
-			{Condition: "agent-plan-reviewer:two-revise-cycles", Check: "plan-revision-budget"},
+			{Condition: "agent-planning:P5", Check: "budget:planning-visits"},
 		}}},
 	}
-	document := &machine.Machine{States: map[string]machine.State{
-		"disposition": state,
-		"planned":     {Agents: []string{"agent-planning"}},
-	}}
-	// Spend the machine's budget, whatever it is: a fixture that hard-codes the
-	// count hides the prompt's behaviour whenever the count changes.
-	spent := make([]router.Evidence, router.PlanRevisionsAllowed()+1)
+	document := &machine.Machine{
+		States: map[string]machine.State{
+			"disposition": state,
+			"planning":    {Agents: []string{"agent-planning"}, Exit: []string{"plan.accepted"}},
+			"planned":     {Agents: []string{"agent-planning"}},
+		},
+		Budgets: map[string]machine.Budget{
+			"planning-visits": {TargetStep: "planning", Limit: 4, Description: "planning visits"},
+		},
+	}
+	spent := make([]router.Evidence, 4)
 	for index := range spent {
 		spent[index] = router.Evidence{Name: "plan.accepted"}
 	}
 	prompt := string(stepPrompt("disposition-1", "disposition",
 		route.Step{Agent: "dispatcher", Objective: "dispose"}, state, document,
 		router.Env{History: spent}, "/tmp/instance", "", "", nil, nil, nil, ""))
-	if !strings.Contains(prompt, "gate SHUT") || !strings.Contains(prompt, "revise cycles") {
+	if !strings.Contains(prompt, "gate SHUT") || !strings.Contains(prompt, `budget "planning-visits" exhausted`) {
 		t.Fatalf("the prompt hides a shut gate:\n%s", prompt)
 	}
 	fresh := string(stepPrompt("disposition-1", "disposition",

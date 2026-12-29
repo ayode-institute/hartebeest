@@ -665,6 +665,23 @@ hit has not achieved the goal, so it escalates rather than closing. `maxVisits`
 bounds a loop, so a fix cycle is expressible without permitting an unbounded
 route.
 
+A machine may also declare client-owned step `budgets`: each budget names a
+`targetStep` (a declared state), a positive `limit`, and optional `description`
+and `waivable` fields. `targetStep` is counted from completed visits recorded by
+that state's accepted exit evidence; a requirement with `check: "budget:<id>"`
+refuses entry once the completed visits reach `limit`. For example:
+
+```json
+"budgets": {
+  "planning-visits": {"targetStep": "planning", "limit": 4, "description": "planning visits"}
+}
+```
+
+The limit and target belong to the client's machine; the router contains no
+step-specific budget constants. Legacy probe names `plan-revision-budget` and
+`route-cycle-budget` remain only as a compatibility path for machines frozen
+before declared budgets; their removal is tracked by Phase 4 (#8935).
+
 A **route** is one planned walk through that machine, produced by the
 configuration's special agent — the route planner. It is untrusted: strict
 decode, bounded size, validated against the machine and the configuration, and

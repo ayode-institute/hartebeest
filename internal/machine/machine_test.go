@@ -230,3 +230,42 @@ func TestEvidenceShapeDeclarations(t *testing.T) {
 		t.Fatal("an unchecked type name was accepted")
 	}
 }
+
+func TestStepBudgetsAreParsedAndValidated(t *testing.T) {
+	document := strings.Replace(valid, `"maxVisits": 3`, `"budgets": {
+    "planning-visits": {"targetStep": "plan", "limit": 4, "description": "planning visits", "waivable": true}
+  }, "maxVisits": 3`, 1)
+	m, err := Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	budget, ok := m.Budgets["planning-visits"]
+	if !ok || budget.TargetStep != "plan" || budget.Limit != 4 || budget.Description != "planning visits" || !budget.Waivable {
+		t.Fatalf("budget = %+v, ok = %v", budget, ok)
+	}
+	cases := []struct {
+		name   string
+		body   string
+		expect string
+	}{
+		{"missing target step", strings.Replace(valid, `"maxVisits": 3`, `"budgets": {"b": {"limit": 2}}, "maxVisits": 3`, 1), "names no targetStep"},
+		{"undeclared target step", strings.Replace(valid, `"maxVisits": 3`, `"budgets": {"b": {"targetStep": "ghost", "limit": 2}}, "maxVisits": 3`, 1), "not a declared state"},
+		{"zero limit", strings.Replace(valid, `"maxVisits": 3`, `"budgets": {"b": {"targetStep": "plan", "limit": 0}}, "maxVisits": 3`, 1), "at least 1"},
+		{"undeclared budget reference", strings.Replace(valid, `"next": ["plan"], "exit": ["issue.selected"]`, `"next": [{"to": "plan", "requires": [{"condition": "P1", "check": "budget:missing"}]}], "exit": ["issue.selected"]`, 1), "undeclared budget"},
+		{"shared exit evidence", strings.Replace(valid, `"exit": ["change.checkpointed"]`, `"exit": ["plan.accepted"]`, 1), "shares exit evidence"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if test.name == "shared exit evidence" {
+				test.body = strings.Replace(test.body, `"maxVisits": 3`, `"budgets": {"b": {"targetStep": "plan", "limit": 2}}, "maxVisits": 3`, 1)
+			}
+			_, err := Parse([]byte(test.body))
+			if !errors.Is(err, ErrMachine) {
+				t.Fatalf("Parse = %v; want ErrMachine", err)
+			}
+			if !strings.Contains(err.Error(), test.expect) {
+				t.Fatalf("refusal = %v; want it to name %q", err, test.expect)
+			}
+		})
+	}
+}

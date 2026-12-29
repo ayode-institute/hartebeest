@@ -21,6 +21,7 @@ import (
 // state that must be left, the evidence that ends it, the brief its predecessor
 // wrote for this phase, and the edges its result will choose between.
 func stepPrompt(id, stateName string, step route.Step, state machine.State, document *machine.Machine, env router.Env, instanceDir, facts, background string, upstream []EvidenceRecord, brief *Handoff, convergence *ConvergenceRecord, resume string) []byte {
+	env.Machine = document
 	terminal := len(state.Next) == 0
 	var builder strings.Builder
 

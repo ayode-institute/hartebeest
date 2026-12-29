@@ -314,6 +314,7 @@ type Probe func(ctx context.Context, env Env) error
 // Env is the run context a probe may inspect.
 type Env struct {
 	Cwd         string
+	Machine     *machine.Machine
 	History     []Evidence
 	InstanceDir string
 	explain     bool
@@ -322,13 +323,13 @@ type Env struct {
 	Judge func(ctx context.Context, condition string) error
 }
 
-// probes is the reviewed set of mechanical checks a machine edge may name.
+// probes is the reviewed set of built-in mechanical checks a machine edge may
+// name. Client-declared step budgets are resolved from the machine's budgets as
+// "budget:<id>" rather than hardcoded here.
 var probes = map[string]Probe{
 	"checkout-present":     probeCheckoutPresent,
 	"checkout-clean":       probeCheckoutClean,
 	"plan-approved":        probePlanApproved,
-	"plan-revision-budget": probePlanRevisionBudget,
-	"route-cycle-budget":   probeRouteCycleBudget,
 	"findings-disposed":    probeFindingsDisposed,
 	"plan-check":           probePlanCheck,
 	"plan-review-routing":  probePlanReviewRouting,
@@ -341,16 +342,100 @@ var probes = map[string]Probe{
 	"delivery-none":        probeDeliveryNone,
 }
 
-// KnownCheck reports whether a requirement's check is one this router can decide.
+// resolveProbe returns the probe a requirement's check names. A "budget:<id>"
+// requirement is resolved from the loaded machine's client-declared budgets.
+func resolveProbe(name string, env Env) (Probe, bool) {
+	if id, ok := strings.CutPrefix(name, "budget:"); ok {
+		if env.Machine == nil {
+			return nil, false
+		}
+		if _, ok := env.Machine.Budgets[id]; !ok {
+			return nil, false
+		}
+		return func(ctx context.Context, env Env) error { return probeBudget(ctx, env, id) }, true
+	}
+	if probe, ok := probes[name]; ok {
+		return probe, true
+	}
+	if probe, ok := legacyProbes[name]; ok {
+		// Deprecated compatibility path for machine documents frozen before
+		// client-declared budgets; removed with the legacy probes.
+		return probe, true
+	}
+	return nil, false
+}
+
+// probeBudget enforces one client-declared completed-visit budget. A completed
+// visit is one accepted item of the target state's declared exit evidence.
+func probeBudget(_ context.Context, env Env, id string) error {
+	if env.Machine == nil {
+		return fmt.Errorf("budget %q requires a machine", id)
+	}
+	budget, ok := env.Machine.Budgets[id]
+	if !ok {
+		return fmt.Errorf("budget %q is not declared", id)
+	}
+	state, ok := env.Machine.States[budget.TargetStep]
+	if !ok {
+		return fmt.Errorf("budget %q targetStep %q is not a declared state", id, budget.TargetStep)
+	}
+	used := 0
+	for _, item := range env.History {
+		for _, evidence := range state.Exit {
+			if item.Name == evidence {
+				used++
+				break
+			}
+		}
+	}
+	if used >= budget.Limit {
+		description := budget.Description
+		if strings.TrimSpace(description) == "" {
+			description = id
+		}
+		return fmt.Errorf("budget %q exhausted (%d of %d completed visits to %q): %s",
+			id, used, budget.Limit, budget.TargetStep, description)
+	}
+	return nil
+}
+
+// KnownCheck reports whether a requirement's check is one this router can
+// decide statically or as a client-declared budget identifier.
 func KnownCheck(name string) bool {
-	_, ok := probes[name]
+	if _, ok := probes[name]; ok {
+		return true
+	}
+	if _, ok := legacyProbes[name]; ok {
+		return true
+	}
+	id, ok := strings.CutPrefix(name, "budget:")
+	return ok && id != ""
+}
+
+// KnownCheckFor reports whether machine can decide name: a built-in check or a
+// budget declared by that machine.
+func KnownCheckFor(m *machine.Machine, name string) bool {
+	if id, ok := strings.CutPrefix(name, "budget:"); ok {
+		if m == nil {
+			return false
+		}
+		_, ok := m.Budgets[id]
+		return ok
+	}
+	if _, ok := probes[name]; ok {
+		return true
+	}
+	_, ok := legacyProbes[name]
 	return ok
 }
 
 // Checks lists the registered probes, sorted for a stable message.
 func Checks() []string {
-	names := make([]string, 0, len(probes))
+	names := make([]string, 0, len(probes)+len(legacyProbes))
 	for name := range probes {
+		names = append(names, name)
+	}
+	for name := range legacyProbes {
 		names = append(names, name)
 	}
 	sortStrings(names)
@@ -362,7 +447,7 @@ func Checks() []string {
 // reported, never rerouted around.
 func Entry(ctx context.Context, edge machine.Edge, env Env) error {
 	for _, requirement := range edge.Requires {
-		probe, ok := probes[requirement.Check]
+		probe, ok := resolveProbe(requirement.Check, env)
 		if !ok {
 			if requirement.Check == "judgement" && env.Judge != nil {
 				if err := env.Judge(ctx, requirement.Condition); err != nil {
@@ -404,7 +489,7 @@ func Explain(ctx context.Context, edge machine.Edge, env Env) []RequirementStatu
 	statuses := make([]RequirementStatus, 0, len(edge.Requires))
 	for _, requirement := range edge.Requires {
 		status := RequirementStatus{Condition: requirement.Condition, Check: requirement.Check}
-		switch probe, ok := probes[requirement.Check]; {
+		switch probe, ok := resolveProbe(requirement.Check, env); {
 		case ok:
 			if err := probe(ctx, env); errors.Is(err, errPlanCheckDeferred) {
 				status.Deferred = true
