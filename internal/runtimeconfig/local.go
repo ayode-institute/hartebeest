@@ -24,16 +24,33 @@ type LocalConfig struct {
 	RegistryDirectory string `json:"registryDirectory"`
 }
 
-// DefaultLocalPath is the operator's Hartebeest configuration file.
+// DefaultLocalPath is Hartebeest's standardized operator configuration file:
+// $XDG_CONFIG_HOME/hartebeest/config.json (default ~/.config/hartebeest/config.json).
 func DefaultLocalPath() string {
-	if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
-		return filepath.Join(base, "hartebeest.json")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	directory := userConfigDir()
+	if directory == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "hartebeest.json")
+	return filepath.Join(directory, "hartebeest", "config.json")
+}
+
+// LegacyLocalPath is the deprecated Hartebeest configuration path from before
+// the standardized ~/.config/hartebeest/ layout.
+func LegacyLocalPath() string {
+	directory := userConfigDir()
+	if directory == "" {
+		return ""
+	}
+	return filepath.Join(directory, "hartebeest.json")
+}
+
+// ResolveLocalPath selects the local configuration path: an explicit override
+// wins, then the standardized path, then the deprecated path if only that exists.
+func ResolveLocalPath(override string) (string, bool) {
+	if value := strings.TrimSpace(override); value != "" {
+		return value, false
+	}
+	return resolveExisting(DefaultLocalPath(), LegacyLocalPath())
 }
 
 // LoadLocal reads the operator configuration. A missing file is empty; a

@@ -56,17 +56,58 @@ type Config struct {
 	ChildEnvironment []Entry  `json:"childEnvironment,omitempty"`
 }
 
-// DefaultPath is the operator's Eland configuration directory. The runtime
-// policy sits beside mcp.json because it belongs to the same host.
-func DefaultPath() string {
-	if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
-		return filepath.Join(base, "eland", "runtime.json")
-	}
-	home, err := os.UserHomeDir()
+func userConfigDir() string {
+	directory, err := os.UserConfigDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".config", "eland", "runtime.json")
+	return directory
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
+
+// resolveExisting prefers the standardized path and falls back to the
+// deprecated path only when the standardized one is absent.
+func resolveExisting(canonical, legacy string) (string, bool) {
+	if canonical != "" && pathExists(canonical) {
+		return canonical, false
+	}
+	if legacy != "" && pathExists(legacy) {
+		return legacy, true
+	}
+	return canonical, false
+}
+
+// DefaultPath is Hartebeest's standardized operator runtime policy path:
+// $XDG_CONFIG_HOME/hartebeest/runtime.json (default ~/.config/hartebeest/runtime.json).
+func DefaultPath() string {
+	directory := userConfigDir()
+	if directory == "" {
+		return ""
+	}
+	return filepath.Join(directory, "hartebeest", "runtime.json")
+}
+
+// LegacyPath is the deprecated runtime policy path from before the
+// standardized ~/.config/hartebeest/ layout.
+func LegacyPath() string {
+	directory := userConfigDir()
+	if directory == "" {
+		return ""
+	}
+	return filepath.Join(directory, "eland", "runtime.json")
+}
+
+// ResolvePath selects the runtime policy path: an explicit override wins,
+// then the standardized path, then the deprecated path if only that exists.
+func ResolvePath(override string) (string, bool) {
+	if value := strings.TrimSpace(override); value != "" {
+		return value, false
+	}
+	return resolveExisting(DefaultPath(), LegacyPath())
 }
 
 // Load reads one policy. A missing file is an empty policy; a malformed file
