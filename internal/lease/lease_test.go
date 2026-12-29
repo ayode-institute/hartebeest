@@ -24,6 +24,14 @@ type fakeClient struct {
 	releases      []kudu.ReleaseRequest
 	shrinks       []kudu.ShrinkRequest
 	expands       []kudu.ExpandRequest
+	enqueues      []kudu.EnqueueRequest
+	claims        []kudu.ClaimRequest
+	renewsWait    []kudu.RenewWaitRequest
+	cancels       []kudu.CancelWaitRequest
+	enqueueFunc   func(kudu.EnqueueRequest) (kudu.EnqueueResult, error)
+	claimFunc     func(kudu.ClaimRequest) (kudu.ClaimResult, error)
+	renewWaitFunc func(kudu.RenewWaitRequest) (kudu.RenewWaitResult, error)
+	cancelFunc    func(kudu.CancelWaitRequest) (kudu.CancelWaitResult, error)
 	acquireErr    error
 	renewErr      error
 	expandErr     error
@@ -80,6 +88,50 @@ func (f *fakeClient) Expand(_ context.Context, req kudu.ExpandRequest) (kudu.Exp
 		grants = append(grants, kudu.ResourceGrant{Resource: resource, Fence: 1})
 	}
 	return kudu.ExpandResult{Lease: kudu.Lease{ID: req.LeaseID, Resources: grants}}, nil
+}
+
+func (f *fakeClient) Enqueue(_ context.Context, req kudu.EnqueueRequest) (kudu.EnqueueResult, error) {
+	f.mu.Lock()
+	f.enqueues = append(f.enqueues, req)
+	fn := f.enqueueFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return kudu.EnqueueResult{}, errors.New("unexpected Enqueue")
+}
+
+func (f *fakeClient) Claim(_ context.Context, req kudu.ClaimRequest) (kudu.ClaimResult, error) {
+	f.mu.Lock()
+	f.claims = append(f.claims, req)
+	fn := f.claimFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return kudu.ClaimResult{}, errors.New("unexpected Claim")
+}
+
+func (f *fakeClient) RenewWait(_ context.Context, req kudu.RenewWaitRequest) (kudu.RenewWaitResult, error) {
+	f.mu.Lock()
+	f.renewsWait = append(f.renewsWait, req)
+	fn := f.renewWaitFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return kudu.RenewWaitResult{}, errors.New("unexpected RenewWait")
+}
+
+func (f *fakeClient) CancelWait(_ context.Context, req kudu.CancelWaitRequest) (kudu.CancelWaitResult, error) {
+	f.mu.Lock()
+	f.cancels = append(f.cancels, req)
+	fn := f.cancelFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return kudu.CancelWaitResult{}, nil
 }
 
 func (f *fakeClient) expandCount() int {

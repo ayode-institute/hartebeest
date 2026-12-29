@@ -55,19 +55,38 @@ type LeaseBlocker struct {
 // LeasePendingCandidate is one complete candidate key set tried during a
 // blocked acquisition: with its choice bindings and the store's blockers.
 type LeasePendingCandidate struct {
-	Keys     []string             `json:"keys"`
-	Choices  []LeaseChoiceBinding `json:"choices,omitempty"`
-	Blockers []LeaseBlocker       `json:"blockers,omitempty"`
+	Keys            []string             `json:"keys"`
+	Choices         []LeaseChoiceBinding `json:"choices,omitempty"`
+	Blockers        []LeaseBlocker       `json:"blockers,omitempty"`
+	TicketID        string               `json:"ticketId,omitempty"`
+	Position        int                  `json:"position,omitempty"`
+	WaitersAhead    int                  `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string               `json:"ticketExpiresAt,omitempty"`
+}
+
+// LeaseQueueTicket records one pending FIFO queue ticket for a pending key set.
+type LeaseQueueTicket struct {
+	Keys         []string             `json:"keys"`
+	Choices      []LeaseChoiceBinding `json:"choices,omitempty"`
+	TicketID     string               `json:"ticketId"`
+	Position     int                  `json:"position,omitempty"`
+	WaitersAhead int                  `json:"waitersAhead,omitempty"`
+	ExpiresAt    string               `json:"expiresAt,omitempty"`
 }
 
 // LeasePending is the state a blocked acquisition records.
 type LeasePending struct {
-	Keys       []string                `json:"keys"`
-	Blockers   []LeaseBlocker          `json:"blockers,omitempty"`
-	Candidates []LeasePendingCandidate `json:"candidates,omitempty"`
-	Attempt    int                     `json:"attempt"`
-	Since      string                  `json:"since,omitempty"`
-	Deadline   string                  `json:"deadline,omitempty"`
+	Keys            []string                `json:"keys"`
+	Blockers        []LeaseBlocker          `json:"blockers,omitempty"`
+	Candidates      []LeasePendingCandidate `json:"candidates,omitempty"`
+	Tickets         []LeaseQueueTicket      `json:"tickets,omitempty"`
+	TicketID        string                  `json:"ticketId,omitempty"`
+	Position        int                     `json:"position,omitempty"`
+	WaitersAhead    int                     `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string                  `json:"ticketExpiresAt,omitempty"`
+	Attempt         int                     `json:"attempt"`
+	Since           string                  `json:"since,omitempty"`
+	Deadline        string                  `json:"deadline,omitempty"`
 }
 
 // LeaseRecord is the local snapshot at <stateDir>/lease.json. It is written
@@ -195,6 +214,72 @@ func leaseBlockers(blockers []kudu.Blocker) []LeaseBlocker {
 		})
 	}
 	return out
+}
+
+// withQueueWait attaches one queue ticket from a lease attempt to a pending
+// candidate. An expansion blocked behind other waiters has no own ticket yet;
+// it still records the waiters-ahead count.
+func withQueueWait(candidate LeasePendingCandidate, wait *lease.Wait) LeasePendingCandidate {
+	if wait == nil {
+		return candidate
+	}
+	candidate.TicketID = wait.TicketID
+	candidate.Position = wait.Position
+	candidate.WaitersAhead = wait.WaitersAhead
+	if !wait.ExpiresAt.IsZero() {
+		candidate.TicketExpiresAt = wait.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	return candidate
+}
+
+// leaseQueueTickets returns the queue ticket records for every pending
+// candidate that owns a ticket, preserving candidate order.
+func leaseQueueTickets(candidates []LeasePendingCandidate) []LeaseQueueTicket {
+	var tickets []LeaseQueueTicket
+	for _, candidate := range candidates {
+		if candidate.TicketID == "" {
+			continue
+		}
+		tickets = append(tickets, LeaseQueueTicket{
+			Keys:         append([]string(nil), candidate.Keys...),
+			Choices:      append([]LeaseChoiceBinding(nil), candidate.Choices...),
+			TicketID:     candidate.TicketID,
+			Position:     candidate.Position,
+			WaitersAhead: candidate.WaitersAhead,
+			ExpiresAt:    candidate.TicketExpiresAt,
+		})
+	}
+	return tickets
+}
+
+// firstQueueCandidate selects the earliest-positioned pending candidate ticket,
+// or a candidate waiting behind earlier tickets when no own ticket exists yet
+// (an expansion blocked by other waiters), for the top-level pending and
+// suspension summary.
+func firstQueueCandidate(candidates []LeasePendingCandidate) (LeasePendingCandidate, bool) {
+	found := false
+	var selected LeasePendingCandidate
+	for _, candidate := range candidates {
+		if candidate.TicketID == "" && candidate.WaitersAhead == 0 {
+			continue
+		}
+		better := !found
+		if found {
+			switch {
+			case candidate.TicketID != "" && selected.TicketID == "":
+				better = true
+			case candidate.TicketID == "" && selected.TicketID != "":
+				better = false
+			case candidate.TicketID != "" && candidate.Position > 0 && (selected.Position == 0 || candidate.Position < selected.Position):
+				better = true
+			}
+		}
+		if better {
+			selected = candidate
+			found = true
+		}
+	}
+	return selected, found
 }
 
 // leaseBlockerSummary states why an acquisition is waiting. It names every

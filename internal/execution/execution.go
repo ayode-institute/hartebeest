@@ -611,14 +611,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		leaseID := holder.ID()
 		keys := holder.Keys()
 		releaseErr := holder.Release(releaseCtx)
+		if releaseErr != nil {
+			fmt.Fprintf(os.Stderr, "hartebeest: release lease: %v\n", releaseErr)
+		}
 		// A run that never took a lease has nothing to report. A failed release
 		// is journaled as a failure: the process is exiting, and the next reader
 		// must be able to tell a confirmed release from a hold left to expire.
 		if leaseID == "" {
 			return
-		}
-		if releaseErr != nil {
-			fmt.Fprintf(os.Stderr, "hartebeest: release lease: %v\n", releaseErr)
 		}
 		appendLeaseRelease(journal, planning, leaseStep, leaseInstance, leaseID, keys, releaseErr)
 	}()
@@ -957,9 +957,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			if pendingTimeout == 0 {
 				pendingTimeout = DefaultLeasePendingTimeout
 			}
-			ensure := holder.Ensure
+			ensure := holder.EnsureQueued
 			if spanMode {
-				ensure = holder.EnsureExpanding
+				ensure = holder.EnsureExpandingQueued
 			}
 			var pendingSince time.Time
 			attempt := 0
@@ -978,23 +978,27 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 					if len(candidate.keys) == 0 {
 						continue
 					}
-					acquired, leaseErr := ensure(ctx, candidate.keys, kudu.HolderInput{
+					attemptResult, leaseErr := ensure(ctx, candidate.keys, kudu.HolderInput{
 						Producer: "hartebeest",
 						Subject:  issueRef,
 						Run:      planning.RunID,
 						Instance: id,
 					}, purpose)
-					if leaseErr == nil {
+					if leaseErr != nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+					}
+					if attemptResult.LeaseID != "" {
 						selected = candidate
-						acquiredID = acquired
+						acquiredID = attemptResult.LeaseID
 						found = true
 						break
 					}
-					var denied *kudu.DeniedError
-					if !errors.As(leaseErr, &denied) {
-						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(leaseErr))
+					if attemptResult.Wait == nil {
+						return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
+							infrastructure(fmt.Errorf("lease attempt for %v produced neither a lease nor a wait", candidate.keys)))
 					}
-					pendingCandidates = append(pendingCandidates, schedule.pendingCandidate(accepted, candidate, leaseBlockers(denied.Blockers)))
+					pending := withQueueWait(schedule.pendingCandidate(accepted, candidate, leaseBlockers(attemptResult.Wait.Blockers)), attemptResult.Wait)
+					pendingCandidates = append(pendingCandidates, pending)
 				}
 				if found {
 					leaseID = acquiredID
@@ -1025,14 +1029,23 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				}
 				blockers := flattenCandidateBlockers(pendingCandidates)
 				pendingKeys := candidateKeyUnion(candidates)
+				tickets := leaseQueueTickets(pendingCandidates)
+				ticket, hasTicket := firstQueueCandidate(pendingCandidates)
+				leaseSuspension := &LeaseSuspension{
+					Pending: append([]string(nil), pendingKeys...), RetryCount: attempt,
+					HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
+				}
+				if hasTicket {
+					leaseSuspension.TicketID = ticket.TicketID
+					leaseSuspension.Position = ticket.Position
+					leaseSuspension.WaitersAhead = ticket.WaitersAhead
+					leaseSuspension.TicketExpiresAt = ticket.TicketExpiresAt
+				}
 				recordWorkflow(planning, current, id, WorkflowRecord{
 					State: current, StateKind: kind, Status: StatusSuspended,
 					Suspension: &Suspension{
 						Reason: ReasonLease, Since: pendingSince.UTC().Format(time.RFC3339Nano),
-						Lease: &LeaseSuspension{
-							Pending: append([]string(nil), pendingKeys...), RetryCount: attempt,
-							HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
-						},
+						Lease: leaseSuspension,
 					},
 				}, now)
 				var deadline time.Time
@@ -1042,8 +1055,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				pending := &LeasePending{
 					Keys:     append([]string(nil), pendingKeys...),
 					Blockers: blockers,
+					Tickets:  tickets,
 					Attempt:  attempt,
 					Since:    pendingSince.UTC().Format(time.RFC3339Nano),
+				}
+				if hasTicket {
+					pending.TicketID = ticket.TicketID
+					pending.Position = ticket.Position
+					pending.WaitersAhead = ticket.WaitersAhead
+					pending.TicketExpiresAt = ticket.TicketExpiresAt
 				}
 				if len(pendingCandidates) > 1 || (len(pendingCandidates) == 1 && len(pendingCandidates[0].Choices) > 0) {
 					pending.Candidates = pendingCandidates

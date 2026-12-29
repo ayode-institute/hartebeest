@@ -57,10 +57,14 @@ const WakeWhenTerminal = "terminal"
 
 // LeaseSuspension carries the attributes of a lease wait.
 type LeaseSuspension struct {
-	Pending    []string `json:"pending,omitempty"`
-	HeldBy     string   `json:"heldBy,omitempty"`
-	ExpiresAt  string   `json:"expiresAt,omitempty"`
-	RetryCount int      `json:"retryCount,omitempty"`
+	Pending         []string `json:"pending,omitempty"`
+	HeldBy          string   `json:"heldBy,omitempty"`
+	ExpiresAt       string   `json:"expiresAt,omitempty"`
+	RetryCount      int      `json:"retryCount,omitempty"`
+	TicketID        string   `json:"ticketId,omitempty"`
+	Position        int      `json:"position,omitempty"`
+	WaitersAhead    int      `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string   `json:"ticketExpiresAt,omitempty"`
 }
 
 // DependencySuspension carries the attributes of a dependency wait.

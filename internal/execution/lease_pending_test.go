@@ -26,14 +26,23 @@ import (
 // then grants. The callbacks let a test observe the snapshot while the run is
 // waiting and while it holds the lease.
 type deniedLease struct {
-	mu        sync.Mutex
-	denies    int
-	acquires  int
-	blockers  []kudu.Blocker
-	grant     kudu.Grant
-	onAttempt func(attempt int)
-	onRelease func()
-	released  int
+	mu            sync.Mutex
+	denies        int
+	acquires      int
+	blockers      []kudu.Blocker
+	grant         kudu.Grant
+	onAttempt     func(attempt int)
+	onRelease     func()
+	released      int
+	enqueued      []kudu.EnqueueRequest
+	claims        []kudu.ClaimRequest
+	cancels       []kudu.CancelWaitRequest
+	renewsWait    []kudu.RenewWaitRequest
+	ticketID      string
+	ticketToken   string
+	ticketExpires time.Time
+	acquireErr    error
+	waitExpiry    time.Duration
 }
 
 func (d *deniedLease) Acquire(_ context.Context, _ kudu.AcquireRequest) (kudu.Grant, error) {
@@ -45,10 +54,74 @@ func (d *deniedLease) Acquire(_ context.Context, _ kudu.AcquireRequest) (kudu.Gr
 	if onAttempt != nil {
 		onAttempt(attempt)
 	}
+	if d.acquireErr != nil {
+		return kudu.Grant{}, d.acquireErr
+	}
 	if attempt <= d.denies {
 		return kudu.Grant{}, &kudu.DeniedError{Blockers: d.blockers}
 	}
 	return d.grant, nil
+}
+
+func (d *deniedLease) Enqueue(_ context.Context, req kudu.EnqueueRequest) (kudu.EnqueueResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.enqueued = append(d.enqueued, req)
+	d.ticketID = "tkt_queue"
+	d.ticketToken = "queue-token"
+	expiry := req.WaitTTL
+	if d.waitExpiry > 0 {
+		expiry = d.waitExpiry
+	}
+	d.ticketExpires = time.Now().Add(expiry)
+	view := kudu.WaitTicketView{
+		WaitTicket: kudu.WaitTicket{ID: d.ticketID, ExpiresAt: d.ticketExpires},
+		Position:   1,
+	}
+	return kudu.EnqueueResult{Ticket: view, Token: d.ticketToken}, nil
+}
+
+func (d *deniedLease) Claim(_ context.Context, req kudu.ClaimRequest) (kudu.ClaimResult, error) {
+	d.mu.Lock()
+	d.acquires++
+	attempt := d.acquires
+	onAttempt := d.onAttempt
+	d.claims = append(d.claims, req)
+	d.mu.Unlock()
+	if onAttempt != nil {
+		onAttempt(attempt)
+	}
+	if attempt <= d.denies {
+		view := kudu.WaitTicketView{
+			WaitTicket: kudu.WaitTicket{ID: d.ticketID, ExpiresAt: d.ticketExpires},
+			Position:   1,
+		}
+		return kudu.ClaimResult{Granted: false, Ticket: &view, Blockers: d.blockers}, nil
+	}
+	return kudu.ClaimResult{Granted: true, Lease: &d.grant.Lease, Token: d.grant.Token}, nil
+}
+
+func (d *deniedLease) RenewWait(_ context.Context, req kudu.RenewWaitRequest) (kudu.RenewWaitResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.renewsWait = append(d.renewsWait, req)
+	expiry := req.TTL
+	if d.waitExpiry > 0 {
+		expiry = d.waitExpiry
+	}
+	d.ticketExpires = time.Now().Add(expiry)
+	view := kudu.WaitTicketView{
+		WaitTicket: kudu.WaitTicket{ID: d.ticketID, ExpiresAt: d.ticketExpires},
+		Position:   1,
+	}
+	return kudu.RenewWaitResult{Ticket: view}, nil
+}
+
+func (d *deniedLease) CancelWait(_ context.Context, req kudu.CancelWaitRequest) (kudu.CancelWaitResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cancels = append(d.cancels, req)
+	return kudu.CancelWaitResult{}, nil
 }
 
 func (d *deniedLease) Renew(_ context.Context, _ kudu.RenewRequest) (kudu.RenewResult, error) {
@@ -143,6 +216,14 @@ func TestAHeldLeaseIsRecordedAndRetriedWithoutStopping(t *testing.T) {
 		if len(record.Pending.Blockers) != 1 || record.Pending.Blockers[0].Resource != "build:global" {
 			t.Fatalf("pending blockers = %+v", record.Pending.Blockers)
 		}
+		if record.Pending.TicketID != "tkt_queue" || record.Pending.Position != 1 || record.Pending.TicketExpiresAt == "" {
+			t.Fatalf("pending ticket = %+v", record.Pending)
+		}
+		if len(record.Pending.Tickets) != 1 || record.Pending.Tickets[0].TicketID != "tkt_queue" ||
+			len(record.Pending.Tickets[0].Keys) != 1 || record.Pending.Tickets[0].Keys[0] != "build:global" ||
+			record.Pending.Tickets[0].Position != 1 || record.Pending.Tickets[0].ExpiresAt == "" {
+			t.Fatalf("pending tickets = %+v", record.Pending.Tickets)
+		}
 		workflow, err := readWorkflowRecord(planning)
 		if err != nil || workflow == nil {
 			t.Fatalf("workflow pending: %+v %v", workflow, err)
@@ -151,7 +232,9 @@ func TestAHeldLeaseIsRecordedAndRetriedWithoutStopping(t *testing.T) {
 			workflow.Suspension.Reason != ReasonLease || workflow.Suspension.Lease == nil ||
 			workflow.Suspension.Lease.RetryCount != 1 ||
 			len(workflow.Suspension.Lease.Pending) != 1 || workflow.Suspension.Lease.Pending[0] != "build:global" ||
-			!strings.Contains(workflow.Suspension.Lease.HeldBy, "other/project#9") || workflow.Suspension.Lease.ExpiresAt == "" {
+			!strings.Contains(workflow.Suspension.Lease.HeldBy, "other/project#9") || workflow.Suspension.Lease.ExpiresAt == "" ||
+			workflow.Suspension.Lease.TicketID != "tkt_queue" || workflow.Suspension.Lease.Position != 1 ||
+			workflow.Suspension.Lease.TicketExpiresAt == "" {
 			t.Fatalf("workflow wait = %+v", workflow)
 		}
 	}
@@ -302,6 +385,9 @@ func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
 	if got := client.attempts(); got < 2 {
 		t.Fatalf("acquisitions = %d, want at least two attempts", got)
 	}
+	if len(client.cancels) != 1 || client.cancels[0].TicketID != "tkt_queue" || client.cancels[0].Token != "queue-token" {
+		t.Fatalf("cancels after deadline = %+v, want the pending ticket canceled", client.cancels)
+	}
 }
 
 // Cancellation during the wait is a clean stop that names the blocker.
@@ -329,6 +415,60 @@ func TestLeasePendingCancellationStopsWithTheBlocker(t *testing.T) {
 		!strings.Contains(workflow.Suspension.Finding, "canceled") {
 		t.Fatalf("workflow = %+v %v, want a cancelled lease suspension", workflow, workflowErr)
 	}
+	if len(client.cancels) != 1 || client.cancels[0].TicketID != "tkt_queue" {
+		t.Fatalf("cancels after cancellation = %+v, want the pending ticket canceled", client.cancels)
+	}
+}
+
+// QueueRequiredError from another waiter enters the queue behind the earlier
+// waiters, renews the ticket while waiting, records the queue position, and
+// grants through the ticket instead of bypassing it.
+func TestLeaseQueueRequiredRecordsTicketAndRenewsWait(t *testing.T) {
+	client := &deniedLease{
+		denies: 1, // the first Claim is pending; the next Claim grants
+		acquireErr: &kudu.QueueRequiredError{Waiters: []kudu.WaitTicketView{
+			{WaitTicket: kudu.WaitTicket{ID: "tkt_a", ExpiresAt: time.Now().Add(time.Minute)}, Position: 1},
+			{WaitTicket: kudu.WaitTicket{ID: "tkt_b", ExpiresAt: time.Now().Add(time.Minute)}, Position: 2},
+		}},
+		waitExpiry: time.Millisecond, // forces RenewWait before Claim in the 15m holder
+	}
+	client.blockers = []kudu.Blocker{{
+		Resource: "build:global", LeaseID: "lse_other",
+		Holder:    kudu.Holder{Producer: "hartebeest", Subject: "other/project#9", Run: "run-other"},
+		ExpiresAt: time.Now().Add(time.Hour), Fence: 20,
+	}}
+	client.grant = kudu.Grant{Lease: kudu.Lease{ID: "lse_ours", ExpiresAt: time.Now().Add(time.Hour)}, Token: "tok"}
+	planning := planningRecord{}
+	client.onAttempt = func(attempt int) {
+		if attempt != 2 {
+			return
+		}
+		record, err := readLeaseRecord(planning)
+		if err != nil || record == nil || record.Pending == nil {
+			t.Fatalf("pending record = %+v, %v", record, err)
+		}
+		if record.Pending.TicketID != "tkt_queue" || record.Pending.Position != 1 || record.Pending.WaitersAhead != 2 {
+			t.Fatalf("pending queue fields = %+v", record.Pending)
+		}
+		if len(record.Pending.Tickets) != 1 || record.Pending.Tickets[0].TicketID != "tkt_queue" || record.Pending.Tickets[0].WaitersAhead != 2 {
+			t.Fatalf("pending tickets = %+v", record.Pending.Tickets)
+		}
+	}
+	_, loaded, options := blockedFixture(t, client, time.Millisecond, time.Second)
+	planning = loaded
+	outcome, err := Run(context.Background(), options)
+	if err != nil || outcome.Stopped != "" {
+		t.Fatalf("Run = %+v, %v", outcome, err)
+	}
+	if len(client.enqueued) != 1 || len(client.renewsWait) == 0 {
+		t.Fatalf("queue calls = enqueue %d renew-wait %d, want enqueued and renewed", len(client.enqueued), len(client.renewsWait))
+	}
+	if client.enqueued[0].Holder.Producer != "hartebeest" || client.renewsWait[0].TicketID != "tkt_queue" || client.renewsWait[0].Token != "queue-token" {
+		t.Fatalf("queue requests = enqueue %+v renew %+v", client.enqueued[0], client.renewsWait[0])
+	}
+	if len(client.cancels) != 0 {
+		t.Fatalf("granted ticket was canceled: %+v", client.cancels)
+	}
 }
 
 type failingLease struct{ err error }
@@ -347,6 +487,18 @@ func (f failingLease) Shrink(context.Context, kudu.ShrinkRequest) (kudu.ShrinkRe
 }
 func (f failingLease) Expand(context.Context, kudu.ExpandRequest) (kudu.ExpandResult, error) {
 	return kudu.ExpandResult{}, f.err
+}
+func (f failingLease) Enqueue(context.Context, kudu.EnqueueRequest) (kudu.EnqueueResult, error) {
+	return kudu.EnqueueResult{}, f.err
+}
+func (f failingLease) Claim(context.Context, kudu.ClaimRequest) (kudu.ClaimResult, error) {
+	return kudu.ClaimResult{}, f.err
+}
+func (f failingLease) RenewWait(context.Context, kudu.RenewWaitRequest) (kudu.RenewWaitResult, error) {
+	return kudu.RenewWaitResult{}, f.err
+}
+func (f failingLease) CancelWait(context.Context, kudu.CancelWaitRequest) (kudu.CancelWaitResult, error) {
+	return kudu.CancelWaitResult{}, f.err
 }
 
 // A real infrastructure error is not contention: it stops as before and is not
