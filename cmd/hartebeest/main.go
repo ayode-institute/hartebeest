@@ -225,7 +225,7 @@ func steerCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -299,7 +299,7 @@ func controlCommand(args []string, stdout, stderr io.Writer, paused bool) error 
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -371,7 +371,7 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -716,9 +716,9 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-	localPath := strings.TrimSpace(os.Getenv("HARTEBEEST_LOCAL_CONFIG"))
-	if localPath == "" {
-		localPath = runtimeconfig.DefaultLocalPath()
+	localPath, legacyLocal := runtimeconfig.ResolveLocalPath(strings.TrimSpace(os.Getenv("HARTEBEEST_LOCAL_CONFIG")))
+	if legacyLocal {
+		fmt.Fprintf(stderr, "hartebeest: warning: %s is deprecated; move it to %s\n", localPath, runtimeconfig.DefaultLocalPath())
 	}
 	local, localErr := runtimeconfig.LoadLocal(localPath)
 	if localErr != nil {
@@ -786,7 +786,7 @@ func planCommand(args []string, stdout, stderr io.Writer) error {
 	if announcementConfig != nil && announcementConfig.Provider != "github" && strings.TrimSpace(*trackerLocator) == "" {
 		return fmt.Errorf("%w: provider %q needs --tracker-locator; the planning issue address is a github locator", errUsage, announcementConfig.Provider)
 	}
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -964,7 +964,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	if err != nil {
 		return err
 	}
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -1085,7 +1085,7 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -1109,12 +1109,12 @@ func archiveCommand(args []string, stdout, stderr io.Writer) error {
 }
 
 // runtimePolicy loads the operator's local runtime policy. HARTEBEEST_RUNTIME_CONFIG
-// names an alternate file; the default is ~/.config/eland/runtime.json. A
+// names an alternate file; the default is ~/.config/hartebeest/runtime.json. A
 // missing file is an empty policy.
-func runtimePolicy() (runtimeconfig.Config, error) {
-	path := strings.TrimSpace(os.Getenv("HARTEBEEST_RUNTIME_CONFIG"))
-	if path == "" {
-		path = runtimeconfig.DefaultPath()
+func runtimePolicy(stderr io.Writer) (runtimeconfig.Config, error) {
+	path, legacy := runtimeconfig.ResolvePath(strings.TrimSpace(os.Getenv("HARTEBEEST_RUNTIME_CONFIG")))
+	if legacy {
+		fmt.Fprintf(stderr, "hartebeest: warning: %s is deprecated; move it to %s\n", path, runtimeconfig.DefaultPath())
 	}
 	return runtimeconfig.Load(path)
 }
@@ -1137,7 +1137,7 @@ func envCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	provided := map[string]bool{}
 	set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-	policy, policyErr := runtimePolicy()
+	policy, policyErr := runtimePolicy(stderr)
 	if policyErr != nil {
 		return policyErr
 	}
@@ -1180,7 +1180,7 @@ func statusCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		provided := map[string]bool{}
 		set.Visit(func(parsed *flag.Flag) { provided[parsed.Name] = true })
-		policy, policyErr := runtimePolicy()
+		policy, policyErr := runtimePolicy(stderr)
 		if policyErr != nil {
 			return policyErr
 		}

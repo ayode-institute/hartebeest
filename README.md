@@ -888,9 +888,17 @@ to the configuration file.
 | `<issue-dir>/state/preflight/<worktree-prefix>/` | preparation lock, puku home, latest record and append-only attempt log; legacy layout uses `<state-root>/preflight/<prefix>/` |
 | `<run>/preflight.deinit.json` | terminal-only top-level de-init marker and digest-only outcome |
 | `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
-| `~/.config/eland/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
-| `~/.config/hartebeest.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
+| `~/.config/hartebeest/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
+| `~/.config/hartebeest/config.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
 | `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
+
+Hartebeest's user-level configuration follows the Antelope convention:
+`$XDG_CONFIG_HOME/hartebeest/` (defaulting to `~/.config/hartebeest/`). The
+legacy paths `~/.config/eland/runtime.json` and `~/.config/hartebeest.json`
+remain readable as deprecated fallbacks and emit a warning when used; if both
+the standardized and legacy files exist, the standardized path wins.
+`HARTEBEEST_RUNTIME_CONFIG` and `HARTEBEEST_LOCAL_CONFIG` still override the
+paths explicitly.
 
 The local runtime policy is read by `plan`, `run`, `resume`, `archive`, `env`,
 `steer` and `stop`; `HARTEBEEST_RUNTIME_CONFIG` names an alternate file. It is

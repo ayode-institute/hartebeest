@@ -42,3 +42,40 @@ func TestLoadLocalAbsentIsEmpty(t *testing.T) {
 		t.Fatalf("config = %+v err = %v", config, err)
 	}
 }
+
+func TestLocalPathsUseHartebeestConfigDirectory(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	if got, want := DefaultLocalPath(), filepath.Join(base, "hartebeest", "config.json"); got != want {
+		t.Fatalf("DefaultLocalPath = %q, want %q", got, want)
+	}
+	if got, want := LegacyLocalPath(), filepath.Join(base, "hartebeest.json"); got != want {
+		t.Fatalf("LegacyLocalPath = %q, want %q", got, want)
+	}
+}
+
+func TestResolveLocalPathPrefersStandardAndFallsBackToLegacy(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	legacy := filepath.Join(base, "hartebeest.json")
+	if err := os.WriteFile(legacy, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if path, isLegacy := ResolveLocalPath(""); path != legacy || !isLegacy {
+		t.Fatalf("legacy resolution = %q legacy=%t", path, isLegacy)
+	}
+	canonical := filepath.Join(base, "hartebeest", "config.json")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonical, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if path, isLegacy := ResolveLocalPath(""); path != canonical || isLegacy {
+		t.Fatalf("canonical resolution = %q legacy=%t", path, isLegacy)
+	}
+	override := filepath.Join(t.TempDir(), "override.json")
+	if path, isLegacy := ResolveLocalPath(" " + override + " "); path != override || isLegacy {
+		t.Fatalf("override resolution = %q legacy=%t", path, isLegacy)
+	}
+}
