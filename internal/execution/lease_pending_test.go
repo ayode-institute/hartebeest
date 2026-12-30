@@ -349,22 +349,76 @@ func rewritePlanning(t *testing.T, runDir string, planning planningRecord) {
 	}
 }
 
-// A pending deadline stops cleanly and names the blocking key and holder.
-func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
-	client := &deniedLease{denies: 100, blockers: []kudu.Blocker{{
+// Crossing the pending timeout marks the wait overdue but does not stop the
+// route, release held keys, or cancel/recreate the queue ticket. The same
+// ticket is claimed and granted.
+func TestLeasePendingDeadlineMarksOverdueAndPreservesTicket(t *testing.T) {
+	client := &deniedLease{denies: 3, blockers: []kudu.Blocker{{
 		Resource: "build:global", LeaseID: "lse_other",
 		Holder:    kudu.Holder{Producer: "hartebeest", Run: "run-other"},
 		ExpiresAt: time.Date(2026, 12, 18, 5, 52, 52, 0, time.UTC),
 		Fence:     20,
 	}}}
-	_, planning, options := blockedFixture(t, client, time.Millisecond, 20*time.Millisecond)
-	_, err := Run(context.Background(), options)
-	if err == nil {
-		t.Fatal("Run() error = nil, want the pending deadline to stop")
+	client.grant = kudu.Grant{
+		Lease: kudu.Lease{ID: "lse_ours", ExpiresAt: time.Now().Add(time.Hour)},
+		Token: "tok",
 	}
-	for _, want := range []string{"deadline expired", "build:global", "hartebeest"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q must contain %q", err, want)
+	var planning planningRecord
+	overdueSeen := false
+	client.onAttempt = func(attempt int) {
+		if attempt != 3 {
+			return
+		}
+		record, err := readLeaseRecord(planning)
+		if err != nil || record == nil || record.Pending == nil {
+			t.Fatalf("pending record = %+v, %v", record, err)
+		}
+		if !record.Pending.Overdue {
+			t.Fatalf("pending overdue = false, want true after the timeout")
+		}
+		if record.Pending.TicketID != "tkt_queue" || record.Pending.Position != 1 {
+			t.Fatalf("pending ticket = %q position %d, want the preserved ticket", record.Pending.TicketID, record.Pending.Position)
+		}
+		if record.Pending.Attempt != 2 || record.Pending.Deadline == "" {
+			t.Fatalf("pending record = %+v, want attempt 2 with deadline", record.Pending)
+		}
+		workflow, err := readWorkflowRecord(planning)
+		if err != nil || workflow == nil || workflow.Suspension == nil || workflow.Suspension.Lease == nil {
+			t.Fatalf("workflow = %+v, %v", workflow, err)
+		}
+		if workflow.Status != StatusSuspended || workflow.Suspension.Reason != ReasonLease ||
+			!workflow.Suspension.Lease.Overdue || workflow.Suspension.Lease.TicketID != "tkt_queue" {
+			t.Fatalf("workflow lease = %+v, want an overdue lease suspension with the ticket", workflow.Suspension.Lease)
+		}
+		overdueSeen = true
+	}
+	_, loaded, options := blockedFixture(t, client, 10*time.Millisecond, time.Millisecond)
+	planning = loaded
+	outcome, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Stopped != "" {
+		t.Fatalf("run stopped at %s, want it to proceed on the grant", outcome.Stopped)
+	}
+	if !overdueSeen {
+		t.Fatal("the overdue pending record was not observed")
+	}
+	if got := client.attempts(); got != 4 {
+		t.Fatalf("acquisitions = %d, want three denials and one grant", got)
+	}
+	if len(client.enqueued) != 1 {
+		t.Fatalf("enqueued = %d tickets, want one preserved ticket", len(client.enqueued))
+	}
+	if len(client.cancels) != 0 {
+		t.Fatalf("cancels after overdue = %+v, want the ticket preserved until grant", client.cancels)
+	}
+	if len(client.claims) != 3 {
+		t.Fatalf("claims = %d, want the same ticket claimed again", len(client.claims))
+	}
+	for _, claim := range client.claims {
+		if claim.TicketID != "tkt_queue" || claim.Token != "queue-token" {
+			t.Fatalf("claim = %+v, want the original queue ticket", claim)
 		}
 	}
 	record, readErr := readLeaseRecord(planning)
@@ -372,21 +426,7 @@ func TestLeasePendingDeadlineStopsWithTheBlocker(t *testing.T) {
 		t.Fatalf("record: %+v %v", record, readErr)
 	}
 	if record.State != LeaseStateNone {
-		t.Fatalf("state = %q, want none after the stop", record.State)
-	}
-	workflow, workflowErr := readWorkflowRecord(planning)
-	if workflowErr != nil || workflow == nil || workflow.Status != StatusSuspended ||
-		workflow.Suspension == nil || workflow.Suspension.Reason != ReasonLease {
-		t.Fatalf("workflow = %+v %v, want a lease suspension", workflow, workflowErr)
-	}
-	if !strings.Contains(workflow.Suspension.Finding, "deadline expired") {
-		t.Fatalf("workflow finding = %q", workflow.Suspension.Finding)
-	}
-	if got := client.attempts(); got < 2 {
-		t.Fatalf("acquisitions = %d, want at least two attempts", got)
-	}
-	if len(client.cancels) != 1 || client.cancels[0].TicketID != "tkt_queue" || client.cancels[0].Token != "queue-token" {
-		t.Fatalf("cancels after deadline = %+v, want the pending ticket canceled", client.cancels)
+		t.Fatalf("state = %q, want none after release", record.State)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -455,13 +456,39 @@ func TestLeaseChoicePendingRetriesAllCandidatesAndReportsEveryBlocker(t *testing
 	}
 }
 
-func TestLeaseChoicePendingDeadlineNamesAllCandidateBlockers(t *testing.T) {
+func TestLeaseChoicePendingOverdueNamesAllCandidateBlockersAndKeepsTickets(t *testing.T) {
 	choices := []map[string]any{choiceSetDocument("zone",
 		choiceOptionDocument("alpha", "resource-a"),
 		choiceOptionDocument("beta", "resource-b"))}
 	spans := []map[string]any{{"fromNode": "selected", "throughNode": "implemented", "choice": "zone"}}
 	fixture := newChoiceFixture(t, []string{evidenceReply("selected-1", "work.selected", "artifact-selected.json")}, spans, choices)
+	freezeWorkflowStateDir(t, fixture)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls int
+	overdueErr := ""
 	client := &scriptedLease{acquire: func(req kudu.AcquireRequest) (kudu.Grant, error) {
+		calls++
+		if calls == 5 {
+			planning, loadErr := loadPlanning(filepath.Dir(fixture.planning))
+			record, err := readLeaseRecord(planning)
+			if loadErr != nil {
+				overdueErr = fmt.Sprintf("load planning: %v", loadErr)
+			} else if err != nil || record == nil || record.Pending == nil {
+				overdueErr = fmt.Sprintf("pending record = %+v, %v", record, err)
+			} else if !record.Pending.Overdue {
+				overdueErr = "pending overdue = false, want true after the timeout"
+			} else if len(record.Pending.Tickets) != 2 || record.Pending.TicketID == "" {
+				overdueErr = fmt.Sprintf("pending tickets = %+v, want both candidate tickets preserved", record.Pending.Tickets)
+			} else if len(record.Pending.Candidates) != 2 ||
+				len(record.Pending.Candidates[0].Blockers) == 0 || len(record.Pending.Candidates[1].Blockers) == 0 {
+				overdueErr = fmt.Sprintf("pending candidates = %+v, want blockers for both", record.Pending.Candidates)
+			} else if workflow, workflowErr := readWorkflowRecord(planning); workflowErr != nil || workflow == nil ||
+				workflow.Suspension == nil || workflow.Suspension.Lease == nil || !workflow.Suspension.Lease.Overdue {
+				overdueErr = fmt.Sprintf("workflow = %+v, %v, want overdue lease suspension", workflow, workflowErr)
+			}
+			cancel()
+		}
 		if len(req.Resources) > 0 && req.Resources[0] == "resource-a" {
 			return kudu.Grant{}, deniedBy("resource-a")
 		}
@@ -469,16 +496,22 @@ func TestLeaseChoicePendingDeadlineNamesAllCandidateBlockers(t *testing.T) {
 	}}
 	options := fixture.options(fixture.planning)
 	options.LeaseClient = client
-	options.LeaseRetryInterval = time.Millisecond
-	options.LeasePendingTimeout = 25 * time.Millisecond
-	_, err := Run(context.Background(), options)
+	options.LeaseRetryInterval = 10 * time.Millisecond
+	options.LeasePendingTimeout = time.Millisecond
+	_, err := Run(ctx, options)
 	if err == nil {
-		t.Fatal("Run() error = nil, want pending deadline")
+		t.Fatal("Run() error = nil, want cancellation after overdue observation")
 	}
-	for _, want := range []string{"deadline expired", "resource-a", "resource-b", "hartebeest"} {
+	if overdueErr != "" {
+		t.Fatal(overdueErr)
+	}
+	for _, want := range []string{"canceled", "resource-a", "resource-b", "hartebeest"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q must contain %q", err.Error(), want)
 		}
+	}
+	if strings.Contains(err.Error(), "deadline expired") {
+		t.Fatalf("error %q must not stop on deadline expiry", err.Error())
 	}
 }
 

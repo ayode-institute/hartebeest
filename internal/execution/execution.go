@@ -101,8 +101,10 @@ type Options struct {
 	// attempt. Zero takes DefaultLeaseRetryInterval; the delay backs off
 	// exponentially up to a bounded maximum.
 	LeaseRetryInterval time.Duration
-	// LeasePendingTimeout bounds how long a route may wait for a held lease. Zero
-	// takes DefaultLeasePendingTimeout; a negative value disables the deadline.
+	// LeasePendingTimeout bounds how long a route may wait for a held lease before
+	// the pending record is marked overdue. Zero takes DefaultLeasePendingTimeout;
+	// a negative value disables the overdue marker. Waiters never stop or lose
+	// their queue ticket merely because the marker passes.
 	LeasePendingTimeout time.Duration
 
 	// DecisionPath is the authorised decision record that resumes a suspended
@@ -1031,9 +1033,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				pendingKeys := candidateKeyUnion(candidates)
 				tickets := leaseQueueTickets(pendingCandidates)
 				ticket, hasTicket := firstQueueCandidate(pendingCandidates)
+				var deadline time.Time
+				if pendingTimeout > 0 {
+					deadline = pendingSince.Add(pendingTimeout)
+				}
+				overdue := !deadline.IsZero() && !now().Before(deadline)
 				leaseSuspension := &LeaseSuspension{
 					Pending: append([]string(nil), pendingKeys...), RetryCount: attempt,
 					HeldBy: workflowHeldBy(blockers), ExpiresAt: workflowExpiry(blockers),
+					Overdue: overdue,
 				}
 				if hasTicket {
 					leaseSuspension.TicketID = ticket.TicketID
@@ -1048,16 +1056,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 						Lease: leaseSuspension,
 					},
 				}, now)
-				var deadline time.Time
-				if pendingTimeout > 0 {
-					deadline = pendingSince.Add(pendingTimeout)
-				}
 				pending := &LeasePending{
 					Keys:     append([]string(nil), pendingKeys...),
 					Blockers: blockers,
 					Tickets:  tickets,
 					Attempt:  attempt,
 					Since:    pendingSince.UTC().Format(time.RFC3339Nano),
+					Overdue:  overdue,
 				}
 				if hasTicket {
 					pending.TicketID = ticket.TicketID
@@ -1078,13 +1083,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				if recordErr := writeLeaseRecord(planning, pendingRecord, now); recordErr != nil {
 					warnState("lease record: %v", recordErr)
 				}
-				if !deadline.IsZero() && !now().Before(deadline) {
-					if recordErr := writeLeaseRecord(planning, LeaseRecord{State: LeaseStateNone, Step: current, Instance: id}, now); recordErr != nil {
-						warnState("lease record: %v", recordErr)
-					}
-					return stop(outcome, journal, planning, now, current, step, position, id, instanceDir,
-						infrastructure(fmt.Errorf("lease pending deadline expired after %s: %s", pendingTimeout, leaseCandidatesSummary(pendingCandidates))))
-				}
+				// Crossing the pending timeout is an overdue marker, not a stop:
+				// the route keeps its queue ticket and position, and every held
+				// key stays held. Cancellation and process shutdown still stop and
+				// cancel the pending ticket through the deferred release below.
 				timer := time.NewTimer(leaseRetryDelay(retryInterval, attempt))
 				select {
 				case <-ctx.Done():

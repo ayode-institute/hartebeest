@@ -512,7 +512,7 @@ there with its outcome.
 | `state` | `none`, `lease-pending`, or `held` |
 | `leaseId`, `keys`, `acquiredAt`, `expiresAt` | present when `held`; `expiresAt` moves with each renewal |
 | `choices` | the durable `(choice, option, span, leases)` bindings selected for open or previously bound choice spans |
-| `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `candidates` (each complete option key set with its own blockers), `tickets` and top-level `ticketId`/`position`/`waitersAhead`/`ticketExpiresAt` for the queued Kudu ticket, `attempt`, `since` and `deadline` |
+| `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `candidates` (each complete option key set with its own blockers), `tickets` and top-level `ticketId`/`position`/`waitersAhead`/`ticketExpiresAt` for the queued Kudu ticket, `attempt`, `since`, `deadline` and `overdue` (true once the deadline has passed while the wait continues) |
 
 The writer records `none` from the first step onward, so a reader can
 distinguish "no lease held" from a missing record ("not recorded"). A route
@@ -523,12 +523,14 @@ with the ticket id, position, waiters-ahead count, ticket expiry and blockers
 rather than stopping, and the leaf is not marked suspended. The holder renews
 the ticket's wait TTL while it waits, cancels stale tickets for other lease
 choice candidates when one candidate grants, and cancels a pending ticket on
-deadline expiry, cancellation, or release. The retry interval and pending
-deadline are launch parameters (`--lease-retry-interval`,
-`--lease-pending-timeout`). A deadline expiry or cancellation is a clean stop
-whose reason names the blocking key, holder and ticket state. A write failure is
-logged and never fails the route; the reader then reports "not recorded" rather
-than a guessed value.
+cancellation or final release. The retry interval and pending-timeout marker are
+launch parameters (`--lease-retry-interval`, `--lease-pending-timeout`). Crossing
+the pending timeout marks the wait `overdue` but does not stop the route,
+release held keys or cancel the queue ticket: the same step keeps its Kudu
+position until the ticket grants or the route is cancelled. Cancellation is a
+clean stop whose reason names the blocking key, holder and ticket state. A write
+failure is logged and never fails the route; the reader then reports "not
+recorded" rather than a guessed value.
 
 A route may replace fixed keys on a span with a generic **N-way lease choice**:
 `leaseChoices` declares named sets of complete option key sets (N >= 1), and a
@@ -614,9 +616,9 @@ The terminal state's agent persists `route.closed` with `outcome` and
 authority. There is no `completed`, `abandoned` or `needs-human` workflow state.
 
 A lease denial records a `lease` suspension with the pending keys, holder,
-expiry, retry count and queue ticket fields (`ticketId`, `position`,
-`waitersAhead`, `ticketExpiresAt`). A deadline expiry records a `lease`
-suspension with the blocking reason. A decision-required stop records a `decision` or `question`
+expiry, retry count, queue ticket fields (`ticketId`, `position`,
+`waitersAhead`, `ticketExpiresAt`) and `overdue` once the timeout marker has
+passed. A decision-required stop records a `decision` or `question`
 suspension. A launch declared with `--depends-on REF` checks that dependency's
 workflow record before the first visit: it proceeds when the dependency reaches
 `--wake-when` (`terminal` by default, or a completion outcome), records a
