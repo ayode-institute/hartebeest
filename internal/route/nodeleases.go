@@ -21,11 +21,19 @@ import (
 //	{atNode: "merged", leases: ["merge:development"]}
 //
 // The keys are held from the entry of fromNode until the walk definitively
-// leaves the span: a transition to a state from which throughNode is no longer
-// reachable. A loop that returns to fromNode keeps the span open, so every pass
-// is protected; leaving it closes the epoch, and a later entry to fromNode starts
-// a new one. atNode is the degenerate span active only at that state: it closes
-// on the next transition, so a later re-entry starts a new epoch.
+// leaves the span: by default a transition to a state from which throughNode is
+// no longer reachable. A loop that returns to fromNode keeps the span open, so
+// every pass is protected; leaving it closes the epoch, and a later entry to
+// fromNode starts a new one. atNode is the degenerate span active only at that
+// state: it closes on the next transition, so a later re-entry starts a new
+// epoch.
+//
+// A from..through span may additionally declare ExitWhen with OutsideStates, an
+// explicit allow-list of the states in which the span remains open. Entering any
+// other state closes the epoch immediately, even when throughNode is still
+// theoretically reachable through a rework loop; the span reopens only on a fresh
+// entry to fromNode. Both endpoints must be in OutsideStates. When ExitWhen is
+// omitted the span keeps the default terminus-reachability policy.
 //
 // A span is a POLICY, not an inference: a plan may deliberately cover a node that
 // does not touch the resource, and only an explicit span can say so.
@@ -45,6 +53,19 @@ type NodeLease struct {
 	Option string `json:"option,omitempty"`
 	// Reuse names an earlier choice span whose selected option this span shares.
 	Reuse string `json:"reuse,omitempty"`
+	// ExitWhen optionally narrows when a fromNode..throughNode span closes.
+	// OutsideStates is an explicit allow-list of states in which the span stays
+	// open; entering any other state closes the epoch even if throughNode remains
+	// reachable. Omitted means the historical terminus-reachability policy.
+	ExitWhen *NodeLeaseExitWhen `json:"exitWhen,omitempty"`
+}
+
+// NodeLeaseExitWhen is the optional explicit exit policy for one span.
+type NodeLeaseExitWhen struct {
+	// OutsideStates names every state in which the span may remain open. Entering
+	// a state absent from this list closes the span for the epoch. The list must
+	// name both endpoints of the span and only states the route declares.
+	OutsideStates []string `json:"outsideStates,omitempty"`
 }
 
 // LeaseChoiceOption is one named option of a LeaseChoiceSet: a complete,
@@ -66,6 +87,21 @@ func (n NodeLease) ends() (string, string) {
 		return n.AtNode, n.AtNode
 	}
 	return n.FromNode, n.ThroughNode
+}
+
+// exitAllowed reports whether a from..through span may remain open in state.
+// Without ExitWhen every state is allowed and the default terminus-reachability
+// rule decides closure.
+func (n NodeLease) exitAllowed(state string) bool {
+	if n.ExitWhen == nil {
+		return true
+	}
+	for _, candidate := range n.ExitWhen.OutsideStates {
+		if strings.TrimSpace(candidate) == state {
+			return true
+		}
+	}
+	return false
 }
 
 // SpanState is the lifecycle of one span at the walk's current state.
@@ -105,7 +141,11 @@ func (r *Route) AdvanceSpans(states []SpanState, now string) {
 		switch states[index] {
 		case SpanUnopened:
 			if now == from {
-				states[index] = SpanOpen
+				if span.exitAllowed(now) {
+					states[index] = SpanOpen
+				} else {
+					states[index] = SpanClosed
+				}
 			} else if !r.reaches(now, from) {
 				states[index] = SpanClosed
 			}
@@ -114,11 +154,11 @@ func (r *Route) AdvanceSpans(states []SpanState, now string) {
 				if now != from {
 					states[index] = SpanClosed
 				}
-			} else if !r.reaches(now, through) {
+			} else if !span.exitAllowed(now) || !r.reaches(now, through) {
 				states[index] = SpanClosed
 			}
 		case SpanClosed:
-			if now == from {
+			if now == from && span.exitAllowed(now) {
 				states[index] = SpanOpen
 			}
 		}
@@ -355,6 +395,38 @@ func (r *Route) validateLeaseChoices() error {
 	return nil
 }
 
+// validateNodeLeaseExitWhen refuses an exit policy the walk cannot honour.
+func validateNodeLeaseExitWhen(index int, span NodeLease, declared map[string]bool) error {
+	if span.ExitWhen == nil {
+		return nil
+	}
+	if span.AtNode != "" {
+		return refuse("R14: span %d names exitWhen on an atNode span; exitWhen applies only to fromNode..throughNode spans", index)
+	}
+	from, through := span.ends()
+	if len(span.ExitWhen.OutsideStates) == 0 {
+		return refuse("R14: span %d exitWhen requires a non-empty outsideStates list", index)
+	}
+	seen := map[string]bool{}
+	for _, raw := range span.ExitWhen.OutsideStates {
+		state := strings.TrimSpace(raw)
+		if state == "" {
+			return refuse("R14: span %d exitWhen declares an empty outsideStates entry", index)
+		}
+		if seen[state] {
+			return refuse("R14: span %d exitWhen declares %q twice in outsideStates", index, state)
+		}
+		seen[state] = true
+		if !declared[state] {
+			return refuse("R14: span %d exitWhen names %q, which the route does not declare", index, state)
+		}
+	}
+	if !seen[from] || !seen[through] {
+		return refuse("R14: span %d exitWhen outsideStates must include fromNode %q and throughNode %q", index, from, through)
+	}
+	return nil
+}
+
 // validateNodeLeases refuses a span the machine cannot execute and a key the
 // configuration does not allow. It knows nothing about what a key means.
 func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string) error {
@@ -440,7 +512,7 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		}
 	}
 
-	for _, span := range r.NodeLeases {
+	for index, span := range r.NodeLeases {
 		from, through := span.ends()
 		if span.AtNode != "" && (span.FromNode != "" || span.ThroughNode != "") {
 			return refuse("R14: a span names atNode and fromNode/throughNode together")
@@ -456,6 +528,9 @@ func (r *Route) validateNodeLeases(m *machine.Machine, allow map[string][]string
 		}
 		if m.States[from].Agents == nil {
 			return refuse("R14: span starts at %q, which the machine does not declare", from)
+		}
+		if err := validateNodeLeaseExitWhen(index, span, declared); err != nil {
+			return err
 		}
 		if !r.reaches(from, through) {
 			return refuse("R14: span %s..%s can never open: %q does not reach %q along the route's edges", from, through, from, through)

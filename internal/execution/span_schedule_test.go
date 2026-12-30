@@ -121,6 +121,51 @@ func TestSpanScheduleReopensOnlyOnAFreshStart(t *testing.T) {
 	}
 }
 
+// exitWhen outsideStates closes a choice span on a rework state and hands its
+// key back before a later step, even though throughNode remains reachable.
+func TestSpanScheduleOutsideStatesClosesChoiceSpanOnRework(t *testing.T) {
+	set := route.LeaseChoiceSet{Name: "zone", Options: []route.LeaseChoiceOption{
+		{Name: "alpha", Leases: []string{"resource-a"}},
+	}}
+	r := &route.Route{
+		Edges: []string{
+			"target-build->target-deploy", "target-deploy->target-validate",
+			"target-validate->rework", "rework->target-deploy",
+			"rework->done",
+		},
+		NodeLeases: []route.NodeLease{{
+			FromNode: "target-build", ThroughNode: "target-validate", Choice: "zone",
+			ExitWhen: &route.NodeLeaseExitWhen{OutsideStates: []string{"target-build", "target-deploy", "target-validate"}},
+		}},
+		LeaseChoices: []route.LeaseChoiceSet{set},
+	}
+	s := newSpanSchedule(r)
+	s.advance("target-build")
+	if got := s.candidateLeases(r); len(got) != 1 || len(got[0].keys) != 1 || got[0].keys[0] != "resource-a" {
+		t.Fatalf("at target-build: candidates = %v, want resource-a", got)
+	}
+	s.advance("target-deploy")
+	if got := s.candidateLeases(r); len(got) != 1 || len(got[0].keys) != 1 || got[0].keys[0] != "resource-a" {
+		t.Fatalf("at target-deploy: candidates = %v, want resource-a", got)
+	}
+	s.advance("rework")
+	if got := s.candidateLeases(r); len(got) != 0 {
+		t.Fatalf("at rework: candidates = %v, want none (span closed by outsideStates)", got)
+	}
+	if got := s.acquisition(r.NodeLeaseKeys(s.states)); len(got) != 0 {
+		t.Fatalf("at rework: keys = %v, want none", got)
+	}
+	s.advance("target-deploy") // interior re-entry does not reopen
+	if got := s.candidateLeases(r); len(got) != 0 {
+		t.Fatalf("at re-entered target-deploy: candidates = %v, want none", got)
+	}
+	s.advance("target-build")
+	if got := s.candidateLeases(r); len(got) != 1 || len(got[0].keys) != 1 || got[0].keys[0] != "resource-a" {
+		t.Fatalf("fresh target-build: candidates = %v, want resource-a reopened", got)
+	}
+}
+
+// A resumed schedule is reconstructed from the states the journal replayed, not
 // A resumed schedule is reconstructed from the states the journal replayed, not
 // from a single current state.
 func TestSpanScheduleCanBeSeededFromAReplay(t *testing.T) {

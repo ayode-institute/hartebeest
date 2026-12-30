@@ -84,6 +84,12 @@ func TestNodeLeaseRefusals(t *testing.T) {
 		{"no keys", NodeLease{AtNode: "merge"}, nil, "declares no leases"},
 		{"not allowed", NodeLease{AtNode: "merge", Leases: []string{"stack:x/y/z"}}, nil, "may not require"},
 		{"empty key", NodeLease{AtNode: "merge", Leases: []string{"  "}}, nil, "empty key"},
+		{"exitWhen on atNode", NodeLease{AtNode: "merge", Leases: []string{"merge:development"}, ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"merge"}}}, nil, "atNode span"},
+		{"exitWhen empty outsideStates", NodeLease{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}, ExitWhen: &NodeLeaseExitWhen{}}, nil, "non-empty outsideStates"},
+		{"exitWhen undeclared state", NodeLease{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}, ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"build", "test", "nowhere"}}}, nil, "does not declare"},
+		{"exitWhen duplicate state", NodeLease{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}, ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"build", "test", "test"}}}, nil, "twice"},
+		{"exitWhen missing fromNode", NodeLease{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}, ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"test", "merge"}}}, nil, "must include fromNode"},
+		{"exitWhen missing throughNode", NodeLease{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}, ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"build", "merge"}}}, nil, "must include fromNode"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -170,6 +176,56 @@ func TestSpanOnALoopStaysOpenUntilDefinitiveExit(t *testing.T) {
 	}
 }
 
+// exitWhen outsideStates is an explicit allow-list: entering a state absent
+// from the list closes the span even when throughNode remains reachable through
+// a rework loop, and only a fresh entry to fromNode reopens it.
+func TestSpanOutsideStatesClosesEvenWhenTerminusIsReachable(t *testing.T) {
+	r := &Route{
+		Edges: []string{"build->test", "test->merge", "merge->test", "merge->build"},
+		NodeLeases: []NodeLease{{
+			FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"},
+			ExitWhen: &NodeLeaseExitWhen{OutsideStates: []string{"build", "test"}},
+		}},
+	}
+	states := []SpanState{SpanUnopened}
+	steps := []struct {
+		state string
+		want  SpanState
+	}{
+		{"build", SpanOpen},
+		{"test", SpanOpen},
+		{"merge", SpanClosed}, // throughNode test is reachable from merge, but outsideStates excludes merge
+		{"test", SpanClosed},  // an interior re-entry does not reopen after an explicit exit
+		{"build", SpanOpen},   // a fresh entry to fromNode is a new epoch
+	}
+	for _, step := range steps {
+		r.AdvanceSpans(states, step.state)
+		if states[0] != step.want {
+			t.Fatalf("after %s: state = %v, want %v", step.state, states[0], step.want)
+		}
+	}
+}
+
+// Omitting exitWhen preserves the historical terminus-reachability rule: a
+// rework state that can still reach throughNode keeps the span open.
+func TestSpanWithoutExitWhenKeepsTerminusReachabilityRule(t *testing.T) {
+	r := &Route{
+		Edges:      []string{"build->test", "test->merge", "merge->test"},
+		NodeLeases: []NodeLease{{FromNode: "build", ThroughNode: "test", Leases: []string{"build:global"}}},
+	}
+	states := []SpanState{SpanUnopened}
+	for _, state := range []string{"build", "test", "merge"} {
+		r.AdvanceSpans(states, state)
+	}
+	if states[0] != SpanOpen {
+		t.Fatalf("default span state at merge = %v, want open while test is reachable", states[0])
+	}
+	if keys := r.NodeLeaseKeys(states); len(keys) != 1 || keys[0] != "build:global" {
+		t.Fatalf("default span keys at merge = %v, want build:global", keys)
+	}
+}
+
+// An atNode span on a loop is open for every visit and closes on the way out.
 // An atNode span on a loop is open for every visit and closes on the way out.
 func TestAtNodeSpanOnALoopReopensOnTheNextVisit(t *testing.T) {
 	r := &Route{

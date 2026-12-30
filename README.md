@@ -551,6 +551,17 @@ to a state that cannot reach it. A loop that returns to `fromNode` therefore
 keeps the same lease across every pass; `onExhausted` needs no special case,
 because it is just a state that either can or cannot reach the span end.
 
+A `fromNode`..`throughNode` span may optionally add
+`exitWhen: {"outsideStates": [...]}` to state an explicit allow-list of states
+in which it remains open. Entering any state absent from that list closes the
+span for the epoch even when `throughNode` is still reachable through a rework
+loop (for example leaving the contiguous `deploying`/`deploying-validation` path
+for `disposition` or `planning`), and a later fresh entry to `fromNode` reopens
+it with a new acquisition. `outsideStates` must be non-empty, name only states
+the route declares, and include both `fromNode` and `throughNode`; `exitWhen` is
+refused on an `atNode` span. Omitting `exitWhen` keeps the default
+terminus-reachability rule.
+
 An `atNode` span is active only at that exact state. The next transition closes
 it, even when the route can loop back later, because the state that needed the
 resource is no longer running. A later re-entry opens a new epoch. A future span
