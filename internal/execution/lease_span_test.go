@@ -136,6 +136,43 @@ func TestSpanExitReleasesTheLeaseBeforeAnUnleasedStep(t *testing.T) {
 	}
 }
 
+// exitWhen outsideStates releases the lease when execution enters a rework
+// state, even though the span's throughNode is still reachable on the route.
+func TestSpanOutsideStatesReleasesTheLeaseBeforeAnExcludedState(t *testing.T) {
+	client := &recordingLease{}
+	fixture := newFixtureWithSpans(t, []string{
+		evidenceReply("selected-1", "work.selected", "artifact-selected.json"),
+		evidenceReply("implemented-1", "change.checkpointed", "artifact-implemented.json"),
+		evidenceReply("closed-1", "route.closed", "artifact-closed.json"),
+	}, []map[string]any{{
+		"fromNode": "selected", "throughNode": "closed", "leases": []string{"build:global"},
+		"exitWhen": map[string]any{"outsideStates": []string{"selected", "closed"}},
+	}})
+	options := fixture.options(fixture.planning)
+	options.LeaseClient = client
+	outcome, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Stopped != "" {
+		t.Fatalf("run stopped at %s", outcome.Stopped)
+	}
+	acquires, releases := client.recorded()
+	if len(acquires) != 1 || len(releases) != 1 {
+		t.Fatalf("acquires/releases = %d/%d, want one of each", len(acquires), len(releases))
+	}
+	if got := readyLeaseID(t, outcome.RunDir, "selected-1"); got == "" {
+		t.Fatal("selected-1 was launched without the open span's lease")
+	}
+	if got := readyLeaseID(t, outcome.RunDir, "implemented-1"); got != "" {
+		t.Fatalf("implemented-1 (outsideStates excluded) was launched with lease %q", got)
+	}
+	if got := readyLeaseID(t, outcome.RunDir, "closed-1"); got != "" {
+		t.Fatalf("closed-1 was launched with lease %q after the span closed", got)
+	}
+}
+
+// A SIGINT or SIGTERM is a stop, not an abort: the run must return through its
 // A SIGINT or SIGTERM is a stop, not an abort: the run must return through its
 // cleanup path, release the lease it holds, and journal the release with the
 // lease id before the process would exit.
