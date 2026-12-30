@@ -30,7 +30,8 @@ const (
 
 // DefaultLeaseRetryInterval and DefaultLeasePendingTimeout are the launch
 // defaults. A zero option takes them; a negative pending timeout disables the
-// deadline.
+// overdue marker. Crossing the pending timeout marks the wait overdue; it never
+// stops the route, releases held keys, or cancels the queue ticket.
 const (
 	DefaultLeaseRetryInterval  = 10 * time.Second
 	DefaultLeasePendingTimeout = 30 * time.Minute
@@ -87,6 +88,7 @@ type LeasePending struct {
 	Attempt         int                     `json:"attempt"`
 	Since           string                  `json:"since,omitempty"`
 	Deadline        string                  `json:"deadline,omitempty"`
+	Overdue         bool                    `json:"overdue,omitempty"`
 }
 
 // LeaseRecord is the local snapshot at <stateDir>/lease.json. It is written

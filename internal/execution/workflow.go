@@ -65,6 +65,7 @@ type LeaseSuspension struct {
 	Position        int      `json:"position,omitempty"`
 	WaitersAhead    int      `json:"waitersAhead,omitempty"`
 	TicketExpiresAt string   `json:"ticketExpiresAt,omitempty"`
+	Overdue         bool     `json:"overdue,omitempty"`
 }
 
 // DependencySuspension carries the attributes of a dependency wait.

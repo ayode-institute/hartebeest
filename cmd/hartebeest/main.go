@@ -922,7 +922,7 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 	leaseRetryInterval := set.Duration("lease-retry-interval", execution.DefaultLeaseRetryInterval,
 		"how long a blocked lease acquisition waits before retrying (backs off exponentially)")
 	leasePendingTimeout := set.Duration("lease-pending-timeout", execution.DefaultLeasePendingTimeout,
-		"how long a route may wait for a held lease before stopping (negative disables the deadline)")
+		"how long a route may wait for a held lease before the pending wait is marked overdue (waiting continues with its queue ticket preserved; negative disables the marker)")
 	decisionFile := set.String("decision-file", "",
 		"the authorised decision record that resumes a suspended route or closes it with a non-delivery outcome")
 	dependsOn := set.String("depends-on", "",
