@@ -10,9 +10,11 @@ The source tree is never modified.
 ```text
 .agents/
 ├── agents.json          providers and agents (a Klipspringer agents.json)
-├── machine.json         the state machine the repository walks
+├── state-machines/      standard state-machine directory
+│   └── <name>.json      the state machine the repository walks
+├── machine.json         legacy single state machine (when state-machines/ is absent)
 ├── repository.md        this repository's layout, commands and prerequisites
-├── workflow.md          the normative description of the five steps
+├── workflow.md          the normative description of the process
 └── roles/
     └── <agent>/
         ├── role.md
@@ -24,15 +26,37 @@ The source tree is never modified.
         └── de-init.sh       optional, run after instance shutdown
 ```
 
+A repository may put its state machine in `.agents/state-machines/<name>.json`.
+When that directory contains exactly one `*.json` file it is used directly;
+when it contains several, `--machine NAME` selects `NAME.json`. The historical
+single `.agents/machine.json` remains accepted when `state-machines/` is absent;
+a repository must not carry both layouts.
+
+The context documents also have repository-root fallbacks for the standardized
+layout: `.agents/repository.md` falls back to root `AGENTS.md`, and
+`.agents/workflow.md` falls back to `.agents/README.md`. The compiled
+`context/` keeps the historical names `repository.md` and `workflow.md`.
+
 Every agent in `agents.json` needs a matching role directory. The repository
-must declare a `route-planner` agent and role: the route planner belongs to the
-repository, not to the caller. Each role's `role.md` must declare exactly one
+must declare a route-planner agent and role: the route planner belongs to the
+repository, not to the caller. The role is found under the published
+`route-planner` name or its `agent-route-planner` prefixed form. Optional
+special roles are resolved the same way when present: `transition-validator`
+also accepts the legacy `supervisor`/`agent-supervisor` names, and `arbiter`
+accepts `agent-arbiter`. Each role's `role.md` must declare exactly one
 `**Mission:**` line; the catalog is derived from it. The three lifecycle scripts
 are independently optional. `validate` and `compile` require regular,
 non-symlink, readable files and valid `bash -n` syntax; init and de-init must
 also have an executable source bit. Compilation writes each lifecycle script
 `0755` and includes its SHA-256 in the packet manifest. Other packet files keep
-`0644`. No role is required to adopt any script.
+`0644`. No role is required to adopt any script. A role-local `tools/` directory
+is excluded from its packet; symlinks elsewhere in a role remain refused.
+
+Declared `entrySchema` and `exitSchema` paths may be repository-root relative
+(for example `.agents/roles/<agent>/schemas/entry.schema.json`) or relative to
+`.agents/` (for example `roles/<agent>/schemas/entry.schema.json`). A schema
+that resolves inside its own role directory is rewritten in the compiled
+configuration to its packet path, `packets/<agent>/<relative path>`.
 
 The machine declares `closed` as its terminal state and `disposition` as its
 holding state. `merged` is a step, never a terminal. Every state's agents must
@@ -43,6 +67,10 @@ be defined in `agents.json`.
 ```sh
 # Validate the source files under ./.agents.
 go run ./utilities/hc validate --root .
+
+# Validate or compile a repository with multiple state machines.
+go run ./utilities/hc validate --root ~/projects/example --machine issue-delivery
+go run ./utilities/hc compile --root ~/projects/example --machine issue-delivery
 
 # Write the compiled configuration to ./.build/hc.
 go run ./utilities/hc compile --root .
@@ -82,7 +110,9 @@ output. Its deterministic, indented JSON fields are:
 - `version`: the manifest format version, currently `1`;
 - `kind`: `hc.compile`, identifying the producer;
 - `sources`: every regular file below `.agents/`, sorted by worktree-relative
-  slash-separated `path`, with its lowercase SHA-256 in `sha256`;
+  slash-separated `path`, with its lowercase SHA-256 in `sha256`; symlinks
+  (such as `.agents/skills/` harness aliases) are aliases, not source bytes,
+  and are omitted;
 - `outputs`: every compiled file except `provenance.json` itself, sorted by
   output-relative slash-separated `path`, with its SHA-256 in `sha256`.
 
@@ -113,7 +143,9 @@ registry; the files alone do not register a worker.
 The compiled `agents.json` adds the three Hartebeest-owned nodes the source
 does not author:
 
-- `special-agents.route-planner` names the repository's `route-planner`;
+- `special-agents.route-planner` names the repository's route-planner agent,
+  and optional `transition-validator`/`arbiter` entries name their resolved
+  agents when the repository defines them;
 - `instructions.<agent>.packet` points at `packets/<agent>`;
 - `capabilities.catalog` points at `catalog.json`.
 

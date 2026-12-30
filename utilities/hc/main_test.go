@@ -381,6 +381,206 @@ func TestValidateAcceptsRepositoryWorkflow(t *testing.T) {
 	}
 }
 
+// newLayoutFixture exercises the standardized repository layout: prefixed
+// agent names, schemas under role directories, state machines in a directory,
+// no .agents/repository.md or .agents/workflow.md, and symlinks under the
+// harness skill aliases and role tools.
+func newLayoutFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	agentsRoot := filepath.Join(root, agentsDirectory)
+	writeFile(t, filepath.Join(root, "AGENTS.md"), "# Repository\n\nCommands: make check.\n")
+	writeFile(t, filepath.Join(agentsRoot, agentsReadmeFile), "# Workflow\n\nRole layout and workflow.\n")
+
+	roles := map[string]string{
+		"route-planner": "agent-route-planner",
+		"planner":       "agent-planner",
+		"plan-reviewer": "agent-plan-reviewer",
+		"implementer":   "agent-implementer",
+		"reviewer":      "agent-reviewer",
+		"merger":        "agent-merger",
+		"supervisor":    "agent-supervisor",
+		"arbiter":       "agent-arbiter",
+	}
+	agents := map[string]any{}
+	for _, agent := range roles {
+		agents[agent] = map[string]any{
+			"selection":   "preferred",
+			"choices":     []any{map[string]any{"provider": "vercel", "model": "flash"}},
+			"description": "Does the " + agent + " work.",
+			"entrySchema": ".agents/roles/" + agent + "/schemas/entry.schema.json",
+			"exitSchema":  ".agents/roles/" + agent + "/schemas/exit.schema.json",
+		}
+		dir := filepath.Join(agentsRoot, rolesDirectory, agent)
+		writeFile(t, filepath.Join(dir, "role.md"), "# "+agent+"\n\n**Mission:** Do the "+agent+" work.\n")
+		writeFile(t, filepath.Join(dir, "preconditions.md"), "# Preconditions\n\nP1 must hold.\n")
+		writeFile(t, filepath.Join(dir, "postconditions.md"), "# Postconditions\n\nC1 must hold.\n")
+		writeFile(t, filepath.Join(dir, "invariants.md"), "# Invariants\n\nI1 must hold.\n")
+		writeFile(t, filepath.Join(dir, "schemas", "entry.schema.json"), `{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"}}}`)
+		writeFile(t, filepath.Join(dir, "schemas", "exit.schema.json"), `{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"}}}`)
+	}
+	writeJSONFile(t, filepath.Join(agentsRoot, agentsFile), map[string]any{
+		"providers": map[string]any{
+			"vercel": map[string]any{
+				"api":         "chat-completions",
+				"base_url":    "https://example.invalid/v1",
+				"api_key_env": "TEST_KEY",
+				"models":      map[string]any{"flash": map[string]any{"id": "test/flash", "context_window_tokens": 1000}},
+			},
+		},
+		"agents": agents,
+	})
+
+	machine := testMachine
+	for from, to := range map[string]string{
+		`"planner"`:       `"agent-planner"`,
+		`"plan-reviewer"`: `"agent-plan-reviewer"`,
+		`"implementer"`:   `"agent-implementer"`,
+		`"reviewer"`:      `"agent-reviewer"`,
+		`"merger"`:        `"agent-merger"`,
+	} {
+		machine = strings.ReplaceAll(machine, from, to)
+	}
+	machineDoc := map[string]any{}
+	if err := json.Unmarshal([]byte(machine), &machineDoc); err != nil {
+		t.Fatal(err)
+	}
+	machineDoc["id"] = "issue-delivery"
+	writeJSONFile(t, filepath.Join(agentsRoot, stateMachinesDirectory, "issue-delivery.json"), machineDoc)
+
+	// Harness alias symlinks and role tool links are not compiled source bytes.
+	if err := os.MkdirAll(filepath.Join(agentsRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../roles/agent-planner/role.md", filepath.Join(agentsRoot, "skills", "planner-role")); err != nil {
+		t.Fatal(err)
+	}
+	toolsDir := filepath.Join(agentsRoot, rolesDirectory, "agent-planner", "tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../outside-operation", filepath.Join(toolsDir, "operation")); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestValidateAcceptsStateMachinesDirectoryLayout(t *testing.T) {
+	root := newLayoutFixture(t)
+	code, stdout, stderr := runHC(t, "validate", "--root", root)
+	if code != 0 {
+		t.Fatalf("validate = %d; stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "8 agents") || !strings.Contains(stdout, "7 states") {
+		t.Fatalf("unexpected summary: %q", stdout)
+	}
+}
+
+func TestCompileRewritesSchemasAndResolvesSpecialAgents(t *testing.T) {
+	root := newLayoutFixture(t)
+	out := filepath.Join(t.TempDir(), "compiled")
+	code, _, stderr := runHC(t, "compile", "--root", root, "--output", out)
+	if code != 0 {
+		t.Fatalf("compile = %d; stderr:\n%s", code, stderr)
+	}
+	cfg, err := config.Load(filepath.Join(out, compiledAgents))
+	if err != nil {
+		t.Fatalf("compiled configuration is not loadable: %v", err)
+	}
+	if got := cfg.RoutePlannerAgent(); got != "agent-route-planner" {
+		t.Fatalf("route planner = %q, want agent-route-planner", got)
+	}
+	for special, want := range map[string]string{
+		"route-planner":        "agent-route-planner",
+		"transition-validator": "agent-supervisor",
+		"arbiter":              "agent-arbiter",
+	} {
+		got, ok := cfg.SpecialAgent(special)
+		if !ok || got.Agent != want {
+			t.Fatalf("special agent %q = %+v (%v), want %q", special, got, ok, want)
+		}
+	}
+	schema := cfg.AgentSchemas("agent-planner")
+	if schema.Entry == nil || schema.Exit == nil {
+		t.Fatalf("agent-planner schemas not resolved: %+v", schema)
+	}
+	wantEntry := filepath.Join(out, compiledPackets, "agent-planner", "schemas", "entry.schema.json")
+	if schema.EntryPath != wantEntry {
+		t.Fatalf("entry schema path = %q, want %q", schema.EntryPath, wantEntry)
+	}
+	contexts := map[string]string{
+		repositoryFile: "# Repository\n\nCommands: make check.\n",
+		workflowFile:   "# Workflow\n\nRole layout and workflow.\n",
+	}
+	for name, want := range contexts {
+		data, err := os.ReadFile(filepath.Join(out, compiledContext, name))
+		if err != nil {
+			t.Fatalf("context %s: %v", name, err)
+		}
+		if string(data) != want {
+			t.Fatalf("context %s = %q, want %q", name, data, want)
+		}
+	}
+	// The role's tools link is excluded from its packet and from provenance.
+	if _, err := os.Stat(filepath.Join(out, compiledPackets, "agent-planner", "tools")); !os.IsNotExist(err) {
+		t.Fatalf("compiled packet kept role tools: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(out, provenanceFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provenance provenanceDocument
+	if err := json.Unmarshal(raw, &provenance); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range provenance.Sources {
+		if source.Path == ".agents/skills/planner-role" {
+			t.Fatalf("provenance listed a symlink source: %+v", source)
+		}
+	}
+}
+
+func TestStateMachinesDirectoryRequiresSelectionWhenMultiple(t *testing.T) {
+	root := newLayoutFixture(t)
+	path := filepath.Join(root, agentsDirectory, stateMachinesDirectory, "issue-delivery.json")
+	doc := readJSONFile(t, path)
+	doc["id"] = "pr-review"
+	writeJSONFile(t, filepath.Join(root, agentsDirectory, stateMachinesDirectory, "pr-review.json"), doc)
+
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("multiple state machines without --machine were accepted")
+	}
+	if !strings.Contains(stderr, "multiple state machines") || !strings.Contains(stderr, "pr-review") {
+		t.Fatalf("error does not name the selection: %s", stderr)
+	}
+	if code, _, stderr := runHC(t, "validate", "--root", root, "--machine", "pr-review"); code != 0 {
+		t.Fatalf("validate --machine pr-review: %s", stderr)
+	}
+	out := filepath.Join(t.TempDir(), "compiled")
+	if code, _, stderr := runHC(t, "compile", "--root", root, "--machine", "pr-review", "--output", out); code != 0 {
+		t.Fatalf("compile --machine pr-review: %s", stderr)
+	}
+	if got := readJSONFile(t, filepath.Join(out, compiledMachine))["id"]; got != "pr-review" {
+		t.Fatalf("compiled machine id = %v, want pr-review", got)
+	}
+}
+
+func TestValidateRejectsResolvedRoutePlannerAsStepAgent(t *testing.T) {
+	root := newLayoutFixture(t)
+	path := filepath.Join(root, agentsDirectory, stateMachinesDirectory, "issue-delivery.json")
+	doc := readJSONFile(t, path)
+	doc["states"].(map[string]any)["planned"].(map[string]any)["agents"] = []any{"agent-route-planner"}
+	writeJSONFile(t, path, doc)
+	code, _, stderr := runHC(t, "validate", "--root", root)
+	if code == 0 {
+		t.Fatal("a machine admitting agent-route-planner was accepted")
+	}
+	if !strings.Contains(stderr, "agent-route-planner") {
+		t.Fatalf("error does not name the resolved route planner: %s", stderr)
+	}
+}
+
 func TestValidateRejectsMergedTerminal(t *testing.T) {
 	root := fixture(t)
 	doc := readMachine(t, root)

@@ -9,12 +9,15 @@
 //
 // The accepted source layout is intentionally small and repository-owned:
 //
-//	.agents/agents.json     providers and agents (a Klipspringer agents.json)
-//	.agents/machine.json    the state machine the repository walks
-//	.agents/roles/<agent>/  role.md, preconditions.md, postconditions.md,
-//	                        invariants.md, plus any role-local supporting files
-//	.agents/repository.md   this repository's layout, commands and prerequisites
-//	.agents/workflow.md     the normative description of the five steps
+//	.agents/agents.json                 providers and agents (a Klipspringer agents.json)
+//	.agents/machine.json                legacy single state machine
+//	.agents/state-machines/<name>.json  standard state machine directory
+//	.agents/roles/<agent>/              role.md, preconditions.md, postconditions.md,
+//	                                    invariants.md, plus any role-local supporting files
+//	.agents/repository.md               this repository's layout, commands and prerequisites
+//	                                    (falls back to AGENTS.md at the repository root)
+//	.agents/workflow.md                 the normative description of the process
+//	                                    (falls back to .agents/README.md)
 //
 // validate checks the source files. compile produces the Hartebeest-owned
 // nodes (special-agents, instructions, capabilities), a packet manifest per
@@ -48,12 +51,14 @@ import (
 )
 
 const (
-	agentsDirectory = ".agents"
-	agentsFile      = "agents.json"
-	machineFile     = "machine.json"
-	rolesDirectory  = "roles"
-	repositoryFile  = "repository.md"
-	workflowFile    = "workflow.md"
+	agentsDirectory        = ".agents"
+	agentsFile             = "agents.json"
+	machineFile            = "machine.json"
+	stateMachinesDirectory = "state-machines"
+	rolesDirectory         = "roles"
+	repositoryFile         = "repository.md"
+	workflowFile           = "workflow.md"
+	agentsReadmeFile       = "README.md"
 
 	compiledAgents     = "agents.json"
 	compiledMachine    = "machine.json"
@@ -96,16 +101,19 @@ var terminalNames = map[string]bool{
 
 // source is the validated repository workflow hc reads.
 type source struct {
-	root         string
-	providers    map[string]json.RawMessage
-	agents       map[string]json.RawMessage
-	mcp          json.RawMessage
-	machine      *machine.Machine
-	machineRaw   []byte
-	roles        map[string]map[string][]byte
-	context      map[string][]byte
-	board        map[string]boardFile
-	boardEnabled bool
+	root          string
+	providers     map[string]json.RawMessage
+	agents        map[string]json.RawMessage
+	mcp           json.RawMessage
+	machine       *machine.Machine
+	machineRaw    []byte
+	machinePath   string
+	routePlanner  string
+	specialAgents map[string]agentRef
+	roles         map[string]map[string][]byte
+	context       map[string][]byte
+	board         map[string]boardFile
+	boardEnabled  bool
 }
 
 // boardFile is one project-owned board artifact copied into the compiled tree.
@@ -121,17 +129,20 @@ func main() {
 const usage = `hc — compile a repository's .agents/ workflow for Hartebeest.
 
 usage:
-  hc validate           [--root DIR]    validate the repository's .agents/ files
-  hc compile            [--root DIR] [--output DIR] [--force]
+  hc validate           [--root DIR] [--machine NAME]
+                                        validate the repository's .agents/ files
+  hc compile            [--root DIR] [--machine NAME] [--output DIR] [--force]
                                         validate and write the compiled files
-  hc create-projection  [--root DIR] [--output FILE]
+  hc create-projection  [--root DIR] [--machine NAME] [--output FILE]
                                         write the Blesbok projection only
   hc help                               print this text
 
-The source is <root>/.agents/ by default. compile writes <root>/.build/hc/
-by default, or the directory named by --output. create-projection writes to
-standard output unless --output names a file. The source tree is never
-modified. --force replaces a non-empty output directory.
+The source is <root>/.agents/ by default. A repository may declare one state
+machine in .agents/machine.json or one or more in .agents/state-machines/;
+--machine NAME selects NAME.json from the latter directory. compile writes
+<root>/.build/hc/ by default, or the directory named by --output.
+create-projection writes to standard output unless --output names a file. The
+source tree is never modified. --force replaces a non-empty output directory.
 `
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -160,6 +171,7 @@ func validateCommand(args []string, stdout, stderr io.Writer) int {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	root := set.String("root", ".", "repository root holding .agents/")
+	machineName := set.String("machine", "", "state machine name under .agents/state-machines/")
 	if err := set.Parse(args); err != nil {
 		return 2
 	}
@@ -172,7 +184,7 @@ func validateCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "hc: %v\n", err)
 		return 1
 	}
-	src, errs := load(absolute)
+	src, errs := load(absolute, *machineName)
 	if len(errs) == 0 {
 		errs = validate(src)
 	}
@@ -190,6 +202,7 @@ func compileCommand(args []string, stdout, stderr io.Writer) int {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	root := set.String("root", ".", "repository root holding .agents/")
+	machineName := set.String("machine", "", "state machine name under .agents/state-machines/")
 	output := set.String("output", "", "compiled output directory (default <root>/.build/hc)")
 	force := set.Bool("force", false, "replace a non-empty output directory")
 	if err := set.Parse(args); err != nil {
@@ -204,7 +217,7 @@ func compileCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "hc: %v\n", err)
 		return 1
 	}
-	src, errs := load(absolute)
+	src, errs := load(absolute, *machineName)
 	if len(errs) == 0 {
 		errs = validate(src)
 	}
@@ -233,6 +246,7 @@ func createProjectionCommand(args []string, stdout, stderr io.Writer) int {
 	set.SetOutput(stderr)
 	set.Usage = func() { fmt.Fprint(stderr, usage) }
 	root := set.String("root", ".", "repository root holding .agents/")
+	machineName := set.String("machine", "", "state machine name under .agents/state-machines/")
 	output := set.String("output", "", "write the projection here instead of standard output")
 	if err := set.Parse(args); err != nil {
 		return 2
@@ -246,7 +260,7 @@ func createProjectionCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "hc: %v\n", err)
 		return 1
 	}
-	src, errs := load(absolute)
+	src, errs := load(absolute, *machineName)
 	if len(errs) == 0 {
 		errs = validate(src)
 	}
@@ -299,7 +313,7 @@ func report(stderr io.Writer, errs []error) {
 
 // load reads the repository workflow. It returns every error it can report in
 // one pass so an author fixes a set, not one line per run.
-func load(root string) (*source, []error) {
+func load(root, machineName string) (*source, []error) {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
@@ -309,10 +323,11 @@ func load(root string) (*source, []error) {
 	}
 	agentsDir := filepath.Join(root, agentsDirectory)
 	src := &source{
-		root:    root,
-		roles:   map[string]map[string][]byte{},
-		context: map[string][]byte{},
-		board:   map[string]boardFile{},
+		root:          root,
+		roles:         map[string]map[string][]byte{},
+		context:       map[string][]byte{},
+		board:         map[string]boardFile{},
+		specialAgents: map[string]agentRef{},
 	}
 
 	agentsRaw, err := os.ReadFile(filepath.Join(agentsDir, agentsFile))
@@ -346,34 +361,71 @@ func load(root string) (*source, []error) {
 	if raw, ok := document["mcp"]; ok && len(bytes.TrimSpace(raw)) > 0 {
 		src.mcp = append(json.RawMessage(nil), raw...)
 	}
+	if len(src.agents) > 0 {
+		src.agents = rewriteAgentSchemas(root, agentsDir, src.agents)
+		special, planner, specialErrs := resolveSpecialAgents(src.agents)
+		if len(specialErrs) > 0 {
+			fail("%s/%s: %v", agentsDirectory, agentsFile, specialErrs[0])
+		} else {
+			src.specialAgents = special
+			src.routePlanner = planner
+		}
+	}
 
-	machineRaw, err := os.ReadFile(filepath.Join(agentsDir, machineFile))
+	_, machineDisplay, machineRaw, err := selectMachine(agentsDir, machineName)
 	if err != nil {
-		fail("%s/%s: %v", agentsDirectory, machineFile, err)
+		fail("%s", err)
 	} else if m, err := machine.Parse(machineRaw); err != nil {
-		fail("%s/%s: %v", agentsDirectory, machineFile, err)
+		fail("%s: %v", machineDisplay, err)
 	} else {
 		src.machine = m
 		src.machineRaw = machineRaw
+		src.machinePath = machineDisplay
 	}
 
-	for _, name := range []struct {
-		file string
-		into *map[string][]byte
+	for _, contextFile := range []struct {
+		name       string
+		candidates []string
 	}{
-		{repositoryFile, &src.context},
-		{workflowFile, &src.context},
+		{repositoryFile, []string{
+			filepath.Join(agentsDirectory, repositoryFile),
+			"AGENTS.md",
+		}},
+		{workflowFile, []string{
+			filepath.Join(agentsDirectory, workflowFile),
+			filepath.Join(agentsDirectory, agentsReadmeFile),
+		}},
 	} {
-		data, err := os.ReadFile(filepath.Join(agentsDir, name.file))
-		if err != nil {
-			fail("%s/%s: %v", agentsDirectory, name.file, err)
+		var data []byte
+		var sourceName string
+		for _, candidate := range contextFile.candidates {
+			path := filepath.Join(root, candidate)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				fail("%s: %v", candidate, err)
+				data = nil
+				sourceName = candidate
+				break
+			}
+			data = raw
+			sourceName = candidate
+			break
+		}
+		if sourceName == "" {
+			fail("%s: must be present (also accepts %s)", contextFile.candidates[0], contextFile.candidates[1])
+			continue
+		}
+		if data == nil {
 			continue
 		}
 		if len(bytes.TrimSpace(data)) == 0 {
-			fail("%s/%s: must not be empty", agentsDirectory, name.file)
+			fail("%s: must not be empty", sourceName)
 			continue
 		}
-		(*name.into)[name.file] = data
+		src.context[contextFile.name] = data
 	}
 
 	boardDir := filepath.Join(agentsDir, boardDirectory)
@@ -453,14 +505,207 @@ func load(root string) (*source, []error) {
 		}
 	}
 
-	if src.machine != nil && len(src.agents) > 0 {
-		errs = append(errs, validateMachine(src.machine, src.agents)...)
-	}
-	if _, ok := src.agents[routePlannerAgent]; !ok {
-		fail("%s/%s: %q must be a repository-owned agent with a role directory",
-			agentsDirectory, agentsFile, routePlannerAgent)
+	if src.machine != nil && len(src.agents) > 0 && src.routePlanner != "" {
+		errs = append(errs, validateMachine(src.machine, src.agents, src.machinePath, src.routePlanner)...)
 	}
 	return src, errs
+}
+
+// selectMachine resolves the state machine source. The standard layout is
+// .agents/state-machines/<name>.json; a repository may instead keep the
+// historical single .agents/machine.json. --machine selects one file from the
+// directory when more than one machine exists.
+func selectMachine(agentsDir, selector string) (string, string, []byte, error) {
+	legacy := filepath.Join(agentsDir, machineFile)
+	directory := filepath.Join(agentsDir, stateMachinesDirectory)
+
+	legacyInfo, legacyErr := os.Stat(legacy)
+	dirInfo, dirErr := os.Stat(directory)
+	if dirErr != nil && !errors.Is(dirErr, os.ErrNotExist) {
+		return "", "", nil, fmt.Errorf("%s/%s: %v", agentsDirectory, stateMachinesDirectory, dirErr)
+	}
+	if dirErr == nil && !dirInfo.IsDir() {
+		return "", "", nil, fmt.Errorf("%s/%s: not a directory", agentsDirectory, stateMachinesDirectory)
+	}
+	hasDirectory := dirErr == nil
+	if hasDirectory {
+		if legacyErr == nil && legacyInfo != nil {
+			return "", "", nil, fmt.Errorf("both %s/%s and %s/%s/ exist; keep one state machine layout",
+				agentsDirectory, machineFile, agentsDirectory, stateMachinesDirectory)
+		}
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%s/%s: %v", agentsDirectory, stateMachinesDirectory, err)
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return "", "", nil, fmt.Errorf("%s/%s/%s: symlinks are not allowed", agentsDirectory, stateMachinesDirectory, entry.Name())
+			}
+			if !entry.Type().IsRegular() {
+				return "", "", nil, fmt.Errorf("%s/%s/%s: not a regular file", agentsDirectory, stateMachinesDirectory, entry.Name())
+			}
+			names = append(names, entry.Name())
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			return "", "", nil, fmt.Errorf("%s/%s: no *.json state machine", agentsDirectory, stateMachinesDirectory)
+		}
+		chosen := ""
+		if selector != "" {
+			wanted := selector
+			if !strings.HasSuffix(wanted, ".json") {
+				wanted += ".json"
+			}
+			for _, name := range names {
+				if name == wanted {
+					chosen = name
+					break
+				}
+			}
+			if chosen == "" {
+				stems := make([]string, 0, len(names))
+				for _, name := range names {
+					stems = append(stems, strings.TrimSuffix(name, ".json"))
+				}
+				return "", "", nil, fmt.Errorf("%s/%s: state machine %q not found (available: %s)",
+					agentsDirectory, stateMachinesDirectory, selector, strings.Join(stems, ", "))
+			}
+		} else if len(names) == 1 {
+			chosen = names[0]
+		} else {
+			stems := make([]string, 0, len(names))
+			for _, name := range names {
+				stems = append(stems, strings.TrimSuffix(name, ".json"))
+			}
+			return "", "", nil, fmt.Errorf("%s/%s: multiple state machines (%s); choose one with --machine NAME",
+				agentsDirectory, stateMachinesDirectory, strings.Join(stems, ", "))
+		}
+		path := filepath.Join(directory, chosen)
+		display := filepath.ToSlash(filepath.Join(agentsDirectory, stateMachinesDirectory, chosen))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%s: %v", display, err)
+		}
+		return path, display, raw, nil
+	}
+	if selector != "" {
+		return "", "", nil, fmt.Errorf("%s/%s: --machine requires the %s/ directory",
+			agentsDirectory, machineFile, stateMachinesDirectory)
+	}
+	display := filepath.ToSlash(filepath.Join(agentsDirectory, machineFile))
+	raw, err := os.ReadFile(legacy)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("%s: %v", display, err)
+	}
+	return legacy, display, raw, nil
+}
+
+// rewriteAgentSchemas points declared step contracts at the compiled packet
+// copy of the schema. A source path may be repository-root relative (the
+// .agents/roles/... form) or .agents/ relative (roles/...). A path already
+// resolving inside its role tree is rewritten to packets/<agent>/<path>; a
+// path resolving elsewhere is left untouched so the existing configuration
+// rules can report it.
+func rewriteAgentSchemas(root, agentsDir string, agents map[string]json.RawMessage) map[string]json.RawMessage {
+	rewritten := make(map[string]json.RawMessage, len(agents))
+	for name, raw := range agents {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			rewritten[name] = raw
+			continue
+		}
+		changed := false
+		for _, key := range []string{"entrySchema", "exitSchema"} {
+			rawRef, ok := fields[key]
+			if !ok {
+				continue
+			}
+			var ref string
+			if err := json.Unmarshal(rawRef, &ref); err != nil || ref == "" || filepath.IsAbs(ref) {
+				continue
+			}
+			resolved := ""
+			for _, candidate := range []string{
+				filepath.Join(root, filepath.FromSlash(ref)),
+				filepath.Join(agentsDir, filepath.FromSlash(ref)),
+			} {
+				info, err := os.Stat(candidate)
+				if err == nil && info.Mode().IsRegular() {
+					resolved = candidate
+					break
+				}
+			}
+			if resolved == "" {
+				continue
+			}
+			roleDir := filepath.Join(agentsDir, rolesDirectory, name)
+			rel, err := filepath.Rel(roleDir, resolved)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			compiled := filepath.ToSlash(filepath.Join(compiledPackets, name, rel))
+			encoded, err := json.Marshal(compiled)
+			if err != nil || string(encoded) == string(rawRef) {
+				continue
+			}
+			fields[key] = encoded
+			changed = true
+		}
+		if !changed {
+			rewritten[name] = raw
+			continue
+		}
+		body, err := json.Marshal(fields)
+		if err != nil {
+			rewritten[name] = raw
+			continue
+		}
+		rewritten[name] = body
+	}
+	return rewritten
+}
+
+// resolveSpecialAgents maps each special role to its ordinary agent. The
+// repository's published names are preferred, then the fleet's agent-<role>
+// prefix; transition-validator also accepts the legacy supervisor names.
+// route-planner is required; transition-validator and arbiter are optional.
+func resolveSpecialAgents(agents map[string]json.RawMessage) (map[string]agentRef, string, []error) {
+	specs := []struct {
+		role       string
+		candidates []string
+		required   bool
+	}{
+		{routePlannerAgent, []string{routePlannerAgent, "agent-" + routePlannerAgent}, true},
+		{"transition-validator", []string{"transition-validator", "agent-transition-validator", "supervisor", "agent-supervisor"}, false},
+		{"arbiter", []string{"arbiter", "agent-arbiter"}, false},
+	}
+	resolved := map[string]agentRef{}
+	planner := ""
+	var errs []error
+	for _, spec := range specs {
+		found := ""
+		for _, candidate := range spec.candidates {
+			if _, ok := agents[candidate]; ok {
+				found = candidate
+				break
+			}
+		}
+		if found == "" {
+			if spec.required {
+				errs = append(errs, fmt.Errorf("%q must be a repository-owned agent with a role directory", spec.role))
+			}
+			continue
+		}
+		resolved[spec.role] = agentRef{Agent: found}
+		if spec.role == routePlannerAgent {
+			planner = found
+		}
+	}
+	return resolved, planner, errs
 }
 
 func decodeObject(raw json.RawMessage, into *map[string]json.RawMessage) error {
@@ -499,6 +744,9 @@ func readRole(dir string) (map[string][]byte, error) {
 			return err
 		}
 		if entry.IsDir() {
+			if filepath.ToSlash(rel) == "tools" {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -538,7 +786,7 @@ func readRole(dir string) (map[string][]byte, error) {
 
 // validateMachine proves the machine's state agents belong to this repository
 // and that its terminals use the repository terminal vocabulary.
-func validateMachine(m *machine.Machine, agents map[string]json.RawMessage) []error {
+func validateMachine(m *machine.Machine, agents map[string]json.RawMessage, machinePath, routePlanner string) []error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
@@ -546,39 +794,39 @@ func validateMachine(m *machine.Machine, agents map[string]json.RawMessage) []er
 	for _, terminal := range m.TerminalStates {
 		terminals[terminal] = true
 		if terminal == "merged" {
-			fail("%s/%s: %q is a step, not a terminal; end every route at %q",
-				agentsDirectory, machineFile, terminal, closedTerminal)
+			fail("%s: %q is a step, not a terminal; end every route at %q",
+				machinePath, terminal, closedTerminal)
 			continue
 		}
 		if !terminalNames[terminal] {
-			fail("%s/%s: terminal %q is not allowed; the only terminal is %q",
-				agentsDirectory, machineFile, terminal, closedTerminal)
+			fail("%s: terminal %q is not allowed; the only terminal is %q",
+				machinePath, terminal, closedTerminal)
 		}
 	}
 	if len(m.TerminalStates) == 0 {
-		fail("%s/%s: machine declares no terminal", agentsDirectory, machineFile)
+		fail("%s: machine declares no terminal", machinePath)
 	}
 	if !terminals[closedTerminal] {
-		fail("%s/%s: machine must declare terminal %q", agentsDirectory, machineFile, closedTerminal)
+		fail("%s: machine must declare terminal %q", machinePath, closedTerminal)
 	}
 	if !m.IsHolding(dispositionState) {
-		fail("%s/%s: machine must declare %q as a holding state", agentsDirectory, machineFile, dispositionState)
+		fail("%s: machine must declare %q as a holding state", machinePath, dispositionState)
 	}
 	for name, state := range m.States {
 		for _, agent := range state.Agents {
-			if agent == routePlannerAgent {
-				fail("%s/%s: state %q admits %q; the route planner plans and never acts in a step",
-					agentsDirectory, machineFile, name, routePlannerAgent)
+			if agent == routePlanner {
+				fail("%s: state %q admits %q; the route planner plans and never acts in a step",
+					machinePath, name, routePlanner)
 				continue
 			}
 			if _, ok := agents[agent]; !ok {
-				fail("%s/%s: state %q admits agent %q, which %s does not define",
-					agentsDirectory, machineFile, name, agent, agentsFile)
+				fail("%s: state %q admits agent %q, which %s does not define",
+					machinePath, name, agent, agentsFile)
 			}
 		}
 	}
 	if m.OnExhausted != "" && !m.IsHolding(m.OnExhausted) {
-		fail("%s/%s: onExhausted %q must name a declared holding state", agentsDirectory, machineFile, m.OnExhausted)
+		fail("%s: onExhausted %q must name a declared holding state", machinePath, m.OnExhausted)
 	}
 	return errs
 }
@@ -589,10 +837,10 @@ func validate(src *source) []error {
 		return errs
 	}
 	if _, ok := src.machine.States[closedTerminal]; !ok {
-		errs = append(errs, fmt.Errorf("%s/%s: terminal %q is declared but has no state", agentsDirectory, machineFile, closedTerminal))
+		errs = append(errs, fmt.Errorf("%s: terminal %q is declared but has no state", src.machinePath, closedTerminal))
 	}
 	if _, ok := src.machine.States[dispositionState]; !ok {
-		errs = append(errs, fmt.Errorf("%s/%s: holding state %q is declared but has no state", agentsDirectory, machineFile, dispositionState))
+		errs = append(errs, fmt.Errorf("%s: holding state %q is declared but has no state", src.machinePath, dispositionState))
 	}
 	// The catalog enforces the role mission and the contract triple, and its
 	// digest view is the one the compiled configuration must match.
@@ -752,7 +1000,7 @@ func validateBoard(src *source) []error {
 	}
 	for edge, rule := range document.Edges {
 		if !machineEdges[edge] {
-			fail("%s: edge %q is not declared by %s/%s", where(boardMapFile), edge, agentsDirectory, machineFile)
+			fail("%s: edge %q is not declared by %s", where(boardMapFile), edge, src.machinePath)
 		}
 		if rule.Status != "" {
 			if _, ok := project.StatusOptions[rule.Status]; !ok {
@@ -870,14 +1118,12 @@ func buildCompiled(src *source, dir string) ([]byte, error) {
 		}
 	}
 	document := compiled{
-		Providers: src.providers,
-		Agents:    src.agents,
-		SpecialAgents: map[string]agentRef{
-			routePlannerAgent: {Agent: routePlannerAgent},
-		},
-		Instructions: instructions,
-		Capabilities: catalogRef{Catalog: compiledCatalog},
-		MCP:          src.mcp,
+		Providers:     src.providers,
+		Agents:        src.agents,
+		SpecialAgents: src.specialAgents,
+		Instructions:  instructions,
+		Capabilities:  catalogRef{Catalog: compiledCatalog},
+		MCP:           src.mcp,
 	}
 	agentsJSON, err := json.MarshalIndent(document, "", "  ")
 	if err != nil {
@@ -935,8 +1181,8 @@ func buildCompiled(src *source, dir string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compiled configuration refused: %w", err)
 	}
-	if got := configuration.RoutePlannerAgent(); got != routePlannerAgent {
-		return nil, fmt.Errorf("compiled configuration route-planner is %q, want %q", got, routePlannerAgent)
+	if got := configuration.RoutePlannerAgent(); got != src.routePlanner {
+		return nil, fmt.Errorf("compiled configuration route-planner is %q, want %q", got, src.routePlanner)
 	}
 	if _, err := machine.Load(filepath.Join(dir, compiledMachine)); err != nil {
 		return nil, fmt.Errorf("compiled machine refused: %w", err)
