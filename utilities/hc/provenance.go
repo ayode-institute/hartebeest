@@ -70,6 +70,12 @@ func provenanceFiles(treeRoot, pathRoot string) ([]provenanceFile, error) {
 		if entry.IsDir() {
 			return nil
 		}
+		// A symlink aliases bytes recorded under their real path (for example
+		// .agents/skills/* -> .agents/roles/*). It carries no source bytes of
+		// its own, and the provenance verifier only accepts regular files.
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
