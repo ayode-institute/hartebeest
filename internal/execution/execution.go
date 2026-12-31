@@ -836,6 +836,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 			}
 		}
+		mcpAllowlistPath := filepath.Join(instanceDir, "mcp.allowlist.json")
+		if err := writeMCPAllowlist(mcpAllowlistPath, step.Agent, configuration.MCPPermissionsFor(step.Agent)); err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+		}
 		// A step that declares locks runs under the route's lease. The first locked
 		// step of the segment acquires it; every later one reuses the same id, and a
 		// step that needs a key outside the held set expands the lease atomically
@@ -1248,6 +1252,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			TmpRoot:          options.TmpRoot,
 			ChildEnvironment: options.ChildEnvironment,
 			MCPWorktreePath:  mcpPath,
+			MCPAllowlistPath: mcpAllowlistPath,
 		}
 		if store.enabled() {
 			launch.StorageRoot = store.paths.Root

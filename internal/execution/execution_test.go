@@ -234,8 +234,33 @@ func TestRunDeliversTheBriefToTheNextStep(t *testing.T) {
 		t.Fatal("a later phase did not receive the request facts")
 	}
 	// The substrate is stated so no phase searches for a tool this run lacks.
-	if !strings.Contains(string(implemented), "no coordinator MCP server") {
+	if !strings.Contains(string(implemented), "no coordinator MCP server") ||
+		!strings.Contains(string(implemented), "Supplied MCP tools") ||
+		!strings.Contains(string(implemented), "curling the MCP endpoint") {
 		t.Fatal("the prompt does not state what the run supplies")
+	}
+	allowlist := mustRead(t, filepath.Join(outcome.RunDir, "steps", "implemented-1", "mcp.allowlist.json"))
+	var allowDocument struct {
+		Version int    `json:"version"`
+		Role    string `json:"role"`
+		Allow   []any  `json:"allow"`
+	}
+	if err := json.Unmarshal(allowlist, &allowDocument); err != nil || allowDocument.Version != 1 ||
+		allowDocument.Role != "implementer" || allowDocument.Allow == nil {
+		t.Fatalf("step allowlist = %s, err=%v", allowlist, err)
+	}
+	launchDocument, err := os.ReadFile(filepath.Join(outcome.RunDir, "steps", "implemented-1", "launch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Options map[string]any `json:"options"`
+	}
+	if err := json.Unmarshal(launchDocument, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := envelope.Options["mcp-allowlist"].(string); got != filepath.Join(outcome.RunDir, "steps", "implemented-1", "mcp.allowlist.json") {
+		t.Fatalf("launch mcp-allowlist = %v", envelope.Options["mcp-allowlist"])
 	}
 	delivered := mustRead(t, filepath.Join(outcome.RunDir, "steps", "closed-1", "prompt.txt"))
 	if !strings.Contains(string(delivered), "Implemented and checkpointed.") {

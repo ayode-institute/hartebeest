@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ayode-institute/hartebeest/internal/config"
 )
@@ -47,6 +48,47 @@ func writeWorktreeMCP(path string, declared []string, known map[string]config.MC
 		}
 		document.Servers = append(document.Servers, worktreeMCPServer{
 			Name: name, Path: spec.Path, Build: spec.Build, Args: spec.Args, Ready: spec.Ready,
+		})
+	}
+	body, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(body, '\n'), 0o600)
+}
+
+// mcpAllowlistDocument is the minimal per-step role allowlist Hartebeest hands
+// to Klipspringer. It carries only the selected role's allow permissions; the
+// gateway-safe projection remains free of Hartebeest-owned mcp nodes.
+type mcpAllowlistDocument struct {
+	Version int                      `json:"version"`
+	Role    string                   `json:"role"`
+	Allow   []mcpAllowlistPermission `json:"allow"`
+}
+
+type mcpAllowlistPermission struct {
+	Server       string   `json:"server"`
+	AllowedTools []string `json:"allowedTools"`
+}
+
+// writeMCPAllowlist writes the selected role's MCP allowlist into the step's
+// instance directory. An empty allow list is written explicitly, keeping the
+// document shape identical for roles with and without MCP permissions.
+func writeMCPAllowlist(path, role string, permissions []config.MCPPermission) error {
+	if strings.TrimSpace(role) == "" {
+		return fmt.Errorf("an MCP allowlist needs a selected role")
+	}
+	document := mcpAllowlistDocument{
+		Version: 1, Role: role,
+		Allow: make([]mcpAllowlistPermission, 0, len(permissions)),
+	}
+	for _, permission := range permissions {
+		document.Allow = append(document.Allow, mcpAllowlistPermission{
+			Server:       permission.Server,
+			AllowedTools: append([]string(nil), permission.AllowedTools...),
 		})
 	}
 	body, err := json.MarshalIndent(document, "", "  ")

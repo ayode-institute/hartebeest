@@ -415,6 +415,33 @@ func TestEncodeCarriesTheWorktreeMCPDeclaration(t *testing.T) {
 	}
 }
 
+func TestEncodeCarriesTheMCPAllowlistDocument(t *testing.T) {
+	directory := t.TempDir()
+	base := Options{
+		Binary: "klipspringer", ConfigPath: filepath.Join(directory, "projection.json"),
+		InstructionsPath: filepath.Join(directory, "manifest.json"),
+		StateRoot:        filepath.Join(directory, "state"), SassabyRoot: filepath.Join(directory, "mount"),
+		ProjectDirectory: directory, ReadyFile: filepath.Join(directory, "ready.json"),
+	}
+	allowlist := filepath.Join(directory, "mcp.allowlist.json")
+	base.MCPAllowlistPath = allowlist
+	encoded, err := Encode(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := envelope.Options["mcp-allowlist"].(string); got != allowlist {
+		t.Fatalf("mcp-allowlist = %v, want %q", got, allowlist)
+	}
+	base.MCPAllowlistPath = "mcp.allowlist.json"
+	if _, err := Encode(base); err == nil {
+		t.Fatal("a relative allowlist path was accepted")
+	}
+}
+
 func lifecycleLaunchDelta(t *testing.T) *lifecycle.Delta {
 	t.Helper()
 	t.Setenv("LIFECYCLE_LAUNCH_UNSET", "inherited-value")

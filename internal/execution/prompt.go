@@ -77,7 +77,7 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	// requires posting and this run supplies no coordinator. Saying what is
 	// absent is cheaper than letting the agent look for it.
 	builder.WriteString("## Substrate\n\n")
-	builder.WriteString("This run supplies no coordinator MCP server and no board access. A development-silo deploy through the op-console MCP is permitted when your task objective or packet grants it; production deployment, posting a review and changing board status belong to the orchestrator. If your role's procedure assumes a tool this run did not supply, record that in your evidence rather than searching for a tool this run did not supply.\n\n")
+	builder.WriteString("This run supplies no coordinator MCP server and no board access. A development-silo deploy through the op-console MCP is permitted when your task objective or packet grants it; production deployment, posting a review and changing board status belong to the orchestrator. Supplied MCP tools are listed in the runtime's **Supplied MCP tools** inventory; call them through the runtime tool interface. If your role's procedure requires an MCP tool that this run did not supply, record that in your evidence and stop rather than searching for a tool this run did not supply, curling the MCP endpoint, or reading server source to reconstruct its protocol.\n\n")
 	builder.WriteString("## How your result is routed\n\n")
 	if terminal {
 		builder.WriteString("This is the route's terminal state: nothing follows it, so this step leaves no handoff.\n\n")

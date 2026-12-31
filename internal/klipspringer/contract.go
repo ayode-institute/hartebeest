@@ -20,7 +20,7 @@ import (
 // byte-for-byte from the component that enforces it:
 //
 //	internal/cli/runconfig.schema.json
-//	sha256 593d2c4dd1eee00f9196b3c8baf784cb6cb2967dac0c21ab81f1b982a256b05a
+//	sha256 f7ad66d94aa549c13cbeae3561f2d2c6aed8d0792c68a2fe1f444c7344544be5
 //
 // It is vendored rather than imported because Klipspringer cannot be a Go
 // dependency of the component that launches it, and because generation must be
