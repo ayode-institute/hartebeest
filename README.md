@@ -42,7 +42,10 @@ and records either the accepted route or a refusal with its rule and step.
 `hartebeest run` then executes the accepted route one instance per visit — a
 re-entered state is a new visit with its own instance directory — and `status`
 reads the run's journal. Everything in
-[docs/design.md](docs/design.md) M0–M6 is implemented and tested.
+[docs/design.md](docs/design.md) M0–M7 is implemented and tested (M7 is route
+worktree preparation). Hartebeest itself exposes no MCP server or MCP tool
+surface; its `mcp` configuration describes servers Klipspringer launches for
+route steps, and its puku preflight probe is a client of puku's MCP endpoint.
 
 ## Contents
 
@@ -67,8 +70,10 @@ bin/hartebeest materialize --role <agent> --packet examples/roles/<agent> \
   --pool examples/roles --root <run>/root
 bin/hartebeest machine validate --machine examples/machine.json
 bin/hartebeest machine checks
+bin/hartebeest machine resolve --machine examples/machine.json --state <state> \
+  [--evidence NAME=PATH ...] [--evidence-dir DIR] [--explain]
 bin/hartebeest route validate --machine examples/machine.json --route <route.json> \
-  [--config examples/agents.json] [--prompt "<operator prompt>"]
+  [--config examples/agents.json] [--special-agent NAME] [--prompt "<operator prompt>"]
 bin/hartebeest plan --config examples/agents.json --machine examples/machine.json \
   --cwd /path/to/checkout --state-root ~/.local/state/hartebeest \
   --storage-root ~/eland \
@@ -108,9 +113,12 @@ boundary gate. The resume control is selected by `--ready-file`; the existing
 `hartebeest resume --run <run> --accept evidence` continues a stopped route.
 
 `status --run <run> --json` prints the run report as JSON (`runId`, `route`,
-`entries`, `state`, `lease`, `leaseError`). `status --ready-file PATH --json`
-prints a read-only report for one live planning or route-step instance: the
-route journal position (`state`, `agent`, `outcome`, `reason`) plus the
+`issueDir` when storage layout is enabled, `entries`, `state`, `lease`,
+`leaseError`). `status --ready-file PATH --json` prints a read-only report for
+one live planning or route-step instance: the route journal position (`state`,
+`agent`, `outcome`, `reason`; these journal fields are populated only for
+route-step instances whose journal has the step entry — a live planning instance
+has no journal and reports Klipspringer/ready-file status only) plus the
 Klipspringer status of its processes, pause gate, pause classification
 (`pauseState`: `none`, `pending`, `effective` or `unknown`, with
 `pausePendingOn` naming an active `modelRequest` and/or `tool`), the current
@@ -120,10 +128,21 @@ path (`controlAuditPath`), active tool calls and Blesbok agent liveness snapshot
 Eland collects through Hartebeest; it reaches Klipspringer only through
 Klipspringer's CLI.
 
+Exit codes: `0` success; `1` route refusal or ordinary error; `2` malformed
+invocation or usage error; `machine resolve` uses `3` when no edge is satisfied
+and `4` when more than one edge is ambiguous.
+
 `hartebeest help` lists the command surface. `bin/hc` (`utilities/hc`) is the
-repository's own instruction compiler: `make hc` builds it,
-`hc compile` derives the catalog, machine, projection and packets under
-`.build/hc/`, and `make hc-check` verifies the checked-in `.agents/` tree.
+repository's own instruction compiler; `make hc` builds it. Its commands are
+`hc validate`, `hc compile`, `hc create-projection` and `hc help` (flags
+`--root`, `--machine`, `--output`, `--force`). `hc compile` writes
+`agents.json`, `machine.json`, `catalog.json`, `projection.json`,
+`provenance.json`, `context/` (`repository.md`, `workflow.md`), optional
+`board/`, and `packets/` under `.build/hc/` (or `--output`), rewriting role
+entry/exit schema paths to the compiled packets; `make hc-check` verifies the
+checked-in `.agents/` tree. A repository may use
+`.agents/state-machines/<name>.json` (selected with `--machine NAME`) or the
+legacy `.agents/machine.json` when `state-machines/` is absent, never both.
 
 ## Planning
 
@@ -147,10 +166,15 @@ repository's own instruction compiler: `make hc` builds it,
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
 | `failure.json` | present only when planning itself failed before a route or refusal existed; preparation failure has kind `preparation` and its P rule |
 
-With `--storage-root` (absolute; the fleet uses `~/eland`), the frozen inputs
-`reply.raw`, `reply.json`, `planning.prompt` and the input copy of
-`route.accepted.json` are filed beneath `<run>/inputs/`. The accepted route (or
-refusal) is mirrored into
+With `--storage-root` (absolute; the fleet uses `~/eland`), every frozen input
+from the planner manifest is filed beneath `<run>/inputs/` — including
+`preparation.json`, `agents.authored.json`, `agents.projection.json`,
+`catalog.json`, `machine.json`, `prompt.txt`, optional `surface-manifest.json`
+and `report`, `planner.packet.json`, `planning.prompt`, `reply.raw`,
+`reply.json`, and the input copy of `route.accepted.json`. The run root also
+keeps the execution copy of `route.accepted.json`, `inputs.json`,
+`planning.json`, `launch.json`, `launch.log`, `ready.json`, and
+`refusal.json`/`failure.json`. The accepted route (or refusal) is mirrored into
 `<storage-root>/<leaf-project>/<issue>/plans/<run-id>/`. The run never creates a
 global configuration directory: the authored `.agents/` tree stays in the
 repository or worktree it came from, and only the exact bytes a run used are
@@ -188,8 +212,11 @@ default is `.agents/board/enqueue-transition.sh` under `--cwd`.
 The provider and locator are opaque to Hartebeest; a GitLab or Jira locator is
 just a different string. `--tracker-locator` names the non-GitHub locator; for
 GitHub it defaults to `--planning-issue`. `run` verifies the hook digest and
-uses the frozen announcement for every transition and stop. A route with no
-announcement runs no hook; there is no process-wide fallback.
+uses the frozen announcement for every transition, stop, and resume (outcome
+`resumed` is announced when a stopped route resumes; `AnnounceEnd` handles
+stopped/abandoned endings). A hook failure or digest mismatch is logged and
+recorded without undoing the transition. A route with no announcement runs no
+hook; there is no process-wide fallback.
 
 ## Execution
 
@@ -208,14 +235,20 @@ the run directory, and is recorded by SHA-256.
   `journal.jsonl.lock`, and a second `run`/`resume` on the same run is refused.
 - `resume` re-enters the same route and skips only the steps the journal records
   as completed; it never repeats a completed step.
-- A step stops at once when its instance declares itself `stalled` or `dead`, or
-  a supervisor reports it not alive; otherwise it stops after `--idle-timeout`
-  (default 20m) with no new completed turn, text, reasoning, tool call or
-  provider frame. `--max-duration` caps the whole step and defaults to the plan's
-  value, or none. A deliberate pause reported as liveness verdict `paused` holds
-  the wait indefinitely: paused time is excluded from both budgets, the
-  checkpoint nudge stays silent, and a supervisor reporting the process gone
-  still declares the instance `dead`.
+- A step stops at once when its instance declares itself `dead` or `stalled` (a
+  `stalled` verdict is overridden to `working` while an unclosed tool call is
+  open), or a supervisor reports it not alive; otherwise it stops after
+  `--idle-timeout` (default 20m) with no new completed turn, text, reasoning,
+  tool call or provider frame. A stale liveness record (older than 40s at the
+  default 10s liveness cadence) is treated as absent and falls back to the
+  snapshot/frame activity window unless the verdict is `dead` or the supervisor
+  reports the instance dead; a supervisor `alive:false` overrides a fresh
+  `working`/`paused` row (or a stale non-dead row) to `dead`. `--max-duration`
+  caps the whole step and defaults to the plan's value, or none. A deliberate
+  pause reported as liveness verdict `paused` holds the wait indefinitely:
+  paused time is excluded from both budgets, the checkpoint nudge stays silent,
+  and a supervisor reporting the process gone still declares the instance
+  `dead`.
 - The configuration, machine and projection are re-verified against the digests
   frozen at planning time; a changed input refuses the run.
 - Every completed or stopped route visit appends one `@state` row to the issue
@@ -283,9 +316,12 @@ A missing puku index is built and a stale index refreshed; preparation then
 requires an index at the worktree `HEAD` and records its path, commit and digest.
 Provider readiness or explicit unavailability and stack-graph tool state are
 recorded. For each planner-permitted MCP server, its declared path must remain
-inside the worktree. The puku probe starts the HTTP MCP on loopback and requires
-an `initialize` response with HTTP 200 and a JSON-RPC result within its bound.
-Preflight does not build MCP servers; Klipspringer builds them at step launch.
+inside the worktree. Preflight probes puku's HTTP MCP once for each server name
+in the planner's permitted MCP list (it launches `puku mcp` for each such name,
+not that server's own command) and requires HTTP 200 with a JSON-RPC
+`initialize` result within its bound; when no MCP server is permitted,
+preparation performs no puku probe. Preflight does not build or start declared
+MCP servers; Klipspringer builds them at step launch.
 
 With storage layout, the preparation root is
 `<issue-dir>/state/preflight/<worktree-digest-prefix>/` and the event log is
@@ -300,7 +336,12 @@ header and one blank line; an existing log must begin with the same bytes:
 
 ```
 
-Preparation appends one plain-text event per attempt. It neither moves nor
+Every preparation attempt writes an attempt record to `preparations.jsonl` and
+replaces `preparation.json`. An `events.log` row is appended only after the
+event log has been validated/seeded and the attempt record written (a `PREPARED`
+row on success); early preparation refusals write no event-log row. Successful
+run-start verification appends a `PREPARED / verification verified` row, and
+terminal de-init appends a `DEINIT` row. Preparation neither moves nor
 reformats an existing log, and it refuses a symlink, non-regular or inaccessible
 file, or a different header.
 
@@ -405,9 +446,14 @@ Each state may name `onExit`: `reply-validator` (the default), `none`, or
 `transition-validator` when the configuration declares that special agent. After
 a node answers, the hook may pass, or hand the same node one instruction and let
 it answer again. It may not alter evidence, choose an artifact, change routing or
-complete the step. One visit is re-asked at most twice; after that the refusal
-stands and the step stops. `onExit: "none"` still runs the deterministic
-reply-shape check.
+complete the step. The hook has a bounded instruction loop (`maxHookInstructions
+= 2`): a shape refusal is re-asked before its limit, while a
+`transition-validator` that issues two `instruct` decisions lets the last
+mechanically valid answer pass without another judge call. A judge invocation
+error records `hook-failed` and passes the answer through. `onExit: "none"` still
+runs the deterministic reply-shape check. The validator does not reject unknown
+`onExit` strings; only `"transition-validator"` is special-cased when that
+special agent is configured, and anything else uses the reply validator.
 
 ### Convergence and handoff
 
@@ -445,15 +491,23 @@ supervisor-level logs; a Hartebeest run creates only the subtree below it:
 <storage-root>/
 └── <leaf-project>/<issue>/
     ├── logs/<run-id>/              # raw journal, payloads, telemetry, console
-    │   ├── inputs/                 # the exact configuration and route snapshots
+    │   ├── inputs/                 # every frozen planner input, report, preparation record
     │   ├── steps/<step-id>/        # one raw instance directory per visit
-    │   └── telemetry/              # tool telemetry for the run
+    │   ├── hooks/<visit>.json      # announcement hook records
+    │   ├── telemetry/              # tool telemetry for the run
+    │   ├── issue.json              # explicit issue address (version 2)
+    │   ├── registry-leaf.json      # the registry leaf the run serves
+    │   └── steers.jsonl            # sidecar steers until folded into the journal
     ├── plans/<run-id>/             # accepted route, planning record, reply
     ├── evidence/<run-id>/          # verdict and per-step evidence copies
-    └── state/                      # lease.json, workflow.json, archivist.md
-                                    # plus the shared liveness.json and
-                                    # supervision.json written by the producers
+    └── state/                      # lease.json, lease-choices.json, workflow.json,
+                                    # decision.json, archivist.md, plus shared
+                                    # liveness.json and supervision.json
 ```
+
+Step instance directories also hold `arbiter/<safe-correlation-id>/`
+(`prompt.txt`, `launch.json`, `decision.json`) for questions routed to the
+arbiter. `<run>/hooks/<visit>.json` records announcement attempts.
 
 `<leaf-project>` is the registry address's project (dots become hyphens, for
 example `codermerlin-academy-backend`), and `<issue>` is the decimal issue
@@ -515,7 +569,10 @@ there with its outcome.
 | `pending` | present when `lease-pending`: requested `keys`, `blockers` (resource, lease id, holder identity, expiry, fence), `candidates` (each complete option key set with its own blockers), `tickets` and top-level `ticketId`/`position`/`waitersAhead`/`ticketExpiresAt` for the queued Kudu ticket, `attempt`, `since`, `deadline` and `overdue` (true once the deadline has passed while the wait continues) |
 
 The writer records `none` from the first step onward, so a reader can
-distinguish "no lease held" from a missing record ("not recorded"). A route
+distinguish "no lease held" from a missing record ("not recorded"). Lease TTL
+defaults to 15 minutes; `--lease-retry-interval` defaults to 10s and
+`--lease-pending-timeout` defaults to 30m (a negative value disables the
+overdue marker). A route
 tries a direct Kudu `Acquire`; on a held-resource denial or a queue-required
 refusal (an overlapping waiter from another route is ahead), it enqueues a Kudu
 FIFO ticket and polls `Claim` with bounded backoff. It records `lease-pending`
@@ -540,9 +597,18 @@ binds a different option by default; the executor tries each eligible complete
 option key set atomically rather than flattening options, persists the chosen
 binding in the journal, the lease record and `state/lease-choices.json` before a
 step starts, and exposes the active open binding to the step as the JSON
-environment variable `KUDU_LEASE_CHOICES` (`choice set -> {option, leases}`).
-Bindings survive loop re-entry, resume and replay and are never re-rolled. The
-existing fixed `leases` span shape remains valid and unchanged.
+environment variable `KUDU_LEASE_CHOICES` (`choice set -> {option, leases}`);
+when multiple distinct-consuming spans of the same choice set are simultaneously
+open and bound to different options, the JSON also carries an `"all"` array of
+those bindings. Bindings survive loop re-entry, resume and replay and are never
+re-rolled. The existing fixed `leases` span shape remains valid and unchanged.
+The node-lease schema is `nodeLeases` entries with `id`, `fromNode`,
+`throughNode`, `atNode`, `leases`, `choice`, `option`, `reuse`, and
+`exitWhen.outsideStates`; `leaseChoices` maps a choice name to options, each
+with its own complete lease keys. Lease allow entries support an exact key or a
+trailing-`*` prefix. Legacy per-step `locks` are checked only for non-empty
+unique keys; the per-agent `leases` allow-list is applied to `nodeLeases` spans,
+not to legacy `step.Locks`.
 
 A lease span is a **region of the walk**, not a pair of one-shot flags. A
 `fromNode`..`throughNode` span opens on entry to `fromNode`, stays open while the
@@ -593,6 +659,11 @@ terminal.
 ```json
 {
   "v": 2,
+  "ts": "2026-12-21T10:00:00Z",
+  "issue": "owner/project#42",
+  "run": "<run-id>",
+  "step": "disposition-1",
+  "instance": "step-1",
   "state": "disposition",
   "stateKind": "holding",
   "workloadCGroup": "default",
@@ -610,7 +681,12 @@ terminal.
 
 | Field | Meaning |
 |---|---|
-| `state` | the declared machine state the route is in |
+| `v` | record version (2) |
+| `ts` | snapshot writing instant (RFC3339Nano) |
+| `issue` | optional canonical issue address |
+| `run` | required run id (the decoder refuses a record without it) |
+| `step`, `instance` | optional current step and Klipspringer instance |
+| `state` | the declared machine state the route is in (required) |
 | `stateKind` | `work`, `holding` or `terminal` |
 | `workloadCGroup` | the state's declared cgroup resource profile key, when declared |
 | `concurrencyLimitGroup` | the state's declared concurrency limit group key, when declared |
@@ -623,9 +699,10 @@ not states. They are suspension reasons: `question`, `decision`, `failure`,
 `lease` and `dependency`. A route suspended at a work state is `suspended`; a
 route in a declared holding state is both `holding` and, when halted, `suspended`.
 
-The only terminal state is the machine's declared terminal (this repository uses
-`closed`). A route becomes terminal only when `delivered` is true or a
-non-delivery `outcome` is backed by an authorised `human:`/`policy:` decision.
+There can be more than one declared terminal state (`terminalStates` is a list;
+this repository uses `closed`). A route becomes terminal only when `delivered`
+is true or a non-delivery `outcome` is backed by an authorised
+`human:`/`policy:` decision.
 The terminal state's agent persists `route.closed` with `outcome` and
 `delivered`; the writer refuses a completion that has neither delivery nor
 authority. There is no `completed`, `abandoned` or `needs-human` workflow state.
@@ -656,8 +733,9 @@ opens a per-run question callback socket and passes its path and a bearer token
 into each step's Klipspringer environment. A question is routed to one one-shot
 arbiter Klipspringer instance, launched for that question with its own packet,
 state root and log, and given a read-only view of the step's run and evidence
-trees. The arbiter answers with an evidence path, or escalates; it has no owner
-authority, no question tool and no write access. The whole arbiter leg has a
+trees. The arbiter answers with an evidence path, escalates, or returns `stop`
+with a required reason; it has no owner authority, no question tool and no write
+access. The whole arbiter leg has a
 five-minute budget. A timeout, launch failure, malformed answer or explicit
 escalation returns a refusal to the step, which then writes the escalation and
 stops. With no arbiter configured Hartebeest opens no callback socket and the
@@ -693,13 +771,26 @@ A machine may also declare client-owned step `budgets`: each budget names a
 `targetStep` (a declared state), a positive `limit`, and optional `description`
 and `waivable` fields. `targetStep` is counted from completed visits recorded by
 that state's accepted exit evidence; a requirement with `check: "budget:<id>"`
-refuses entry once the completed visits reach `limit`. For example:
+refuses entry once the completed visits reach `limit`. `waivable` is accepted in
+the schema but currently has no routing effect. For example:
 
 ```json
 "budgets": {
   "planning-visits": {"targetStep": "planning", "limit": 4, "description": "planning visits"}
 }
 ```
+
+`maxVisits` bounds a loop by completed visits plus work-caused stops (not
+infrastructure stops, which do not spend the retry budget); `advance` routes to
+`onExhausted` only when entering a state whose completed-visit count has reached
+the bound. A pre-visit exhausted-state branch suspends via an infrastructure stop
+instead of routing to `onExhausted`. `onExhausted`, when present, must name a
+holding state.
+
+A state may declare an `evidence` shape for its exit items: allowed `type`
+values are `boolean`, `string`, `number`, `integer`, `object`, and `array`; each
+shape names an evidence item in `exit`, declares non-empty fields where
+applicable, and is enforced at execution time.
 
 The limit and target belong to the client's machine; the router contains no
 step-specific budget constants. Legacy probe names `plan-revision-budget` and
@@ -720,6 +811,18 @@ binding, admitted agents, prompt fidelity, size and state bounds, MCP servers
 N-way lease choices (R14). For R8, the planner harness fills `prompt` from the exact operator prompt
 bytes before validation; an externally supplied route validated with `--prompt`
 is still refused when its prompt does not match.
+
+The route document is version 2 and carries `prompt`, `machine` (`id`,
+`version`, `sha256`), `entry`, `steps`, `edges` in `<from>-><to>` form, a
+non-empty `rationale`, and optional `terminal`, `context`, `announcement`,
+`nodeLeases`, and `leaseChoices`. Each step requires `agent` and `objective`
+and accepts `mcp`, `locks`, `spec`, `workloadCGroup`, and
+`concurrencyLimitGroup`. An R12 `spec` must declare `kind:
+"api-check-selection"`, non-empty unique `suites` and `scenarios`
+(`<suite>#<scenario>`), corpus membership, `derivedFrom.routes`/`stacks`,
+optional `escalation{to:"corpus",reason}`, an exact canonical `digest`, no
+narrowing of the surface manifest proposal, and an `mcp` list containing
+`"api-check"`.
 
 `examples/` is illustrative and self-contained: three example roles, their
 packets, the catalog derived from them, and a configuration that references all
@@ -755,8 +858,14 @@ installer against a disposable prefix and an isolated `PATH`.
 A Hartebeest configuration is a Klipspringer `agents.json` document with four
 Hartebeest-owned nodes beside `providers` and `agents` — `special-agents`,
 `instructions`, `capabilities` and an optional `mcp` — plus optional per-agent
-`mcp`, `leases`, `entrySchema` and `exitSchema` fields. The launch projection
-removes all of them, leaving `providers` and each agent's `selection`/`choices`.
+`description`, `mcp`, `leases`, `entrySchema` and `exitSchema` fields. The launch
+projection removes all of them, leaving `providers` and each agent's
+`selection`/`choices`. The accepted `special-agents` keys are `route-planner`
+(required), `transition-validator`, `arbiter`, and the legacy `supervisor` alias
+(mapped to `transition-validator`). `entrySchema` and `exitSchema` name bounded
+JSON Schema draft files (supported constraints are enforced; unsupported
+keywords are refused) checked when a step starts and before its evidence is
+finalized, with a steer-based correction loop for invalid evidence.
 
 ```json
 {
@@ -815,18 +924,21 @@ field as an array of objects, each with exactly `server` and `allowedTools`:
 ]
 ```
 
-`server` must name a server defined in `mcp.servers`, and an agent may not list
-the same server twice. `allowedTools` is either exactly `["*"]`, permitting
-every tool on that server, or a non-empty list of unique exact non-empty tool
-names; mixing `"*"` with named tools is refused. The legacy string-entry form
-`["puku"]` is refused rather than converted, so a configuration must use the
-object form. The permitted server set used by route validation is derived from
-these entries, a route step names a subset of its agent's permitted set, and a
-step that names none gets none. Hartebeest writes `mcp.worktree.json` in the
-visit's instance directory and passes it to Klipspringer as `--mcp-worktree`;
-Klipspringer builds each server from the worktree's committed HEAD, starts it on
-loopback and stops it with the step. R10 refuses an unknown or unpermitted
-server name.
+`server` must name a server defined in `mcp.servers` (names match
+`^[a-z0-9][a-z0-9-]*$`), and an agent may not list the same server twice.
+`allowedTools` is either exactly `["*"]`, permitting every tool on that server,
+or a non-empty list of unique exact non-empty tool names; mixing `"*"` with
+named tools is refused. The legacy string-entry form `["puku"]` is refused
+rather than converted, so a configuration must use the object form. The
+permitted server set used by route validation is derived from these entries, a
+route step names a subset of its agent's permitted set, and a step that names
+none gets none. `allowedTools` is validated and stored in the configuration but
+is not currently written into `mcp.worktree.json`; tool-level filtering beyond
+server-name permission is not forwarded by Hartebeest. Hartebeest writes
+`mcp.worktree.json` in the visit's instance directory (name, path, build, args,
+readiness) and passes it to Klipspringer as `--mcp-worktree`; Klipspringer
+builds each server from the worktree's committed HEAD, starts it on loopback and
+stops it with the step. R10 refuses an unknown or unpermitted server name.
 
 Before planner launch, preparation checks containment for every MCP server the
 planner may use and probes puku's HTTP MCP; it does not build the declared MCP
@@ -835,9 +947,8 @@ servers. This repository declares `puku` and permits it for `planner`,
 launch, `./prepare-worktree.sh` builds or refreshes the worktree's puku index and
 reports provider readiness; `./prepare-worktree.sh --check` verifies it without
 building. The `utilities/puku-mcp` wrapper execs the installed puku selected by
-`PATH` or
-`PUKU_BIN`, pinned to the worktree root, and Klipspringer appends the loopback
-`--listen` argument. This repository has no stack-graph provider, so preparation
+`PUKU_BIN` first, else `puku` on `PATH`, pinned to the worktree root, and
+Klipspringer appends the loopback `--listen` argument. This repository has no stack-graph provider, so preparation
 reports it unavailable and puku provider status reports an empty provider set.
 
 ### Role contract
@@ -877,6 +988,7 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | the catalog was built from different contract documents than the packet carries | refused, naming the document and the remedy |
 | a role declares no mission line, or more than one | refused at `catalog build` |
 | an MCP server path is absolute or its build command is empty | refused |
+| an MCP server name does not match `^[a-z0-9][a-z0-9-]*$`, or has an unknown key | refused |
 | an agent permits an MCP server the configuration does not define, or repeats the same server | refused |
 | a per-agent `mcp` entry uses the legacy string form, lacks `server` or `allowedTools`, or carries an unknown key | refused |
 | `allowedTools` is empty, repeats a tool, contains an empty tool name, mixes `"*"` with named tools, or is not the exact `["*"]` wildcard | refused |
@@ -900,8 +1012,9 @@ to the configuration file.
 
 | File | Purpose |
 |---|---|
-| `.agents/agents.json` | the client's provider, model, agent and MCP declaration this project shares with Blesbok |
-| `.agents/machine.json` | states, edges, guards, convergence and visit policy |
+| `.agents/agents.json` | the client's provider, model, agent and MCP declaration compiled by `hc` into the Hartebeest configuration (source and compiled projections are distinct files) |
+| `.agents/state-machines/<name>.json` | states, edges, guards, convergence and visit policy; selected with `hc --machine NAME` (legacy `.agents/machine.json` when `state-machines/` is absent, never both) |
+| `.agents/board/` | optional board automation inputs including `transition-map.json` and transition hooks |
 | `.agents/roles/<role>/` | one role tree: `role.md`, `preconditions.md`, `postconditions.md`, `invariants.md`, and optional `environment.sh`, `init.sh`, `de-init.sh` |
 | `environment.sh`, `init.sh`, `de-init.sh` at the worktree root | optional top-level route/worktree preparation scripts; not role-packet hooks |
 | `agents/hartebeest.route-noentry.json` | route configuration materialized by the harness/Eland; preflight verifies tracked-clean state or provenance only |
@@ -911,7 +1024,7 @@ to the configuration file.
 | `<issue-dir>/events.log` | append-only issue events with the fixed three-line header; the legacy layout uses `<state-root>/events.log` |
 | `<issue-dir>/state/preflight/<worktree-prefix>/` | preparation lock, puku home, latest record and append-only attempt log; legacy layout uses `<state-root>/preflight/<prefix>/` |
 | `<run>/preflight.deinit.json` | terminal-only top-level de-init marker and digest-only outcome |
-| `.build/hc/` | derived by `hc compile`: catalog, machine, projection and one packet per role; untracked |
+| `.build/hc/` | derived by `hc compile`: `agents.json`, `machine.json`, `catalog.json`, `projection.json`, `provenance.json`, `context/`, optional `board/`, and one packet per role; untracked |
 | `~/.config/hartebeest/runtime.json` | the operator's local runtime policy (`tmpRoot`, `binaries`, `childEnvironment`); optional and never committed |
 | `~/.config/hartebeest/config.json` | the operator's local Hartebeest values; optional. `registryDirectory` may reference Eland's: `{"registryDirectory": "${~/.config/eland/registry.json:registryDirectory}"}` |
 | `<run>/route.accepted.json`, `<run>/planning.json` | the accepted route and the planning receipt, per run |
@@ -937,10 +1050,13 @@ the step, and the programs that launch hands to it:
               "opencode": "/usr/local/bin/opencode"}}
 ```
 
-A binary path must be absolute and executable. An explicit `--klipspringer`,
-`--blesbok` or `--opencode` flag wins over the policy; a resume with neither
-`--blesbok` nor `--opencode` keeps the selection its plan recorded, because the
-plan was validated against that
+A binary path must be absolute and executable. `runtime.json` and the local
+`config.json` require `version: 1`; `childEnvironment` entries are objects
+`{"name","mode","value"}` with `mode` one of `replace`, `prepend`, `append`,
+`unset`, or `pass` and names matching `^[A-Z][A-Z0-9_]*$`. An explicit
+`--klipspringer`, `--blesbok` or `--opencode` flag wins over the policy; a
+resume with neither `--blesbok` nor `--opencode` keeps the selection its plan
+recorded, because the plan was validated against that
 runtime. With no policy entry, Hartebeest's built-in name applies.
 
 A `${path:key}` reference is resolved when the local file loads. Only files
@@ -956,8 +1072,8 @@ tested against the design in [docs/design.md](docs/design.md). No compatibility
 promise is published yet; a breaking change may land in a minor release, and its
 commit message says so. The importable package is
 [`materialize`](https://pkg.go.dev/github.com/ayode-institute/hartebeest/materialize);
-everything else outside `cmd/` and `utilities/hc` is under `internal/` and
-private.
+everything else outside `cmd/` and the executable utilities (`utilities/hc`,
+`utilities/puku-mcp`) is under `internal/` and private.
 
 Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
 is supported and how to report a vulnerability privately; [CONTRIBUTING.md](CONTRIBUTING.md)
