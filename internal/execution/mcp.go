@@ -74,6 +74,30 @@ type mcpAllowlistPermission struct {
 	AllowedTools []string `json:"allowedTools"`
 }
 
+// validateMCPAllowlistCoverage refuses a step whose declared MCP servers are
+// absent from the selected role's frozen allowlist or have no allowed tools.
+// Hartebeest must never launch a step whose declaration the allowlist it passes
+// to Klipspringer cannot honor.
+func validateMCPAllowlistCoverage(declared []string, permissions []config.MCPPermission) error {
+	granted := make(map[string][]string, len(permissions))
+	for _, permission := range permissions {
+		if permission.Server == "" {
+			continue
+		}
+		granted[permission.Server] = permission.AllowedTools
+	}
+	for _, server := range declared {
+		if strings.TrimSpace(server) == "" {
+			return fmt.Errorf("state declares an empty MCP server name")
+		}
+		tools, ok := granted[server]
+		if !ok || len(tools) == 0 {
+			return fmt.Errorf("state declares MCP server %q, which the selected role's allowlist grants no tools for", server)
+		}
+	}
+	return nil
+}
+
 // writeMCPAllowlist writes the selected role's MCP allowlist into the step's
 // instance directory. An empty allow list is written explicitly, keeping the
 // document shape identical for roles with and without MCP permissions.

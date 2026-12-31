@@ -938,10 +938,13 @@ directory (name, path, build, args, readiness) and passes it to Klipspringer as
 `mcp.allowlist.json` from the frozen authored configuration for the selected
 agent (`{"version":1,"role":"<agent>","allow":[{"server","allowedTools"}]}`),
 passes its absolute path as `--mcp-allowlist`, and leaves the Blesbok-safe
-projection free of `mcp`. Klipspringer intersects that allowlist with the
-servers the step actually starts, grants the matching OpenCode tools, and lists
-the supplied tools in the agent's runtime context; see the Klipspringer README
-for the permission contract. Klipspringer builds each server from the worktree's
+projection free of `mcp`. Before a step launches, Hartebeest refuses the step if
+any server it declares is absent from or has no allowed tools in that per-step
+allowlist, so an MCP declaration cannot silently degrade into a deny-all tool
+set. Klipspringer intersects that allowlist with the servers the step actually
+starts, grants the matching OpenCode tools, and lists the supplied tools in the
+agent's runtime context; see the Klipspringer README for the permission
+contract. Klipspringer builds each server from the worktree's
 committed HEAD, starts it on loopback and stops it with the step. R10 refuses
 an unknown or unpermitted server name.
 

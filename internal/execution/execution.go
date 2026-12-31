@@ -829,6 +829,10 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// The step names the MCP servers it requires; the declaration is written
 		// beside the prompt so the launch carries a complete, inspectable record
 		// of what will be started from the worktree.
+		allowPermissions := configuration.MCPPermissionsFor(step.Agent)
+		if err := validateMCPAllowlistCoverage(step.MCP, allowPermissions); err != nil {
+			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
+		}
 		mcpPath := ""
 		if len(step.MCP) > 0 {
 			mcpPath = filepath.Join(instanceDir, "mcp.worktree.json")
@@ -837,7 +841,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			}
 		}
 		mcpAllowlistPath := filepath.Join(instanceDir, "mcp.allowlist.json")
-		if err := writeMCPAllowlist(mcpAllowlistPath, step.Agent, configuration.MCPPermissionsFor(step.Agent)); err != nil {
+		if err := writeMCPAllowlist(mcpAllowlistPath, step.Agent, allowPermissions); err != nil {
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, infrastructure(err))
 		}
 		// A step that declares locks runs under the route's lease. The first locked

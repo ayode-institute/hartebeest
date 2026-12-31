@@ -107,3 +107,24 @@ func TestWriteMCPAllowlistCarriesTheSelectedRolePermissions(t *testing.T) {
 		t.Fatal("empty role was accepted")
 	}
 }
+
+func TestValidateMCPAllowlistCoverageRefusesUndeclaredTools(t *testing.T) {
+	permissions := []config.MCPPermission{
+		{Server: "ops-console", AllowedTools: []string{"build_stacks"}},
+	}
+	if err := validateMCPAllowlistCoverage(nil, permissions); err != nil {
+		t.Fatalf("no declared servers: %v", err)
+	}
+	if err := validateMCPAllowlistCoverage([]string{"ops-console"}, permissions); err != nil {
+		t.Fatalf("covered declaration: %v", err)
+	}
+	if err := validateMCPAllowlistCoverage([]string{"ops-console", "puku"}, permissions); err == nil ||
+		!strings.Contains(err.Error(), "puku") {
+		t.Fatalf("missing puku allowance = %v, want refusal naming the server", err)
+	}
+	empty := []config.MCPPermission{{Server: "ops-console"}}
+	if err := validateMCPAllowlistCoverage([]string{"ops-console"}, empty); err == nil ||
+		!strings.Contains(err.Error(), "ops-console") {
+		t.Fatalf("empty tools allowance = %v, want refusal naming the server", err)
+	}
+}
