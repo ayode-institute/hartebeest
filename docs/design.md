@@ -124,7 +124,10 @@ entries are refused rather than converted. The permitted server set used by R10
 route validation is derived from the `server` fields of these entries, so
 existing route validation continues to require only server names. The launch
 projection drops `mcp` at both levels because Blesbok's policy document declares
-neither node.
+neither node. Each step launch instead writes a minimal per-step
+`mcp.allowlist.json` containing only the selected role's allow permissions and
+passes it to Klipspringer as `--mcp-allowlist`, so the runtime can grant the
+allowed tools without exposing the configuration's MCP nodes to the projection.
 
 ## 4. Instruction references — settled: reference, never inline
 

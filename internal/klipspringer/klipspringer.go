@@ -96,6 +96,11 @@ type Options struct {
 	// the configuration. Klipspringer builds each at the worktree's head and
 	// starts it for the session. Empty starts none.
 	MCPWorktreePath string
+	// MCPAllowlistPath is the selected role's per-step MCP allowlist document.
+	// It is derived from the frozen authored configuration (never from the
+	// gateway-safe projection) so Klipspringer grants only the tools the role
+	// may call on the servers this step declares.
+	MCPAllowlistPath string
 }
 
 // Envelope is the closed versioned document `klipspringer run --run-config`
@@ -200,6 +205,12 @@ func Encode(options Options) ([]byte, error) {
 			return nil, fmt.Errorf("%w: mcp-worktree must be an absolute path", ErrLaunch)
 		}
 		values["mcp-worktree"] = options.MCPWorktreePath
+	}
+	if options.MCPAllowlistPath != "" {
+		if !filepath.IsAbs(options.MCPAllowlistPath) {
+			return nil, fmt.Errorf("%w: mcp-allowlist must be an absolute path", ErrLaunch)
+		}
+		values["mcp-allowlist"] = options.MCPAllowlistPath
 	}
 	if options.TmpRoot != "" {
 		if !filepath.IsAbs(options.TmpRoot) {

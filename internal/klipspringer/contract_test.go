@@ -41,6 +41,7 @@ func TestEveryEmittableOptionIsDeclared(t *testing.T) {
 		PromptFile:       absolute("prompt.txt"),
 		Report:           absolute("report.json"),
 		MCPWorktreePath:  absolute("mcp.json"),
+		MCPAllowlistPath: absolute("mcp.allowlist.json"),
 		TmpRoot:          absolute("tmp"),
 		RegistryLeaf:     absolute("leaf"),
 		IssueRef:         "owner/repo#1",
@@ -109,7 +110,7 @@ func mustDocument(t *testing.T, raw []byte) any {
 // The vendored file is the publisher's bytes, not a local edit. If it is
 // replaced, the digest recorded in contract.go must move with it.
 func TestVendoredContractIsThePublishedDigest(t *testing.T) {
-	const published = "593d2c4dd1eee00f9196b3c8baf784cb6cb2967dac0c21ab81f1b982a256b05a"
+	const published = "f7ad66d94aa549c13cbeae3561f2d2c6aed8d0792c68a2fe1f444c7344544be5"
 	if got := sha256Hex(runConfigSchema); got != published {
 		t.Fatalf("vendored contract digest = %s, want %s; update the digest in contract.go with the file", got, published)
 	}

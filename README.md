@@ -932,13 +932,18 @@ named tools is refused. The legacy string-entry form `["puku"]` is refused
 rather than converted, so a configuration must use the object form. The
 permitted server set used by route validation is derived from these entries, a
 route step names a subset of its agent's permitted set, and a step that names
-none gets none. `allowedTools` is validated and stored in the configuration but
-is not currently written into `mcp.worktree.json`; tool-level filtering beyond
-server-name permission is not forwarded by Hartebeest. Hartebeest writes
-`mcp.worktree.json` in the visit's instance directory (name, path, build, args,
-readiness) and passes it to Klipspringer as `--mcp-worktree`; Klipspringer
-builds each server from the worktree's committed HEAD, starts it on loopback and
-stops it with the step. R10 refuses an unknown or unpermitted server name.
+none gets none. Hartebeest writes `mcp.worktree.json` in the visit's instance
+directory (name, path, build, args, readiness) and passes it to Klipspringer as
+`--mcp-worktree`. At each step launch it also derives a per-step
+`mcp.allowlist.json` from the frozen authored configuration for the selected
+agent (`{"version":1,"role":"<agent>","allow":[{"server","allowedTools"}]}`),
+passes its absolute path as `--mcp-allowlist`, and leaves the Blesbok-safe
+projection free of `mcp`. Klipspringer intersects that allowlist with the
+servers the step actually starts, grants the matching OpenCode tools, and lists
+the supplied tools in the agent's runtime context; see the Klipspringer README
+for the permission contract. Klipspringer builds each server from the worktree's
+committed HEAD, starts it on loopback and stops it with the step. R10 refuses
+an unknown or unpermitted server name.
 
 Before planner launch, preparation checks containment for every MCP server the
 planner may use and probes puku's HTTP MCP; it does not build the declared MCP

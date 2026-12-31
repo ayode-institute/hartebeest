@@ -8,30 +8,38 @@
       "additionalProperties": false,
       "properties": {
         "agent-observer": {
+          "default": false,
           "type": "boolean"
         },
         "attribution-entry-point": {
+          "default": "",
           "type": "string"
         },
         "attribution-issue": {
+          "default": 0,
           "type": "integer"
         },
         "attribution-run-id": {
+          "default": "",
           "type": "string"
         },
         "attribution-work-path": {
+          "default": "",
           "type": "string"
         },
         "blesbok": {
+          "default": "blesbok",
           "type": "string"
         },
         "capture-root": {
+          "default": [],
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "child-environment": {
+          "default": [],
           "items": {
             "type": "string"
           },
@@ -41,33 +49,29 @@
           "type": "string"
         },
         "cwd": {
+          "default": "$CWD",
           "type": "string"
         },
         "duration": {
+          "default": 0,
           "type": "number"
-        },
-        "entry-schema": {
-          "type": "string"
-        },
-        "exit-artifacts": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "exit-schema": {
-          "type": "string"
         },
         "instructions": {
           "type": "string"
         },
         "issue-ref": {
+          "default": "",
           "type": "string"
         },
         "live-links": {
+          "default": false,
           "type": "boolean"
         },
         "log-dir": {
+          "default": "",
+          "type": "string"
+        },
+        "mcp-allowlist": {
           "type": "string"
         },
         "mcp-config": {
@@ -77,24 +81,29 @@
           "type": "string"
         },
         "offline-test": {
+          "default": false,
           "type": "boolean"
         },
         "opencode": {
+          "default": "opencode",
           "type": "string"
         },
         "parent-pid": {
+          "default": 0,
           "type": "integer"
         },
         "permissions": {
           "type": "string"
         },
         "projectDirectory": {
+          "default": "",
           "type": "string"
         },
         "prompt-file": {
           "type": "string"
         },
         "provider-id": {
+          "default": "blesbok",
           "enum": [
             "blesbok",
             "modelrouter"
@@ -105,6 +114,7 @@
           "type": "string"
         },
         "redact-env": {
+          "default": "",
           "type": "string"
         },
         "registry-leaf": {
@@ -114,24 +124,29 @@
           "type": "string"
         },
         "review-id": {
+          "default": "",
           "type": "string"
         },
         "review-segment-id": {
+          "default": "",
           "type": "string"
         },
         "sassaby-root": {
           "type": "string"
         },
         "state-dir": {
+          "default": "",
           "type": "string"
         },
         "state-root": {
           "type": "string"
         },
         "step": {
+          "default": "",
           "type": "string"
         },
         "storage-root": {
+          "default": "",
           "type": "string"
         },
         "tmpdir": {
