@@ -100,15 +100,17 @@ type TerminalCompletion struct {
 // It is version 2 only: a terminal route carries the declared terminal state
 // name and its completion, never a hardcoded "completed" or "abandoned" state.
 type WorkflowRecord struct {
-	V         int    `json:"v"`
-	TS        string `json:"ts"`
-	Issue     string `json:"issue,omitempty"`
-	Run       string `json:"run"`
-	Step      string `json:"step,omitempty"`
-	Instance  string `json:"instance,omitempty"`
-	State     string `json:"state"`
-	StateKind string `json:"stateKind"`
-	Status    string `json:"status"`
+	V                     int    `json:"v"`
+	TS                    string `json:"ts"`
+	Issue                 string `json:"issue,omitempty"`
+	Run                   string `json:"run"`
+	Step                  string `json:"step,omitempty"`
+	Instance              string `json:"instance,omitempty"`
+	State                 string `json:"state"`
+	StateKind             string `json:"stateKind"`
+	WorkloadCGroup        string `json:"workloadCGroup,omitempty"`
+	ConcurrencyLimitGroup string `json:"concurrencyLimitGroup,omitempty"`
+	Status                string `json:"status"`
 	// Suspension is present only when Status is suspended.
 	Suspension *Suspension `json:"suspension,omitempty"`
 	// Terminal is present only when Status is terminal.
@@ -293,6 +295,15 @@ func DecodeWorkflowRecord(raw []byte) (WorkflowRecord, error) {
 // recordWorkflow writes the workflow snapshot. A write failure is a warning:
 // the journal remains authoritative, and a missing snapshot is honestly absent.
 func recordWorkflow(planning planningRecord, step, instance string, record WorkflowRecord, now func() time.Time) {
+	if record.WorkloadCGroup == "" || record.ConcurrencyLimitGroup == "" {
+		workload, group := stateWorkloadOf(planning, record.State)
+		if record.WorkloadCGroup == "" {
+			record.WorkloadCGroup = workload
+		}
+		if record.ConcurrencyLimitGroup == "" {
+			record.ConcurrencyLimitGroup = group
+		}
+	}
 	if err := writeWorkflowRecord(planning, step, instance, record, now); err != nil {
 		warnState("workflow record: %v", err)
 	}
@@ -492,6 +503,17 @@ func suspensionSummary(suspension Suspension) string {
 		return suspension.Finding
 	}
 	return suspension.Reason
+}
+
+// stateWorkloadOf reads the machine's declared workload cgroup profile and
+// concurrency limit group for one state. A missing or unreadable machine
+// leaves both empty; the snapshot still records the state.
+func stateWorkloadOf(planning planningRecord, state string) (string, string) {
+	m, err := machine.Load(planning.MachinePath)
+	if err != nil {
+		return "", ""
+	}
+	return m.WorkloadCGroup(state), m.ConcurrencyLimitGroup(state)
 }
 
 // stateKindOf reads the machine's declared kind for one state. A missing or

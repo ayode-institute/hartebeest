@@ -512,12 +512,16 @@ func Plan(ctx context.Context, options Options) (*Outcome, error) {
 	}
 	if options.Announcement != nil {
 		// The planner does not author the announcement: it is the repository's
-		// tracker binding, frozen beside the route. Re-record the route with the
-		// side effect it will run, then re-validate the exact bytes.
+		// tracker binding, frozen beside the route.
 		parsed.Announcement = options.Announcement
+	}
+	// Machine-declared workload keys are not authored by the planner; freeze
+	// them into the accepted route so Eland can read the entry state's controls
+	// before a workflow snapshot exists.
+	if options.Announcement != nil || machineDocument.HasWorkloadDeclarations() {
 		encoded, marshalErr := json.Marshal(parsed)
 		if marshalErr != nil {
-			return nil, fmt.Errorf("%w: route with announcement: %v", ErrPlanner, marshalErr)
+			return nil, fmt.Errorf("%w: route with machine workload fields: %v", ErrPlanner, marshalErr)
 		}
 		object = encoded
 		parsed, err = route.Parse(object, machineDocument, routeOptions)
