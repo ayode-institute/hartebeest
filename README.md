@@ -143,7 +143,7 @@ repository's own instruction compiler: `make hc` builds it,
 | `launch.log` | the Klipspringer launch log |
 | `planning.json` | the planning receipt: run id, issue reference, registry leaf, frozen announcement and the bounded preparation summary naming the frozen record and its digest |
 | `ready.json`, `reply.raw`, `reply.json` | the attested session identity and the planner's raw and extracted answer, preserved as they arrived |
-| `route.accepted.json` | the accepted route object with `prompt` filled by the harness from the exact bytes frozen in `prompt.txt`, plus the frozen per-issue announcement when the repository enables board automation |
+| `route.accepted.json` | the accepted route object with `prompt` filled by the harness from the exact bytes frozen in `prompt.txt`, the frozen per-issue announcement when the repository enables board automation, and each step's machine-declared `workloadCGroup` and `concurrencyLimitGroup` controls |
 | `refusal.json` | the refusal kind, rule, offending step, bound reply digest and reason |
 | `failure.json` | present only when planning itself failed before a route or refusal existed; preparation failure has kind `preparation` and its P rule |
 
@@ -595,6 +595,8 @@ terminal.
   "v": 2,
   "state": "disposition",
   "stateKind": "holding",
+  "workloadCGroup": "default",
+  "concurrencyLimitGroup": "standard",
   "status": "suspended",
   "suspension": {
     "reason": "decision",
@@ -610,6 +612,8 @@ terminal.
 |---|---|
 | `state` | the declared machine state the route is in |
 | `stateKind` | `work`, `holding` or `terminal` |
+| `workloadCGroup` | the state's declared cgroup resource profile key, when declared |
+| `concurrencyLimitGroup` | the state's declared concurrency limit group key, when declared |
 | `status` | `running`, `suspended` or `terminal` |
 | `suspension` | present only while suspended: `reason`, `since`, `question`, `finding`, `decisionRef`, and optional `lease`/`dependency` attributes |
 | `terminal` | present only when terminal: `outcome`, `delivered`, and `authorizedBy`/`reason`/`decidedAt` for authorised non-delivery |
@@ -677,6 +681,13 @@ refused (decoration). `onExhausted` must name a holding state: a bound that is
 hit has not achieved the goal, so it escalates rather than closing. `maxVisits`
 bounds a loop, so a fix cycle is expressible without permitting an unbounded
 route.
+
+A state may declare `workloadCGroup` and `concurrencyLimitGroup` as explicit
+resource-control keys. Both values are opaque identifiers matching
+`^[a-z][a-z0-9_-]{0,63}$`; they carry no ordering or prefix meaning. Hartebeest
+copies them into every accepted route step and writes the current state's values
+into `workflow.json`, where Eland looks them up in `workloadCGroups` and
+`concurrency.limitGroups` without inspecting state names.
 
 A machine may also declare client-owned step `budgets`: each budget names a
 `targetStep` (a declared state), a positive `limit`, and optional `description`

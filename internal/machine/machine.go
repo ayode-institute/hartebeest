@@ -48,6 +48,11 @@ const maxBytes = 1 << 20
 // idPattern keeps state and machine identifiers usable as map keys and in prose.
 var idPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
+// workloadPattern names a declared workload cgroup profile or concurrency
+// limit group. These are opaque keys shared with the server-limits
+// configuration; no ordering or prefix meaning is attached to them.
+var workloadPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
 // State is one node: who may act in it, where it leads, and what a step must show.
 type State struct {
 	Agents []string `json:"agents"`
@@ -71,6 +76,14 @@ type State struct {
 	// declared property of the machine, not a client-name convention: the
 	// evidence item, the findings member and the identity members are named here.
 	Convergence *Convergence `json:"convergence,omitempty"`
+	// WorkloadCGroup names the cgroup resource profile configured for this
+	// state's launches. The value is an opaque profile key looked up in the
+	// server-limits configuration; no state-name convention is consulted.
+	WorkloadCGroup string `json:"workloadCGroup,omitempty"`
+	// ConcurrencyLimitGroup names the concurrency-cap group this state's active
+	// launches count against. The value is an opaque group key looked up in the
+	// server-limits configuration.
+	ConcurrencyLimitGroup string `json:"concurrencyLimitGroup,omitempty"`
 }
 
 // Convergence is one state's repeated-finding guard. Findings names the member
@@ -365,6 +378,12 @@ func validateState(name string, state State, states map[string]State, terminal m
 
 		return refuse("state %q must match %s", name, idPattern)
 	}
+	if state.WorkloadCGroup != "" && !workloadPattern.MatchString(state.WorkloadCGroup) {
+		return refuse("state %q workloadCGroup %q must match %s", name, state.WorkloadCGroup, workloadPattern)
+	}
+	if state.ConcurrencyLimitGroup != "" && !workloadPattern.MatchString(state.ConcurrencyLimitGroup) {
+		return refuse("state %q concurrencyLimitGroup %q must match %s", name, state.ConcurrencyLimitGroup, workloadPattern)
+	}
 	if len(state.Agents) == 0 {
 		return refuse("state %q admits no agent", name)
 	}
@@ -596,6 +615,28 @@ func (m *Machine) StateKind(name string) (string, error) {
 	default:
 		return StateKindWork, nil
 	}
+}
+
+// WorkloadCGroup returns one state's declared cgroup profile key, or empty.
+func (m *Machine) WorkloadCGroup(name string) string {
+	return m.States[name].WorkloadCGroup
+}
+
+// ConcurrencyLimitGroup returns one state's declared concurrency limit group
+// key, or empty.
+func (m *Machine) ConcurrencyLimitGroup(name string) string {
+	return m.States[name].ConcurrencyLimitGroup
+}
+
+// HasWorkloadDeclarations reports whether any state declares a workload cgroup
+// profile or concurrency limit group.
+func (m *Machine) HasWorkloadDeclarations() bool {
+	for _, state := range m.States {
+		if state.WorkloadCGroup != "" || state.ConcurrencyLimitGroup != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Edge returns the declared edge from one state to another, if the machine has one.

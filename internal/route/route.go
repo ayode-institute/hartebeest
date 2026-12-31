@@ -67,6 +67,30 @@ type Step struct {
 	// The selector derives the proposal; the planner may widen it; R12 freezes
 	// the result and the execution proves the same digest ran.
 	Spec *StepSpec `json:"spec,omitempty"`
+	// WorkloadCGroup and ConcurrencyLimitGroup are copied from the machine
+	// state by Hartebeest. They are resource-control keys, not planner choices.
+	WorkloadCGroup        string `json:"workloadCGroup,omitempty"`
+	ConcurrencyLimitGroup string `json:"concurrencyLimitGroup,omitempty"`
+}
+
+// ApplyMachineWorkload copies each step's declared workload cgroup profile and
+// concurrency limit group from the machine state. It reports whether a field
+// changed.
+func (r *Route) ApplyMachineWorkload(m *machine.Machine) bool {
+	changed := false
+	for name, step := range r.Steps {
+		state := m.States[name]
+		if step.WorkloadCGroup != state.WorkloadCGroup {
+			step.WorkloadCGroup = state.WorkloadCGroup
+			changed = true
+		}
+		if step.ConcurrencyLimitGroup != state.ConcurrencyLimitGroup {
+			step.ConcurrencyLimitGroup = state.ConcurrencyLimitGroup
+			changed = true
+		}
+		r.Steps[name] = step
+	}
+	return changed
 }
 
 // Route is one planned walk from the machine's start state to a terminal state.
@@ -171,6 +195,9 @@ func Parse(data []byte, m *machine.Machine, options Options) (*Route, error) {
 	if err := r.validate(m, options); err != nil {
 		return nil, err
 	}
+	// The machine is the authority for resource-control keys; a planner reply
+	// cannot invent or change them.
+	r.ApplyMachineWorkload(m)
 	return &r, nil
 }
 
