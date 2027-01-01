@@ -358,6 +358,11 @@ func replay(m *machine.Machine, accepted *route.Route, entries []Entry) (*walk, 
 		case "preflight.verify", "preflight.refresh", "preflight.deinit":
 			// Route-wide preparation evidence moves no walk state and spends no visit.
 			continue
+		case "preparation.refreshed":
+			// A preparation record reconciled to a previously journaled,
+			// machine-declared worktree HEAD transition. It moves no walk state
+			// and spends no visit.
+			continue
 		case "hook-failed":
 			// A state-transition hook that could not answer passes the transition — the
 			// answer already met the state's own checks — but the failure is recorded so
@@ -492,6 +497,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if storedErr != nil {
 			return nil, fmt.Errorf("%w: stored decision: %v", ErrExecution, storedErr)
 		}
+		if stored != nil && stored.Route != "" && stored.Route != planning.RunID {
+			return nil, fmt.Errorf("%w: stored decision belongs to route %q, not %q", ErrExecution, stored.Route, planning.RunID)
+		}
 		options.Decision = stored
 	}
 	if strings.TrimSpace(options.DecisionPath) != "" {
@@ -502,6 +510,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if decision == nil {
 			return nil, fmt.Errorf("%w: decision file %s is missing", ErrExecution, options.DecisionPath)
 		}
+		if decision.Route != "" && decision.Route != planning.RunID {
+			return nil, fmt.Errorf("%w: decision belongs to route %q, not %q", ErrExecution, decision.Route, planning.RunID)
+		}
 		if decision.Route == "" {
 			decision.Route = planning.RunID
 		}
@@ -511,9 +522,11 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if decision.DecidedAt == "" {
 			decision.DecidedAt = time.Now().UTC().Format(time.RFC3339)
 		}
-		if suspended, suspendedErr := readWorkflowRecord(planning); suspendedErr != nil {
+		suspended, suspendedErr := readWorkflowRecord(planning)
+		if suspendedErr != nil {
 			return nil, fmt.Errorf("%w: suspension: %v", ErrExecution, suspendedErr)
-		} else if suspended != nil && suspended.Status == StatusSuspended && suspended.Suspension != nil {
+		}
+		if suspended != nil && suspended.Status == StatusSuspended && suspended.Suspension != nil {
 			correlation := readEscalationCorrelation(suspended.Suspension.DecisionRef)
 			if correlation != "" {
 				if decision.CorrelationID == "" {
@@ -522,6 +535,9 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				if decision.CorrelationID != correlation {
 					return nil, fmt.Errorf("%w: decision correlationId %q does not match the suspension %q", ErrExecution, decision.CorrelationID, correlation)
 				}
+			}
+			if decision.State == "" {
+				decision.State = suspended.State
 			}
 		}
 		if err := writeDecisionRecord(planning, *decision); err != nil {
@@ -557,6 +573,19 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		return nil, fmt.Errorf("%w: %v", ErrExecution, err)
 	}
 	defer journal.Close()
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	// A declared state may legitimately advance the worktree HEAD (for example
+	// an implementing state commits its candidate). When the journal already
+	// records that transition, refresh the frozen preparation to the evidenced
+	// head before preflight verification; any unproven head change still meets
+	// the ordinary P3 refusal inside Verify.
+	if _, refreshErr := reconcilePreparationHead(ctx, runDir, &planning, configuration, machineDocument, options, journal, now); refreshErr != nil {
+		_ = journal.Append(Entry{RunID: planning.RunID, Outcome: "preflight.verify", Reason: refreshErr.Error(), Preflight: &PreflightRecord{Action: "verify", Status: -1, Reason: refreshErr.Error()}})
+		return nil, fmt.Errorf("%w: %v", ErrExecution, refreshErr)
+	}
 	var frozenPreflight []byte
 	preflightReady := false
 	if planning.Preflight != nil {
@@ -629,10 +658,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 	// is complete before anything reads it.
 	if _, adoptErr := adoptSteers(journal, journal.Path(), runDir); adoptErr != nil {
 		return nil, fmt.Errorf("%w: adopting steers written beside the journal: %v", ErrExecution, adoptErr)
-	}
-	now := options.Now
-	if now == nil {
-		now = time.Now
 	}
 	if options.Decision != nil {
 		if entryErr := journal.Append(Entry{
@@ -780,7 +805,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		priorArtifacts, priorDirectory := previousArtifacts(runDir, current, position.attempts[current]+1)
 		resume := resumeSection(current, priorArtifacts, priorDirectory)
 		if options.Decision != nil {
-			resume += decisionSection(options.Decision)
+			resume += decisionSection(options.Decision, current)
 		}
 		if err := os.WriteFile(filepath.Join(instanceDir, "prompt.txt"),
 			stepPrompt(id, current, step, state, machineDocument, router.Env{Cwd: planning.Cwd, Machine: machineDocument, History: position.history}, instanceDir, data.Facts, background, position.upstream, position.handoff, position.convergence, resume), 0600); err != nil {
@@ -1186,6 +1211,14 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			}
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, cause)
 		}
+		headBefore := ""
+		if planning.Preflight != nil {
+			head, headErr := preflight.Head(ctx, planning.Cwd)
+			if headErr != nil {
+				return halt(infrastructure(headErr))
+			}
+			headBefore = head
+		}
 
 		if !specialAgent(configuration, step.Agent) {
 			scripts, discoverErr := lifecycle.Discover(packet.Dir(), packet)
@@ -1547,12 +1580,24 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if machineDocument.IsTerminal(current) {
 			journalDecision = terminalSummary(completion)
 		}
+		var worktreeHead *WorktreeHeadRecord
+		if headBefore != "" {
+			headAfter, headErr := preflight.Head(ctx, planning.Cwd)
+			if headErr != nil {
+				return halt(infrastructure(headErr))
+			}
+			worktreeHead, err = observedWorktreeHeadTransition(current, state, headBefore, headAfter)
+			if err != nil {
+				return halt(err)
+			}
+		}
 		if err := journal.Append(Entry{
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			FromState: where.FromState, ToState: current, Outcome: "completed",
 			Visit: position.attempts[current] + 1, Evidence: records, Handoff: handoff,
 			Decision:       journalDecision,
 			PlanCheck:      visitPlanCheck,
+			WorktreeHead:   worktreeHead,
 			InstanceRunDir: instanceDir, At: now().UTC().Format(time.RFC3339Nano),
 		}); err != nil {
 			return outcome, fmt.Errorf("%w: %v", ErrExecution, err)

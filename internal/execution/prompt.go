@@ -132,9 +132,13 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 }
 
 // decisionSection states the authorised decision the operator supplied. The
-// agent records it; it cannot invent authority beyond it.
-func decisionSection(decision *DecisionRecord) string {
+// agent records it; it cannot invent authority beyond it. A decision scoped to
+// one state is not rendered into another state's prompt.
+func decisionSection(decision *DecisionRecord, state string) string {
 	if decision == nil {
+		return ""
+	}
+	if decision.State != "" && decision.State != state {
 		return ""
 	}
 	var builder strings.Builder

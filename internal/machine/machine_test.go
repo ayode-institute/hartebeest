@@ -135,6 +135,24 @@ func TestDigestIsOfTheAcceptedBytes(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsADeclaredHeadAdvancingState(t *testing.T) {
+	m, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if m.States["build"].MayAdvanceHead {
+		t.Fatal("fixture declared build mayAdvanceHead unexpectedly")
+	}
+	document := strings.Replace(valid, `"build":    {"agents": ["implementer"],`, `"build":    {"agents": ["implementer"], "mayAdvanceHead": true,`, 1)
+	m, err = Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("Parse with mayAdvanceHead: %v", err)
+	}
+	if !m.States["build"].MayAdvanceHead {
+		t.Fatal("mayAdvanceHead was not retained")
+	}
+}
+
 // A state may declare a convergence guard, but only over evidence it produces
 // and a route the machine declares. The policy is a machine fact, not a name
 // convention the router applies to every evidence artifact.

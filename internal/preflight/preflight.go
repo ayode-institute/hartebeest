@@ -473,6 +473,17 @@ func commandEnvironment(options Options, delta *lifecycle.Delta, home string) []
 	return mergeEnvironment(base, options.Env...)
 }
 
+// Head reads the worktree's current HEAD commit. Execution uses it to observe
+// step-level head transitions and to reconcile a preparation record against a
+// journaled, declared transition rather than trusting the checkout blindly.
+func Head(ctx context.Context, worktree string) (string, error) {
+	root, err := resolveWorktree(worktree)
+	if err != nil {
+		return "", refuse("P3", "resolve worktree: %v", err)
+	}
+	return gitHead(ctx, root, Options{Timeouts: DefaultTimeouts})
+}
+
 func gitHead(ctx context.Context, root string, options Options) (string, error) {
 	result := runCaptured(ctx, []string{"git", "rev-parse", "HEAD"}, root, os.Environ(), options.Timeouts.Environment, options.Timeouts.Grace)
 	if result.Record.Status != 0 || result.Err != nil {

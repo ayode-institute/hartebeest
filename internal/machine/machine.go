@@ -84,6 +84,12 @@ type State struct {
 	// launches count against. The value is an opaque group key looked up in the
 	// server-limits configuration.
 	ConcurrencyLimitGroup string `json:"concurrencyLimitGroup,omitempty"`
+	// MayAdvanceHead declares that a completed visit of this state may change
+	// the worktree HEAD. The runtime observes HEAD around every visit when
+	// preflight is active, refuses an undeclared change, and records the exact
+	// before/after commits in the journal so a resume can refresh preparation
+	// to that evidenced head without treating it as drift.
+	MayAdvanceHead bool `json:"mayAdvanceHead,omitempty"`
 }
 
 // Convergence is one state's repeated-finding guard. Findings names the member

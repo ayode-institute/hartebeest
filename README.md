@@ -501,8 +501,8 @@ supervisor-level logs; a Hartebeest run creates only the subtree below it:
     ├── plans/<run-id>/             # accepted route, planning record, reply
     ├── evidence/<run-id>/          # verdict and per-step evidence copies
     └── state/                      # lease.json, lease-choices.json, workflow.json,
-                                    # decision.json, archivist.md, plus shared
-                                    # liveness.json and supervision.json
+                                    # decisions/<run-id>.json, archivist.md, plus
+                                    # shared liveness.json and supervision.json
 ```
 
 Step instance directories also hold `arbiter/<safe-correlation-id>/`
@@ -742,8 +742,11 @@ stops. With no arbiter configured Hartebeest opens no callback socket and the
 question tool escalates directly to the owner.
 
 `--decision-file` supplies the authorised decision record. It is validated,
-copied to `<state>/decision.json`, and logged in the journal before the route
-resumes. When the suspension names an escalation correlation, the decision must
+copied to `<issue-dir>/state/decisions/<run-id>.json`, and logged in the journal
+before the route resumes. Storing it per run prevents a decision from a
+superseded route being inherited; an `answer` or `revise` recorded while a state
+was suspended also carries that state and is rendered only into that state's
+prompt. When the suspension names an escalation correlation, the decision must
 carry the same `correlationId`; a mismatch is refused. A question answer, a
 revision, a repair, or a non-delivery disposition all travel through that record;
 the terminal agent records the outcome and the writer checks it against the
@@ -759,6 +762,17 @@ refused (decoration). `onExhausted` must name a holding state: a bound that is
 hit has not achieved the goal, so it escalates rather than closing. `maxVisits`
 bounds a loop, so a fix cycle is expressible without permitting an unbounded
 route.
+
+A state may declare `mayAdvanceHead: true` when completing it may legitimately
+change the worktree HEAD (for example an implementing state that commits a
+candidate). When preflight is active, Hartebeest observes HEAD before and after
+the visit. A change in a state without the declaration stops the route; a
+declared change is journaled as exact `worktreeHead.before` / `after` commits.
+On resume, a frozen preparation whose head differs from the current worktree is
+refreshed to the current head only when the journal proves a chain of declared
+completed-state transitions from the frozen head to it, and the
+`preparation.refreshed` row records the transition. An external or unproven HEAD
+change still fails preflight `P3`.
 
 A state may declare `workloadCGroup` and `concurrencyLimitGroup` as explicit
 resource-control keys. Both values are opaque identifiers matching
@@ -1002,7 +1016,7 @@ catalogue of anyone's roles. The `examples/` roles — `router`, `implementer`,
 | `allowedTools` is empty, repeats a tool, contains an empty tool name, mixes `"*"` with named tools, or is not the exact `["*"]` wildcard | refused |
 | **P1:** a top-level preparation script is not a regular contained file, is a symlink or unreadable, fails `bash -n`, or init/de-init is not executable | preparation refused before planner launch |
 | **P2:** top-level `environment.sh` exits, execs or fails before after-capture, times out or is canceled, or its run-time exported-name set differs from the frozen set | preparation or execution refused, naming the changed names where applicable |
-| **P3:** the route config is not a regular contained file, the worktree is not Git, an untracked config lacks verified provenance, a tracked config differs from `HEAD`, or an output/source provenance digest mismatches | preparation refused; Hartebeest does not repair or materialize the config |
+| **P3:** the route config is not a regular contained file, the worktree is not Git, an untracked config lacks verified provenance, a tracked config differs from `HEAD`, or an output/source provenance digest mismatches | preparation refused; Hartebeest does not repair or materialize the config. At run start, a current worktree HEAD differing from the frozen preparation is accepted only when the journal records a chain of completed state transitions that the machine declared `mayAdvanceHead`; that path refreshes preparation and journals `preparation.refreshed`. Unproven drift remains refused. |
 | **P4:** puku is absent, index preparation fails or times out, or the index is absent or still names another commit after one refresh | preparation refused |
 | **P5:** declared stack-graph tooling builds no executable | preparation refused; provider unavailability alone is recorded rather than refused |
 | **P6:** the preparation lock cannot be created or acquired within its bound | preparation refused |
