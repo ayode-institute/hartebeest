@@ -113,6 +113,13 @@ var checkpointInterval = 10 * time.Second
 // progress record, and inventing one for a directory it could not read would be
 // worse than the silence it replaces.
 func watchArtifacts(ctx context.Context, journal *Journal, entry Entry) func() {
+	return watchArtifactsWithProgress(ctx, journal, entry, nil)
+}
+
+// watchArtifactsWithProgress additionally reports each changed artifact set to
+// the semantic progress tracker. The callback runs only when the digest set
+// actually changed (a rewrite of the same bytes is not progress).
+func watchArtifactsWithProgress(ctx context.Context, journal *Journal, entry Entry, onChange func([]Artifact)) func() {
 	// The baseline is taken before the goroutine starts, so a change written by
 	// the caller immediately after this call is a change, not a baseline.
 	_, previous, err := observeArtifacts(entry.InstanceRunDir)
@@ -145,6 +152,9 @@ func watchArtifacts(ctx context.Context, journal *Journal, entry Entry) func() {
 				record.At = time.Now().UTC().Format(time.RFC3339Nano)
 				if err := journal.Append(record); err != nil {
 					continue
+				}
+				if onChange != nil {
+					onChange(artifacts)
 				}
 				previous = digest
 			}

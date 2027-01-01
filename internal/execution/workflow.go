@@ -32,12 +32,14 @@ const (
 // Suspension reasons. They describe why execution is halted in the current
 // state; they are not machine states.
 const (
-	ReasonQuestion   = "question"
-	ReasonDecision   = "decision"
-	ReasonFailure    = "failure"
-	ReasonLease      = "lease"
-	ReasonDependency = "dependency"
-	ReasonCompletion = "completion"
+	ReasonQuestion    = "question"
+	ReasonDecision    = "decision"
+	ReasonFailure     = "failure"
+	ReasonLease       = "lease"
+	ReasonDependency  = "dependency"
+	ReasonCompletion  = "completion"
+	ReasonIdleTimeout = "idle-timeout"
+	ReasonMaxDuration = "max-duration"
 )
 
 // Completion outcomes. Only delivered means the goal was achieved; every other

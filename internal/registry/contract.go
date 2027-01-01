@@ -44,7 +44,9 @@ var HeaderFields = []string{
 // LivenessFields is the set @liveness must carry for the harness to judge a step.
 // `sinceStart` is a nested object whose components are its own contract below.
 var LivenessFields = append(append([]string{}, HeaderFields...),
-	"state", "progressSeq", "lastProgressAt", "idleMs", "verdict", "sinceStart")
+	"state", "progressSeq", "lastProgressAt", "lastProgressKind", "lastProgressDetail",
+	"lastActivityAt", "streamSeq", "openTool", "openToolStartedAt", "idleMs",
+	"semanticIdleMs", "verdict", "sinceStart")
 
 // SinceStartFields are the counters a refusal cites, because they are the five
 // components of the progress rule: a step that is producing reasons, content or tool
