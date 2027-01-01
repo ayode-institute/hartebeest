@@ -348,6 +348,13 @@ Rules:
 - `maxVisits` bounds loops, so a fix or revision cycle is expressible without
   permitting an unbounded route. It counts **completions** of a state, so
   `maxVisits: 6` allows the initial pass and five revisits.
+- `mayAdvanceHead: true` on a work state permits a completed visit to move the
+  worktree HEAD. Execution observes HEAD around each visit, refuses a change in
+  a state without the declaration, and journals the exact before/after commits
+  on the completed row. A resume refreshes frozen preparation to a new HEAD only
+  when the journal records a chain of declared transitions from the frozen head
+  to the current head; the refresh is journaled as `preparation.refreshed`.
+  Unproven worktree drift remains a preflight `P3` refusal.
 - **`budgets` declares client-owned step limits.** Each budget names a
   `targetStep` (a declared state), a positive `limit`, and optional
   `description` and `waivable` fields. Completed visits to `targetStep` are
@@ -510,7 +517,7 @@ terminal run, absent script and marker-backed second-visit skip.
 | --- | --- | --- |
 | P1 | A top-level script is not a regular file, is a symlink, escapes the worktree, is unreadable or fails `bash -n`; or init/de-init lacks an executable bit. | `TestScriptValidationRefusals` |
 | P2 | `environment.sh` exits, execs or fails before after-capture; times out or is canceled; or the run-time exported-name set differs from the frozen set. | `TestEnvironmentFailureStopsPreparation`, `TestChangedTopLevelScriptRefusesTheRun` |
-| P3 | The route config is not a regular contained file; the worktree is not a Git worktree; an untracked config has no verified provenance; a tracked config differs from `HEAD`; or any listed provenance output/current-source digest mismatches. | `TestConfigRefusals`, `TestUntrackedConfigWithoutProvenanceRefuses`, `TestMatchingConfigIsAccepted`, `TestNonAgentsProvenanceOutputMismatchRefusesP3` |
+| P3 | The route config is not a regular contained file; the worktree is not a Git worktree; an untracked config has no verified provenance; a tracked config differs from `HEAD`; or any listed provenance output/current-source digest mismatches. A worktree HEAD differing from frozen preparation is accepted only through the journaled declared `mayAdvanceHead` transition path; unproven drift refuses. | `TestConfigRefusals`, `TestUntrackedConfigWithoutProvenanceRefuses`, `TestMatchingConfigIsAccepted`, `TestNonAgentsProvenanceOutputMismatchRefusesP3`, `TestReconcilePreparationHeadRefreshesOnlyForJournaledTransition` |
 | P4 | Puku is absent, index preparation fails or times out, or the index is absent or still at another commit after preparation. | `TestMissingPuku`, `TestStaleIndexRefreshesOnce`, `TestStillStaleIndexRefuses` |
 | P5 | Declared stack-graph tooling builds no executable. | `TestStackGraphBuildRefusal` |
 | P6 | The preparation lock cannot be created or acquired within its bound. | `TestLockTimeoutRefuses` |

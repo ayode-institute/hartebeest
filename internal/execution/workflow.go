@@ -126,14 +126,18 @@ type DecisionRecord struct {
 	Route         string `json:"route,omitempty"`
 	Issue         string `json:"issue,omitempty"`
 	Decision      string `json:"decision"` // answer | revise | disposition | repair
-	Question      string `json:"question,omitempty"`
-	Answer        string `json:"answer,omitempty"`
-	Outcome       string `json:"outcome,omitempty"`
-	AuthorizedBy  string `json:"authorizedBy,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	DecidedAt     string `json:"decidedAt,omitempty"`
-	SupersededBy  string `json:"supersededBy,omitempty"`
-	IssueStatus   string `json:"issueStatus,omitempty"`
+	// State bounds an answer/revise decision to the state that suspended to ask
+	// the question. A stored answer must not be injected into a later state's
+	// prompt after the route has advanced.
+	State        string `json:"state,omitempty"`
+	Question     string `json:"question,omitempty"`
+	Answer       string `json:"answer,omitempty"`
+	Outcome      string `json:"outcome,omitempty"`
+	AuthorizedBy string `json:"authorizedBy,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	DecidedAt    string `json:"decidedAt,omitempty"`
+	SupersededBy string `json:"supersededBy,omitempty"`
+	IssueStatus  string `json:"issueStatus,omitempty"`
 }
 
 // ValidateDecision refuses a decision record that cannot authorise a resume or
@@ -388,13 +392,15 @@ func readWorkflowRecord(planning planningRecord) (*WorkflowRecord, error) {
 	return &record, nil
 }
 
-// decisionRecordPath is the route's authorised decision record.
+// decisionRecordPath is the route run's authorised decision record. It lives
+// under the run id rather than at one issue-wide path so an answer recorded for
+// a superseded route can never be inherited by its replacement.
 func decisionRecordPath(planning planningRecord) string {
 	workflow := workflowRecordPath(planning)
-	if workflow == "" {
+	if workflow == "" || strings.TrimSpace(planning.RunID) == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(workflow), "decision.json")
+	return filepath.Join(filepath.Dir(workflow), "decisions", planning.RunID+".json")
 }
 
 func readDecisionRecord(path string) (*DecisionRecord, error) {

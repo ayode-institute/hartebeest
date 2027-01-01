@@ -71,6 +71,15 @@ type ConvergenceRecord struct {
 }
 
 // Entry is one journal record: a completed step, or the stop that ended a run.
+// WorktreeHeadRecord is the exact before/after commit of one accepted worktree
+// HEAD transition. It appears on a completed step row when the state declares
+// mayAdvanceHead, and on the preparation.refreshed row that reconciles the
+// frozen preparation to that evidenced head.
+type WorktreeHeadRecord struct {
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
 type Entry struct {
 	Version   int    `json:"version"`
 	RunID     string `json:"runId"`
@@ -111,14 +120,19 @@ type Entry struct {
 	LeaseChoices []LeaseChoiceBinding `json:"leaseChoices,omitempty"`
 	// Steer is set only on outcome "steer": one out-of-band instruction delivered
 	// to a live instance, with the inbox item that carried it.
-	Steer          *SteerRecord     `json:"steer,omitempty"`
-	Lifecycle      *LifecycleRecord `json:"lifecycle,omitempty"`
-	Preflight      *PreflightRecord `json:"preflight,omitempty"`
-	Handoff        *Handoff         `json:"handoff,omitempty"`
-	InstanceRunDir string           `json:"instanceRunDir,omitempty"`
-	At             string           `json:"at"`
-	Previous       string           `json:"previous,omitempty"`
-	Digest         string           `json:"digest"`
+	Steer     *SteerRecord     `json:"steer,omitempty"`
+	Lifecycle *LifecycleRecord `json:"lifecycle,omitempty"`
+	Preflight *PreflightRecord `json:"preflight,omitempty"`
+	// WorktreeHead records an observed change of the worktree HEAD across a
+	// completed step or an accepted preparation refresh. It is written only
+	// when the machine state declares mayAdvanceHead, so an undeclared change
+	// can never become an accepted transition for a later resume.
+	WorktreeHead   *WorktreeHeadRecord `json:"worktreeHead,omitempty"`
+	Handoff        *Handoff            `json:"handoff,omitempty"`
+	InstanceRunDir string              `json:"instanceRunDir,omitempty"`
+	At             string              `json:"at"`
+	Previous       string              `json:"previous,omitempty"`
+	Digest         string              `json:"digest"`
 }
 
 // Journal is an append-only, hash-chained record of one route execution.
