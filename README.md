@@ -806,6 +806,23 @@ values are `boolean`, `string`, `number`, `integer`, `object`, and `array`; each
 shape names an evidence item in `exit`, declares non-empty fields where
 applicable, and is enforced at execution time.
 
+An edge `requires` entry with `check: "evidence"` declares a deterministic
+assertion over evidence already in the run history, without a client-specific
+probe name in the runtime. It names `evidence` and a dotted `field`; exactly one
+comparison applies: `equals` (a JSON literal), `matchesHead: true` (equal to the
+current worktree HEAD), or `matchesEvidence` + `matchesField` (equal to a field
+of another evidence document). Adding `arrayField` applies `field`/`equals` to
+every element of a non-empty array at that path. Every inspected or compared
+evidence name must be declared in some state's `exit`. For example:
+
+```json
+"requires": [
+  {"condition": "reviewer:P1", "check": "evidence", "evidence": "change.built", "field": "status", "equals": "built"},
+  {"condition": "reviewer:P1", "check": "evidence", "evidence": "change.built", "field": "head", "matchesHead": true},
+  {"condition": "reviewer:P1", "check": "evidence", "evidence": "change.built", "arrayField": "executions", "field": "success", "equals": true}
+]
+```
+
 The limit and target belong to the client's machine; the router contains no
 step-specific budget constants. Legacy probe names `plan-revision-budget` and
 `route-cycle-budget` remain only as a compatibility path for machines frozen

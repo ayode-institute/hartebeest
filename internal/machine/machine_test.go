@@ -135,6 +135,41 @@ func TestDigestIsOfTheAcceptedBytes(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsDeclarativeEvidenceRequirements(t *testing.T) {
+	document := `{"version":2,"id":"evidence-requirements","start":"build",
+      "states":{
+        "build":{"agents":["builder"],"next":[{"to":"review","requires":[
+          {"condition":"reviewer:P1","check":"evidence","evidence":"change.built","field":"status","equals":"built"},
+          {"condition":"reviewer:P1","check":"evidence","evidence":"change.built","field":"head","matchesHead":true},
+          {"condition":"reviewer:P1","check":"evidence","evidence":"change.built","field":"head","matchesEvidence":"change.checkpointed","matchesField":"checkpoint"},
+          {"condition":"reviewer:P1","check":"evidence","evidence":"change.built","arrayField":"executions","field":"success","equals":true}
+        ]}],"exit":["change.built","change.checkpointed"]},
+        "review":{"agents":["reviewer"],"next":[],"exit":["review.verdict"]}
+      },"terminalStates":["review"],"maxVisits":2}`
+	if _, err := Parse([]byte(document)); err != nil {
+		t.Fatalf("Parse declarative evidence requirements: %v", err)
+	}
+	refusal := []struct {
+		name   string
+		body   string
+		expect string
+	}{
+		{"missing assertion", strings.Replace(document, `,"equals":"built"`, ``, 1), "exactly one"},
+		{"two assertions", strings.Replace(document, `,"equals":"built"`, `,"equals":"built","matchesHead":true`, 1), "exactly one"},
+		{"array with head", strings.Replace(document, `,"arrayField":"executions","field":"success","equals":true`, `,"arrayField":"executions","field":"head","matchesHead":true`, 1), "arrayField"},
+		{"undeclared evidence", strings.Replace(document, `"evidence":"change.built"`, `"evidence":"absent.evidence"`, 1), "no state declares"},
+		{"evidence fields on other check", strings.Replace(document, `"check":"evidence","evidence":"change.built","field":"status","equals":"built"`, `"check":"checkout-present","evidence":"change.built"`, 1), "evidence assertion fields"},
+	}
+	for _, test := range refusal {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Parse([]byte(test.body))
+			if !errors.Is(err, ErrMachine) || !strings.Contains(err.Error(), test.expect) {
+				t.Fatalf("Parse = %v; want a refusal naming %q", err, test.expect)
+			}
+		})
+	}
+}
+
 func TestParseAcceptsADeclaredHeadAdvancingState(t *testing.T) {
 	m, err := Parse([]byte(valid))
 	if err != nil {
