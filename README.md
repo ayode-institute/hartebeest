@@ -235,20 +235,30 @@ the run directory, and is recorded by SHA-256.
   `journal.jsonl.lock`, and a second `run`/`resume` on the same run is refused.
 - `resume` re-enters the same route and skips only the steps the journal records
   as completed; it never repeats a completed step.
-- A step stops at once when its instance declares itself `dead` or `stalled` (a
-  `stalled` verdict is overridden to `working` while an unclosed tool call is
-  open), or a supervisor reports it not alive; otherwise it stops after
-  `--idle-timeout` (default 20m) with no new completed turn, text, reasoning,
-  tool call or provider frame. A stale liveness record (older than 40s at the
-  default 10s liveness cadence) is treated as absent and falls back to the
-  snapshot/frame activity window unless the verdict is `dead` or the supervisor
-  reports the instance dead; a supervisor `alive:false` overrides a fresh
-  `working`/`paused` row (or a stale non-dead row) to `dead`. `--max-duration`
-  caps the whole step and defaults to the plan's value, or none. A deliberate
-  pause reported as liveness verdict `paused` holds the wait indefinitely:
-  paused time is excluded from both budgets, the checkpoint nudge stays silent,
-  and a supervisor reporting the process gone still declares the instance
-  `dead`.
+- Each step writes `<state-dir>/progress.json`: the semantic actual-progress
+  record. Only changed artifact digests, completed tool calls, completed
+  assistant turns and route transitions increment `progressSeq` /
+  `lastProgressAt`; stream deltas, liveness heartbeats and tool starts never do
+  (stream activity remains in `lastActivityAt` for analysis). The record also
+  carries the open tool and its age, the effective idle/tool budgets, the next
+  timeout deadline, and the route `maxDurationAt` deadline.
+- A step stops at once when its instance declares itself `dead`, when a
+  supervisor reports it not alive, or when semantic progress is older than
+  `--idle-timeout` (default 20m). A `stalled` liveness verdict is overridden to
+  `working` only while an unclosed tool call is inside its execution budget:
+  `--tool-timeout` (default 1h, or the machine state's `toolTimeout` Go-duration
+  override). An open tool past that budget stops as a structured
+  `idle-timeout`. Stale liveness (older than 40s at the default 10s cadence) is
+  treated as absent and falls back to the snapshot/frame window unless the
+  verdict is `dead` or the supervisor reports death. `--max-duration` is a hard
+  wall-clock deadline for the route attempt (defaulting to the plan's frozen
+  value); reaching it stops as `max-duration`. Both timeout reasons are recorded
+  as workflow suspension reasons rather than `failure`. A deliberate pause holds
+  the wait indefinitely: paused time is excluded from the semantic idle budget,
+  the checkpoint nudge stays silent, and a supervisor reporting the process gone
+  still declares the instance `dead`. Eland's watchdog marker
+  (`<state-dir>/watchdog.json`) carries the same structured reasons when Eland
+  stops the live step itself.
 - The configuration, machine and projection are re-verified against the digests
   frozen at planning time; a changed input refuses the run.
 - Every completed or stopped route visit appends one `@state` row to the issue

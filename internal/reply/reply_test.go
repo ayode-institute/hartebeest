@@ -443,3 +443,79 @@ func TestLastAssistantExcludesPausedTimeFromTheHardCap(t *testing.T) {
 		t.Fatalf("returned after %s, too soon to prove the pause exceeded the cap", elapsed)
 	}
 }
+
+// A semantic progress declaration ignores stream/snapshot activity: a provider
+// still streaming prose cannot extend the actual-progress clock forever.
+func TestLastAssistantEnforcesSemanticProgressNotStreamActivity(t *testing.T) {
+	handler := server(t, func(call int) string {
+		return `{"data":[{"id":"msg_live","type":"assistant","finish":"tool-calls","text":"` + strings.Repeat("x", call) + `"}]}`
+	})
+	progressAt := time.Now().Add(-time.Minute)
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 100 * time.Millisecond, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			return Declaration{
+				Verdict: "working", ProgressKnown: true, ProgressAt: progressAt,
+				ProgressSeq: 3, LastProgressKind: "tool.completed", Evidence: "semantic fixture",
+			}, true
+		},
+	}
+	started := time.Now()
+	_, err := reader.LastAssistant(context.Background())
+	if err == nil || time.Since(started) > time.Second {
+		t.Fatalf("semantic idle wait = %v after %s", err, time.Since(started))
+	}
+	reason, detail, ok := TimeoutReason(err)
+	if !ok || reason != "idle-timeout" || !strings.Contains(detail, "semantic fixture") {
+		t.Fatalf("timeout = %q %q %v (%v)", reason, detail, ok, err)
+	}
+}
+
+// An open tool is allowed to execute inside its own budget even while the model
+// stream is silent; once the budget is exceeded it is a structured idle timeout.
+func TestLastAssistantBoundsOpenToolByToolTimeout(t *testing.T) {
+	handler := server(t, func(int) string {
+		return `{"data":[]}`
+	})
+	progressAt := time.Now().Add(-10 * time.Minute)
+	started := time.Now()
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: 80 * time.Millisecond, Poll: 10 * time.Millisecond,
+		Declaration: func(context.Context) (Declaration, bool) {
+			return Declaration{
+				Verdict: "working", ProgressKnown: true, ProgressAt: progressAt,
+				OpenTool: "api_check_run_specs", OpenToolStartedAt: time.Now().Add(-10 * time.Second),
+				ToolTimeout: 150 * time.Millisecond,
+			}, true
+		},
+	}
+	_, err := reader.LastAssistant(context.Background())
+	reason, detail, ok := TimeoutReason(err)
+	if !ok || reason != "idle-timeout" || !strings.Contains(detail, "api_check_run_specs") {
+		t.Fatalf("tool timeout = %q %q %v (%v)", reason, detail, ok, err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("tool timeout took %s", elapsed)
+	}
+}
+
+func TestLastAssistantHonoursWatchdogAndRouteDeadline(t *testing.T) {
+	done := `{"data":[{"id":"msg_done","type":"assistant","finish":"stop","text":"{\"version\":1}"}]}`
+	handler := server(t, func(int) string { return done })
+	reader := &HTTP{
+		URL: handler.URL, SessionID: "ses_fixture", IdleTimeout: time.Second, Poll: 10 * time.Millisecond,
+		Deadline: time.Now().Add(-time.Second),
+	}
+	_, err := reader.LastAssistant(context.Background())
+	if reason, _, ok := TimeoutReason(err); !ok || reason != "max-duration" {
+		t.Fatalf("deadline error = %v (reason %q ok %v)", err, reason, ok)
+	}
+	reader.Deadline = time.Time{}
+	reader.Declaration = func(context.Context) (Declaration, bool) {
+		return Declaration{Verdict: "working", WatchdogReason: "idle-timeout", WatchdogDetail: "watchdog marker"}, true
+	}
+	_, err = reader.LastAssistant(context.Background())
+	if reason, detail, ok := TimeoutReason(err); !ok || reason != "idle-timeout" || !strings.Contains(detail, "watchdog marker") {
+		t.Fatalf("watchdog error = %v (reason %q detail %q ok %v)", err, reason, detail, ok)
+	}
+}

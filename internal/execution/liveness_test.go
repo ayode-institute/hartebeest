@@ -288,3 +288,62 @@ func TestLivenessDeclarationKeepsPausedUnlessTheSupervisorReportsDead(t *testing
 		t.Fatalf("a paused instance the supervisor reports gone read as %+v %v", declaration, ok)
 	}
 }
+
+// The semantic progress record owns the progress clock: a fresh liveness row's
+// stream timestamp cannot make an idle step look active, and the watchdog marker
+// is carried as a structured stop reason.
+func TestLivenessDeclarationPrefersSemanticProgressAndCarriesWatchdog(t *testing.T) {
+	leaf := t.TempDir()
+	state := t.TempDir()
+	now := time.Now().UTC()
+	oldProgress := now.Add(-35 * time.Minute).Format(time.RFC3339Nano)
+	writeJSONFile(t, filepath.Join(state, "liveness.json"),
+		`{"v":1,"ts":"`+now.Format(time.RFC3339Nano)+`","state":"working","verdict":"working","instance":"`+testInstance+`","idleMs":100,"lastProgressAt":"`+now.Format(time.RFC3339Nano)+`"}`)
+	writeJSONFile(t, filepath.Join(state, "progress.json"),
+		`{"v":1,"ts":"`+now.Format(time.RFC3339Nano)+`","instance":"`+testInstance+`","progressSeq":4,"lastProgressAt":"`+oldProgress+`","lastProgressKind":"artifact.changed","lastProgressDetail":"plan.json","idleTimeoutMs":1200000,"toolTimeoutMs":2700000}`)
+	declaration, ok := livenessDeclaration(leaf, state, "", testInstance)(context.Background())
+	if !ok || !declaration.ProgressKnown || declaration.LastProgressKind != "artifact.changed" || declaration.ProgressSeq != 4 {
+		t.Fatalf("declaration = %+v %v", declaration, ok)
+	}
+	if got := declaration.ProgressAt.UTC().Format(time.RFC3339Nano); got != oldProgress {
+		t.Fatalf("progress clock = %q, want semantic %q (not the fresh liveness timestamp)", got, oldProgress)
+	}
+	if declaration.ToolTimeout != 45*time.Minute {
+		t.Fatalf("tool timeout = %s, want 45m", declaration.ToolTimeout)
+	}
+	writeJSONFile(t, filepath.Join(state, "watchdog.json"),
+		`{"v":1,"ts":"`+now.Format(time.RFC3339Nano)+`","instance":"`+testInstance+`","reason":"max-duration","detail":"route deadline reached"}`)
+	declaration, ok = livenessDeclaration(leaf, state, "", testInstance)(context.Background())
+	if !ok || declaration.WatchdogReason != "max-duration" || declaration.WatchdogDetail != "route deadline reached" {
+		t.Fatalf("watchdog declaration = %+v %v", declaration, ok)
+	}
+	// A marker for another instance is not this instance's stop reason.
+	writeJSONFile(t, filepath.Join(state, "watchdog.json"),
+		`{"v":1,"ts":"`+now.Format(time.RFC3339Nano)+`","instance":"other-instance","reason":"max-duration"}`)
+	declaration, _ = livenessDeclaration(leaf, state, "", testInstance)(context.Background())
+	if declaration.WatchdogReason != "" {
+		t.Fatalf("another instance's watchdog marker leaked: %+v", declaration)
+	}
+}
+
+// An open tool call is active only inside a bounded execution budget. Past that
+// budget the stalled verdict stands and the reply reader records the timeout.
+func TestLivenessDeclarationBoundsAnOpenToolCall(t *testing.T) {
+	leaf := t.TempDir()
+	state := t.TempDir()
+	tools := filepath.Join(t.TempDir(), "tools.jsonl")
+	now := time.Now().UTC()
+	writeJSONFile(t, filepath.Join(state, "liveness.json"),
+		`{"v":1,"ts":"`+now.Format(time.RFC3339Nano)+`","state":"idle","verdict":"stalled","instance":"`+testInstance+`","idleMs":1200000}`)
+	old := now.Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	writeJSONFile(t, tools, `{"ts":"`+old+`","tool":"puppeteer_puku","phase":"start","callId":"c1","inputBytes":42,"instance":"`+testInstance+`"}`)
+	declaration, ok := livenessDeclaration(leaf, state, tools, testInstance)(context.Background())
+	if !ok || declaration.Verdict != "stalled" {
+		t.Fatalf("an open call beyond the tool budget = %+v %v", declaration, ok)
+	}
+	writeJSONFile(t, tools, `{"ts":"`+now.Add(-5*time.Minute).Format(time.RFC3339Nano)+`","tool":"puppeteer_puku","phase":"start","callId":"c1","inputBytes":42,"instance":"`+testInstance+`"}`)
+	declaration, ok = livenessDeclaration(leaf, state, tools, testInstance)(context.Background())
+	if !ok || declaration.Verdict != "working" || declaration.OpenTool != "puppeteer_puku" {
+		t.Fatalf("an open call inside the tool budget = %+v %v", declaration, ok)
+	}
+}

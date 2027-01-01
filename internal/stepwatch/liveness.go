@@ -33,14 +33,19 @@ const (
 // about whether it is producing anything. Only the fields a refusal cites are read;
 // the rest stays in the record for the reader that wants it.
 type Row struct {
-	V              int    `json:"v"`
-	TS             string `json:"ts"`
-	State          string `json:"state"`
-	ProgressSeq    uint64 `json:"progressSeq"`
-	LastProgressAt string `json:"lastProgressAt"`
-	IdleMs         int64  `json:"idleMs"`
-	Verdict        string `json:"verdict"`
-	SinceStart     struct {
+	V                  int    `json:"v"`
+	TS                 string `json:"ts"`
+	State              string `json:"state"`
+	ProgressSeq        uint64 `json:"progressSeq"`
+	LastProgressAt     string `json:"lastProgressAt"`
+	LastProgressKind   string `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string `json:"lastProgressDetail,omitempty"`
+	LastActivityAt     string `json:"lastActivityAt,omitempty"`
+	OpenTool           string `json:"openTool,omitempty"`
+	OpenToolStartedAt  string `json:"openToolStartedAt,omitempty"`
+	IdleMs             int64  `json:"idleMs"`
+	Verdict            string `json:"verdict"`
+	SinceStart         struct {
 		ReasoningChars int64 `json:"reasoningChars"`
 		ContentChars   int64 `json:"contentChars"`
 		ToolArgChars   int64 `json:"toolArgChars"`
@@ -48,6 +53,50 @@ type Row struct {
 		Turns          int64 `json:"turns"`
 	} `json:"sinceStart"`
 }
+
+// progressRow is Hartebeest's canonical semantic progress snapshot at
+// <stateDir>/progress.json. It records actual progress (changed artifacts,
+// completed tool calls, completed turns, transitions) and the next timeout
+// deadline; heartbeats and tool starts never advance it.
+type progressRow struct {
+	V                  int    `json:"v"`
+	TS                 string `json:"ts"`
+	Issue              string `json:"issue,omitempty"`
+	Run                string `json:"run,omitempty"`
+	Host               string `json:"host,omitempty"`
+	Step               string `json:"step,omitempty"`
+	State              string `json:"state,omitempty"`
+	Instance           string `json:"instance,omitempty"`
+	Agent              string `json:"agent,omitempty"`
+	ProgressSeq        uint64 `json:"progressSeq"`
+	LastProgressAt     string `json:"lastProgressAt"`
+	LastProgressKind   string `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string `json:"lastProgressDetail,omitempty"`
+	LastActivityAt     string `json:"lastActivityAt,omitempty"`
+	OpenTool           string `json:"openTool,omitempty"`
+	OpenToolStartedAt  string `json:"openToolStartedAt,omitempty"`
+	OpenToolAgeMs      int64  `json:"openToolAgeMs,omitempty"`
+	IdleTimeoutMs      int64  `json:"idleTimeoutMs,omitempty"`
+	ToolTimeoutMs      int64  `json:"toolTimeoutMs,omitempty"`
+	TimeoutAt          string `json:"timeoutAt,omitempty"`
+	TimeoutReason      string `json:"timeoutReason,omitempty"`
+	MaxDurationAt      string `json:"maxDurationAt,omitempty"`
+}
+
+// watchdogRow is Eland's structured stop instruction beside the progress file.
+// It carries the reason Hartebeest must record instead of a generic failure.
+type watchdogRow struct {
+	V        int    `json:"v"`
+	TS       string `json:"ts"`
+	Instance string `json:"instance,omitempty"`
+	Step     string `json:"step,omitempty"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// DefaultToolTimeout bounds one open tool call when neither the state machine
+// nor the progress record supplies an explicit budget.
+const DefaultToolTimeout = time.Hour
 
 // SupervisionRow is the newest row of <leaf>/@supervision for the instance
 // being judged. It exists because no single observer is trusted: an instance
@@ -153,6 +202,9 @@ func Declaration(leaf, stateDir, toolsPath, instance string) func(context.Contex
 	declaration := func(context.Context) (reply.Declaration, bool) {
 		raw, found, err := newestInstanceRow(livePath, instance)
 		if err != nil || !found {
+			if progress, ok := readFreshProgress(stateDir, instance); ok {
+				return declarationFromProgress(progress, Row{}, stateDir, toolsPath, instance, ""), true
+			}
 			return reply.Declaration{}, false
 		}
 		var row Row
@@ -178,31 +230,139 @@ func Declaration(leaf, stateDir, toolsPath, instance string) func(context.Contex
 				return reply.Declaration{}, false
 			}
 		}
-		// A tool call that was handed to its tool and has not ended keeps the
-		// instance working: the stream is silent because the tool is running, and
-		// the tool's own progress is the evidence. The liveness row cannot see it —
-		// tool execution belongs to the lifecycle feed, not to the model stream —
-		// so a suite that runs for twenty minutes would otherwise be called idle.
-		if verdict == "stalled" {
-			if tool, open := OpenCall(toolsPath, instance); open {
-				verdict = "working"
-				evidence = fmt.Sprintf("%s; tool call %q is executing", evidence, tool)
+		progress, progressOK := readFreshProgress(stateDir, instance)
+		var result reply.Declaration
+		if progressOK {
+			result = declarationFromProgress(progress, row, stateDir, toolsPath, instance, verdict)
+			// A fresh semantic progress record owns the timeout decision: a
+			// stream-silence "stalled" verdict must not override live semantic
+			// progress, and the reply reader applies idle/tool budgets itself.
+			if verdict == "working" || verdict == "stalled" {
+				result.Verdict = "working"
 			}
+			result.Idle = idle
+			result.Evidence = evidence + " — " + result.Evidence
+		} else {
+			result = reply.Declaration{Verdict: verdict, Idle: idle, LastProgressAt: lastProgress, Evidence: evidence}
+			if at, ok := parseTimestamp(lastProgress); ok {
+				result.ProgressKnown = true
+				result.ProgressAt = at
+				result.ProgressSeq = row.ProgressSeq
+				result.LastProgressKind = row.LastProgressKind
+				result.LastProgressDetail = row.LastProgressDetail
+			}
+			toolTimeout := DefaultToolTimeout
+			if row.OpenTool != "" {
+				result.OpenTool = row.OpenTool
+				if started, ok := parseTimestamp(row.OpenToolStartedAt); ok {
+					result.OpenToolStartedAt = started
+				}
+			} else if tool, _, started, open := OpenCallDetails(toolsPath, instance, time.Now()); open {
+				result.OpenTool = tool
+				result.OpenToolStartedAt = started
+			}
+			if !result.OpenToolStartedAt.IsZero() {
+				if deadline := time.Now().Sub(result.OpenToolStartedAt); deadline <= toolTimeout && verdict == "stalled" {
+					result.Verdict = "working"
+					result.Evidence = fmt.Sprintf("%s; tool call %q is executing", evidence, result.OpenTool)
+				}
+				if result.ProgressKnown && result.ProgressAt.Before(result.OpenToolStartedAt) {
+					result.ProgressAt = result.OpenToolStartedAt
+				}
+			}
+			result.ToolTimeout = toolTimeout
 		}
-		if verdict == "working" || verdict == "paused" {
+		if reason, detail := readWatchdog(stateDir, instance); reason != "" {
+			result.WatchdogReason, result.WatchdogDetail = reason, detail
+		}
+		if verdict == "dead" {
+			result.Verdict = "dead"
+		}
+		if verdict == "paused" {
+			result.Verdict = "paused"
+		}
+		if result.Verdict == "working" || result.Verdict == "paused" {
 			if dead, why := supervisedDead(supervisionPath, instance); dead {
-				verdict = "dead"
-				evidence = fmt.Sprintf("%s; %s", evidence, why)
+				result.Verdict = "dead"
+				result.Evidence = fmt.Sprintf("%s; %s", result.Evidence, why)
 			}
 		}
-		if verdict == "" {
+		if result.Verdict == "" {
 			return reply.Declaration{}, false
 		}
-		return reply.Declaration{
-			Verdict: verdict, Idle: idle, LastProgressAt: lastProgress, Evidence: evidence,
-		}, true
+		return result, true
 	}
 	return declaration
+}
+
+func declarationFromProgress(progress progressRow, row Row, stateDir, toolsPath, instance, verdict string) reply.Declaration {
+	result := reply.Declaration{
+		Verdict: verdict, LastProgressAt: progress.LastProgressAt,
+		ProgressSeq: progress.ProgressSeq, LastProgressKind: progress.LastProgressKind,
+		LastProgressDetail: progress.LastProgressDetail,
+		Evidence: fmt.Sprintf("semantic progressSeq %d kind %s detail %q openTool %q idleTimeout %s toolTimeout %s maxDurationAt %s",
+			progress.ProgressSeq, progress.LastProgressKind, progress.LastProgressDetail, progress.OpenTool,
+			(time.Duration(progress.IdleTimeoutMs) * time.Millisecond).Round(time.Second),
+			(time.Duration(progress.ToolTimeoutMs) * time.Millisecond).Round(time.Second), progress.MaxDurationAt),
+	}
+	if result.Verdict == "" {
+		result.Verdict = "working"
+	}
+	if at, ok := parseTimestamp(progress.LastProgressAt); ok {
+		result.ProgressKnown = true
+		result.ProgressAt = at
+	}
+	if progress.OpenTool != "" {
+		result.OpenTool = progress.OpenTool
+		if started, ok := parseTimestamp(progress.OpenToolStartedAt); ok {
+			result.OpenToolStartedAt = started
+		}
+	}
+	result.ToolTimeout = time.Duration(progress.ToolTimeoutMs) * time.Millisecond
+	if result.ToolTimeout <= 0 {
+		result.ToolTimeout = DefaultToolTimeout
+	}
+	return result
+}
+
+func readFreshProgress(stateDir, instance string) (progressRow, bool) {
+	if strings.TrimSpace(stateDir) == "" {
+		return progressRow{}, false
+	}
+	var row progressRow
+	if !readJSONFile(filepath.Join(stateDir, "progress.json"), &row) {
+		return progressRow{}, false
+	}
+	if row.Instance != "" && instance != "" && row.Instance != instance {
+		return progressRow{}, false
+	}
+	published, ok := parseTimestamp(row.TS)
+	if !ok || time.Since(published) > StaleAfter {
+		return progressRow{}, false
+	}
+	return row, true
+}
+
+func readWatchdog(stateDir, instance string) (string, string) {
+	if strings.TrimSpace(stateDir) == "" {
+		return "", ""
+	}
+	var row watchdogRow
+	if !readJSONFile(filepath.Join(stateDir, "watchdog.json"), &row) {
+		return "", ""
+	}
+	if row.Instance != "" && instance != "" && row.Instance != instance {
+		return "", ""
+	}
+	return strings.TrimSpace(row.Reason), row.Detail
+}
+
+func readJSONFile(path string, target any) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
+		return false
+	}
+	return json.Unmarshal(raw, target) == nil
 }
 
 // ToolTelemetryPath is where the run's tool lifecycle feed is written. The
@@ -222,21 +382,34 @@ func ToolTelemetryPath(logDir string) string {
 }
 
 // OpenCall reports the newest tool call this instance handed to its tool and
-// has not seen end. The feed is shared by every instance in the run, so the
-// newest row as a whole is not evidence about this one: calls are matched by id,
-// and an `end` closes only the call it names.
+// has not seen end.
 func OpenCall(path, instance string) (string, bool) {
+	tool, _, _, open := OpenCallDetails(path, instance, time.Now())
+	return tool, open
+}
+
+// OpenCallDetails is OpenCall with the call's phase and start instant, which the
+// semantic timeout needs to bound an executing tool. The feed is shared by every
+// instance in the run: calls are matched by id and filtered by instance.
+func OpenCallDetails(path, instance string, now time.Time) (tool, phase string, started time.Time, open bool) {
 	if strings.TrimSpace(path) == "" {
-		return "", false
+		return "", "", time.Time{}, false
 	}
 	body, err := os.ReadFile(path)
 	if err != nil {
-		return "", false
+		return "", "", time.Time{}, false
 	}
+	type callState struct {
+		tool    string
+		phase   string
+		started time.Time
+		ended   bool
+	}
+	calls := map[string]*callState{}
+	order := []string{}
 	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
-	ended := map[string]bool{}
-	for index := len(lines) - 1; index >= 0; index-- {
-		line := strings.TrimSpace(lines[index])
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -245,28 +418,56 @@ func OpenCall(path, instance string) (string, bool) {
 			Tool     string `json:"tool"`
 			CallID   string `json:"callId"`
 			Phase    string `json:"phase"`
+			TS       string `json:"ts"`
 		}
-		if json.Unmarshal([]byte(line), &row) != nil {
+		if json.Unmarshal([]byte(line), &row) != nil || strings.TrimSpace(row.CallID) == "" {
 			continue
 		}
 		if instance != "" && row.Instance != "" && row.Instance != instance {
 			continue
 		}
+		at, _ := parseTimestamp(row.TS)
 		switch row.Phase {
 		case "end":
-			if row.CallID != "" {
-				ended[row.CallID] = true
+			if state := calls[row.CallID]; state != nil {
+				state.ended = true
+			} else {
+				calls[row.CallID] = &callState{ended: true}
 			}
-		case "start":
-			if row.CallID != "" && ended[row.CallID] {
+		case "start", "input":
+			state := calls[row.CallID]
+			if state == nil {
+				state = &callState{}
+				calls[row.CallID] = state
+				order = append(order, row.CallID)
+			}
+			if state.ended {
 				continue
 			}
 			if row.Tool != "" {
-				return row.Tool, true
+				state.tool = row.Tool
+			}
+			if row.Phase == "input" || state.phase == "" {
+				state.phase = row.Phase
+			}
+			if state.started.IsZero() && !at.IsZero() {
+				state.started = at
 			}
 		}
 	}
-	return "", false
+	// The newest open call wins: the model may have issued parallel calls, and a
+	// stuck call is identified by the newest start still lacking its end.
+	for index := len(order) - 1; index >= 0; index-- {
+		state := calls[order[index]]
+		if state == nil || state.ended || state.tool == "" {
+			continue
+		}
+		if state.started.IsZero() {
+			state.started = now
+		}
+		return state.tool, state.phase, state.started, true
+	}
+	return "", "", time.Time{}, false
 }
 
 // supervisedDead reports a supervisor that says the instance is not running. An

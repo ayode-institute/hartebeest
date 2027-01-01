@@ -53,7 +53,11 @@ type HTTP struct {
 	// MaxDuration is an optional total cap. Zero means none: an agent that keeps
 	// producing new completed turns is not cut off by elapsed time.
 	MaxDuration time.Duration
-	Poll        time.Duration
+	// Deadline is an optional wall-clock hard deadline for the whole route
+	// attempt. Unlike MaxDuration it is absolute and is not extended by a
+	// pause; reaching it refuses even a completed answer.
+	Deadline time.Time
+	Poll     time.Duration
 
 	// Activity, when set, reports the newest moment the model was known to be
 	// streaming from a source other than the message snapshot — the gateway's own
@@ -84,6 +88,41 @@ type Declaration struct {
 	Idle           time.Duration
 	LastProgressAt string
 	Evidence       string
+	// Semantic actual-progress fields. When ProgressKnown is true the wait uses
+	// ProgressAt (and an bounded open tool call) as the only progress clock;
+	// stream deltas, liveness heartbeats and tool starts cannot extend it.
+	ProgressKnown      bool
+	ProgressAt         time.Time
+	ProgressSeq        uint64
+	LastProgressKind   string
+	LastProgressDetail string
+	OpenTool           string
+	OpenToolStartedAt  time.Time
+	ToolTimeout        time.Duration
+	// WatchdogReason communicates a structured stop reason written by Eland's
+	// route watchdog (idle-timeout or max-duration).
+	WatchdogReason string
+	WatchdogDetail string
+}
+
+// TimeoutError is a structured stop reason for semantic idle/tool timeout or a
+// route max-duration deadline. The execution layer maps Reason onto the
+// workflow suspension reason instead of collapsing it into a generic failure.
+type TimeoutError struct {
+	Reason string
+	Detail string
+}
+
+func (e *TimeoutError) Error() string { return fmt.Sprintf("%s: %s", ErrReply, e.Detail) }
+func (e *TimeoutError) Unwrap() error { return ErrReply }
+
+// TimeoutReason extracts the structured reason from a reply error.
+func TimeoutReason(err error) (reason, detail string, ok bool) {
+	var timeout *TimeoutError
+	if errors.As(err, &timeout) {
+		return timeout.Reason, timeout.Detail, true
+	}
+	return "", "", false
 }
 
 func (d Declaration) describe() string {
@@ -256,18 +295,36 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 			}
 		}
 		paused := false
+		semanticActive := false
+		var semanticDeclaration Declaration
 		if r.Declaration != nil {
 			if declaration, exists := r.Declaration(ctx); exists {
+				if declaration.WatchdogReason != "" {
+					detail := strings.TrimSpace(declaration.WatchdogDetail)
+					if detail == "" {
+						detail = declaration.describe()
+					}
+					return Answer{}, &TimeoutError{Reason: declaration.WatchdogReason, Detail: detail}
+				}
+				if declaration.ProgressKnown {
+					semanticActive = true
+					semanticDeclaration = declaration
+				}
 				switch declaration.Verdict {
 				case "working":
-					// The instance says it is producing. The snapshot's blind spot is
-					// not evidence about it, so the window measures from now.
-					lastProgress = now
+					if !declaration.ProgressKnown {
+						// The instance says it is producing and exposes no semantic
+						// progress clock. The snapshot's blind spot is not evidence
+						// about it, so the window measures from now.
+						lastProgress = now
+					}
 				case "paused":
 					// A deliberate pause is alive and held at a boundary. Neither the
 					// idle window nor the wall-time cap may advance while it lasts.
 					paused = true
-				case "stalled", "dead":
+				case "stalled":
+					return Answer{}, &TimeoutError{Reason: "idle-timeout", Detail: declaration.describe()}
+				case "dead":
 					return Answer{}, fmt.Errorf("%w: %s", ErrReply, declaration.describe())
 				}
 			}
@@ -287,6 +344,12 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 			}
 			pausedSince = time.Time{}
 		}
+		if !r.Deadline.IsZero() && !now.Before(r.Deadline) {
+			return Answer{}, &TimeoutError{
+				Reason: "max-duration",
+				Detail: fmt.Sprintf("route max-duration deadline %s reached", r.Deadline.UTC().Format(time.RFC3339)),
+			}
+		}
 		if done && (since == "" || id != since) {
 			return Answer{Text: text, ID: id}, nil
 		}
@@ -304,11 +367,17 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 		if r.MaxDuration > 0 && active > r.MaxDuration && pausedSince.IsZero() {
 			return Answer{}, fmt.Errorf("%w: no completed assistant turn within the %s hard cap", ErrReply, r.MaxDuration)
 		}
-		if pausedSince.IsZero() && now.Sub(lastProgress) > idle {
-			if lastErr != nil {
-				return Answer{}, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
+		if pausedSince.IsZero() {
+			if semanticActive {
+				if reason, detail, stopped := semanticTimeout(now, semanticDeclaration, idle, pausedTotal); stopped {
+					return Answer{}, &TimeoutError{Reason: reason, Detail: detail}
+				}
+			} else if now.Sub(lastProgress) > idle {
+				if lastErr != nil {
+					return Answer{}, fmt.Errorf("%w: %s: %v", ErrReply, r.stalledFor(idle), lastErr)
+				}
+				return Answer{}, fmt.Errorf("%w: %s", ErrReply, r.stalledFor(idle))
 			}
-			return Answer{}, fmt.Errorf("%w: %s", ErrReply, r.stalledFor(idle))
 		}
 		select {
 		case <-ctx.Done():
@@ -316,6 +385,39 @@ func (r *HTTP) wait(ctx context.Context, since string) (Answer, error) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// semanticTimeout applies the actual-progress rule. An open tool is allowed to
+// run while its own execution budget lasts; without one, silence is measured
+// from the newest completed artifact/tool/turn event. Paused time is excluded.
+func semanticTimeout(now time.Time, declaration Declaration, idle, pausedTotal time.Duration) (reason, detail string, stopped bool) {
+	evidence := declaration.Evidence
+	if evidence != "" {
+		evidence = " — " + evidence
+	}
+	if declaration.OpenTool != "" && !declaration.OpenToolStartedAt.IsZero() {
+		limit := declaration.ToolTimeout
+		if limit <= 0 {
+			limit = time.Hour
+		}
+		age := now.Sub(declaration.OpenToolStartedAt) - pausedTotal
+		if age > limit {
+			return "idle-timeout", fmt.Sprintf("tool call %q executed for %s without completing, exceeding its %s tool timeout%s",
+				declaration.OpenTool, age.Round(time.Second), limit, evidence), true
+		}
+		return "", "", false
+	}
+	age := now.Sub(declaration.ProgressAt) - pausedTotal
+	if age > idle {
+		kind := declaration.LastProgressKind
+		if kind == "" {
+			kind = "unknown"
+		}
+		detail := fmt.Sprintf("no semantic progress for %s (last progress %s at %s, progressSeq %d)%s",
+			age.Round(time.Second), kind, declaration.ProgressAt.UTC().Format(time.RFC3339), declaration.ProgressSeq, evidence)
+		return "idle-timeout", detail, true
+	}
+	return "", "", false
 }
 
 // stalledFor names what the window measured, so a refusal that saw frames reads

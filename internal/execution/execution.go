@@ -41,6 +41,7 @@ import (
 	"github.com/ayode-institute/hartebeest/internal/route"
 	"github.com/ayode-institute/hartebeest/internal/router"
 	"github.com/ayode-institute/hartebeest/internal/schema"
+	"github.com/ayode-institute/hartebeest/internal/stepwatch"
 	"github.com/ayode-institute/kudu"
 )
 
@@ -62,7 +63,15 @@ type Options struct {
 
 	ReadyTimeout time.Duration
 	IdleTimeout  time.Duration
-	MaxDuration  time.Duration
+	// MaxDuration is the per-step active cap forwarded to the reply reader.
+	MaxDuration time.Duration
+	// RouteMaxDuration is the hard wall-clock cap across the whole route
+	// attempt. It is enforced in the execution loop and as a reply deadline;
+	// zero falls back to the plan's frozen MaxDurationSeconds.
+	RouteMaxDuration time.Duration
+	// ToolTimeout bounds one open tool call. A state may override it with
+	// machine State.ToolTimeout; zero uses stepwatch.DefaultToolTimeout.
+	ToolTimeout time.Duration
 
 	// LifecycleTimeouts overrides script bounds; zero values use the defaults.
 	LifecycleTimeouts lifecycle.Timeouts
@@ -760,6 +769,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			return outcome, fmt.Errorf("%w: %s", ErrExecution, reason)
 		}
 	}
+	routeStarted := now()
+	routeMaxDuration := options.RouteMaxDuration
+	if routeMaxDuration == 0 && planning.MaxDurationSeconds > 0 {
+		routeMaxDuration = time.Duration(planning.MaxDurationSeconds) * time.Second
+	}
+	var routeDeadline time.Time
+	if routeMaxDuration > 0 {
+		routeDeadline = routeStarted.Add(routeMaxDuration)
+	}
 	for current != "" {
 		if ctx.Err() != nil {
 			return outcome, ctx.Err()
@@ -1211,6 +1229,13 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 			}
 			return stop(outcome, journal, planning, now, current, step, position, id, instanceDir, cause)
 		}
+		if !routeDeadline.IsZero() && !now().Before(routeDeadline) {
+			return halt(infrastructure(&reply.TimeoutError{
+				Reason: ReasonMaxDuration,
+				Detail: fmt.Sprintf("route max-duration deadline %s reached before step %s could continue",
+					routeDeadline.UTC().Format(time.RFC3339), id),
+			}))
+		}
 		headBefore := ""
 		if planning.Preflight != nil {
 			head, headErr := preflight.Head(ctx, planning.Cwd)
@@ -1308,9 +1333,15 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// stopped halfway still leaves a record of what it had produced, which is
 		// what the next visit resumes from.
 		instanceStarted := now()
-		stopWatch := watchArtifacts(ctx, journal, Entry{
+		var progressTracker *progressTracker
+		watchEntry := Entry{
 			RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent,
 			InstanceRunDir: instanceDir,
+		}
+		stopWatch := watchArtifactsWithProgress(ctx, journal, watchEntry, func(artifacts []Artifact) {
+			if progressTracker != nil {
+				progressTracker.NoteArtifacts(artifacts)
+			}
 		})
 		session, err := klipspringer.Launch(ctx, launch, filepath.Join(instanceDir, "launch.json"))
 		if err != nil {
@@ -1328,7 +1359,24 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		// observer may be publishing to the same leaf at the same time, so the
 		// declaration must select this instance rather than the newest row.
 		instance := filepath.Base(session.Ready.RunDir)
-		declaration := livenessDeclaration(leaf, planning.StateDir, toolTelemetryPath(planning.LogDir), instance)
+		toolTimeout := options.ToolTimeout
+		if toolTimeout <= 0 {
+			if declared := state.ToolTimeout; declared != "" {
+				if parsed, parseErr := time.ParseDuration(declared); parseErr == nil && parsed > 0 {
+					toolTimeout = parsed
+				}
+			}
+		}
+		if toolTimeout <= 0 {
+			toolTimeout = stepwatch.DefaultToolTimeout
+		}
+		stateDir := effectiveStateDir(planning)
+		stopProgress := func() {}
+		progressTracker, stopProgress = startProgressTracker(ctx, planning, watchEntry, instance, step.Agent,
+			toolTelemetryPath(planning.LogDir), stateDir,
+			options.IdleTimeout, toolTimeout, routeDeadline, now)
+		defer stopProgress()
+		declaration := livenessDeclaration(leaf, stateDir, toolTelemetryPath(planning.LogDir), instance)
 		pausedNow := func() bool {
 			if declaration == nil {
 				return false
@@ -1350,6 +1398,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		source := &reply.HTTP{
 			URL: session.URL, SessionID: session.SessionID, Password: password,
 			IdleTimeout: options.IdleTimeout, MaxDuration: maxDuration,
+			Deadline:    routeDeadline,
 			Activity:    gatewayActivity(session.Ready.Gateway.TraceDir),
 			Declaration: declaration,
 		}
@@ -1392,6 +1441,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge,
 				machineDocument.RequireHandoff, machineDocument.IsTerminal(current))
 		}
+		stopProgress()
 		stopWatch()
 		// The agent has produced its answer; the instance is no longer live even
 		// while the harness drains it, so the live link cannot outlive the stop
@@ -1736,8 +1786,21 @@ func stop(outcome *Outcome, journal *Journal, planning planningRecord, now func(
 	if len(reason) > 4096 {
 		reason = reason[:4096]
 	}
-	suspension := suspensionForStop(reason, classifyFailure(cause), instanceDir)
+	suspension := suspensionForCause(reason, cause, instanceDir)
 	return stopWithSuspension(outcome, journal, planning, now, state, step, position, id, instanceDir, suspension, cause)
+}
+
+// suspensionForCause preserves a structured reply timeout reason instead of
+// collapsing a semantic idle/tool timeout or route deadline into "failure".
+func suspensionForCause(reason string, cause error, instanceDir string) Suspension {
+	suspension := suspensionForStop(reason, classifyFailure(cause), instanceDir)
+	if timeoutReason, timeoutDetail, ok := reply.TimeoutReason(cause); ok {
+		suspension.Reason = timeoutReason
+		if strings.TrimSpace(timeoutDetail) != "" {
+			suspension.Finding = timeoutDetail
+		}
+	}
+	return suspension
 }
 
 // stopWithSuspension journals one suspension with a caller-supplied reason. A

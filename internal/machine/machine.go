@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ErrMachine classifies every document this package refuses.
@@ -90,6 +91,11 @@ type State struct {
 	// before/after commits in the journal so a resume can refresh preparation
 	// to that evidenced head without treating it as drift.
 	MayAdvanceHead bool `json:"mayAdvanceHead,omitempty"`
+	// ToolTimeout is the per-state execution budget for one open tool call
+	// (Go duration syntax, e.g. "45m"). It overrides the runtime default and is
+	// written into the semantic progress record so a legitimate long suite can be
+	// permitted explicitly without allowing a wedged call to run indefinitely.
+	ToolTimeout string `json:"toolTimeout,omitempty"`
 }
 
 // Convergence is one state's repeated-finding guard. Findings names the member
@@ -440,6 +446,12 @@ func validateState(name string, state State, states map[string]State, terminal m
 	}
 	if state.ConcurrencyLimitGroup != "" && !workloadPattern.MatchString(state.ConcurrencyLimitGroup) {
 		return refuse("state %q concurrencyLimitGroup %q must match %s", name, state.ConcurrencyLimitGroup, workloadPattern)
+	}
+	if state.ToolTimeout != "" {
+		duration, err := time.ParseDuration(state.ToolTimeout)
+		if err != nil || duration <= 0 {
+			return refuse("state %q toolTimeout %q must be a positive Go duration", name, state.ToolTimeout)
+		}
 	}
 	if len(state.Agents) == 0 {
 		return refuse("state %q admits no agent", name)

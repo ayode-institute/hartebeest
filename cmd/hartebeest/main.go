@@ -80,12 +80,12 @@ usage:
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
-            [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
+            [--tool-timeout D] [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
   hartebeest resume --run DIR              continue a run at its first incomplete step,
             --accept evidence                launching the programs the plan recorded
             [--storage-root DIR] [--klipspringer PATH] [--opencode PATH] [--blesbok PATH]
             [--provider-id blesbok|modelrouter] [--report PATH] [--max-duration D]
-            [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
+            [--tool-timeout D] [--depends-on REF] [--wake-when terminal|outcome] [--decision-file PATH]
   hartebeest status --run DIR              print a run's route and journal
             [--storage-root DIR] [--json]    (reconcile the issue leaf's @state rows)
   hartebeest status --ready-file PATH      report one live instance's route and
@@ -918,7 +918,8 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 
 	readyTimeout := set.Duration("ready-timeout", planner.DefaultReadyTimeout, "how long to wait for each launch's ready file")
 	idleTimeout := set.Duration("idle-timeout", planner.DefaultIdleTimeout, "how long without a new completed agent turn before the step is abandoned")
-	maxDuration := set.Duration("max-duration", 0, "optional total cap per step (0 = none)")
+	maxDuration := set.Duration("max-duration", 0, "optional total cap for the route attempt (0 = none)")
+	toolTimeout := set.Duration("tool-timeout", 0, "optional execution budget for one open tool call (0 = state toolTimeout or 1h default)")
 	leaseRetryInterval := set.Duration("lease-retry-interval", execution.DefaultLeaseRetryInterval,
 		"how long a blocked lease acquisition waits before retrying (backs off exponentially)")
 	leasePendingTimeout := set.Duration("lease-pending-timeout", execution.DefaultLeasePendingTimeout,
@@ -975,6 +976,8 @@ func runCommand(args []string, stdout, stderr io.Writer, resume bool) error {
 		RoutePath: target, AcceptEvidence: true,
 		Klipspringer: *klipspringerBinary, OpenCode: *opencode, Blesbok: *blesbok,
 		ProviderID: *provider, Report: *report, ReadyTimeout: *readyTimeout, IdleTimeout: *idleTimeout, MaxDuration: *maxDuration,
+		RouteMaxDuration:   *maxDuration,
+		ToolTimeout:        *toolTimeout,
 		LeaseRetryInterval: *leaseRetryInterval, LeasePendingTimeout: *leasePendingTimeout,
 		DecisionPath: *decisionFile,
 		DependsOn:    *dependsOn, WakeWhen: *wakeWhen,

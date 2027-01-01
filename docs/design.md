@@ -355,6 +355,10 @@ Rules:
 - `maxVisits` bounds loops, so a fix or revision cycle is expressible without
   permitting an unbounded route. It counts **completions** of a state, so
   `maxVisits: 6` allows the initial pass and five revisits.
+- `toolTimeout` on a state is a positive Go duration bounding one open tool
+  call for that state, overriding the runtime default (`--tool-timeout`, 1h).
+  It is copied into `<state-dir>/progress.json` so semantic progress can allow
+  a legitimate long suite while still stopping a wedged call.
 - `mayAdvanceHead: true` on a work state permits a completed visit to move the
   worktree HEAD. Execution observes HEAD around each visit, refuses a change in
   a state without the declaration, and journals the exact before/after commits
