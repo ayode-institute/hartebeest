@@ -345,6 +345,13 @@ Rules:
   names the agent that declares it (`agent-implementation:P2`), and `check` names a
   reviewed probe the router can decide. The provenance matters: an edge may not
   invent a precondition its agent does not declare.
+- A requirement with `check: "evidence"` is a declarative assertion over the run's
+  evidence history: `evidence` + dotted `field` compared to a JSON literal
+  (`equals`), the current worktree HEAD (`matchesHead`), or another evidence field
+  (`matchesEvidence`/`matchesField`), optionally applied to every element of an
+  array (`arrayField`). The evidence names must be declared in some state's exit.
+  A shut gate stops the route before the target state launches, so an incomplete
+  handoff cannot spend reviewer work.
 - `maxVisits` bounds loops, so a fix or revision cycle is expressible without
   permitting an unbounded route. It counts **completions** of a state, so
   `maxVisits: 6` allows the initial pass and five revisits.

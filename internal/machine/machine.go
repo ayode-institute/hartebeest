@@ -135,6 +135,19 @@ type Guard struct {
 type Requirement struct {
 	Condition string `json:"condition"`
 	Check     string `json:"check"`
+	// The fields below are used only by the generic "evidence" check. They
+	// declare an assertion over an evidence document already in the run
+	// history: a dotted field path (optionally over every element of an array
+	// field) must equal a JSON literal, another evidence field, or the current
+	// worktree HEAD. This keeps a client-specific evidence contract declarative
+	// in its machine instead of hardcoded in the runtime.
+	Evidence        string          `json:"evidence,omitempty"`
+	Field           string          `json:"field,omitempty"`
+	ArrayField      string          `json:"arrayField,omitempty"`
+	Equals          json.RawMessage `json:"equals,omitempty"`
+	MatchesEvidence string          `json:"matchesEvidence,omitempty"`
+	MatchesField    string          `json:"matchesField,omitempty"`
+	MatchesHead     bool            `json:"matchesHead,omitempty"`
 }
 
 // Edge is one declared transition: where it goes, when it may fire, and what
@@ -291,6 +304,9 @@ func (m *Machine) validate() error {
 			return err
 		}
 	}
+	if err := m.validateEvidenceRequirements(); err != nil {
+		return err
+	}
 	if err := m.validateBudgets(); err != nil {
 		return err
 	}
@@ -298,6 +314,41 @@ func (m *Machine) validate() error {
 		return err
 	}
 	return m.reachesTerminal()
+}
+
+// validateEvidenceRequirements ensures every evidence name an "evidence"
+// requirement inspects is declared as exit evidence by some state: a typo would
+// otherwise refuse every route only at run time.
+func (m *Machine) validateEvidenceRequirements() error {
+	declared := map[string]bool{}
+	for _, state := range m.States {
+		for _, name := range state.Exit {
+			declared[name] = true
+		}
+	}
+	names := make([]string, 0, len(m.States))
+	for name := range m.States {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		state := m.States[name]
+		for _, edge := range state.Next {
+			for requirementIndex, requirement := range edge.Requires {
+				if requirement.Check != "evidence" {
+					continue
+				}
+				where := fmt.Sprintf("state %q edge -> %q requirement %d", name, edge.To, requirementIndex+1)
+				if !declared[requirement.Evidence] {
+					return refuse("%s inspects evidence %q, which no state declares in exit", where, requirement.Evidence)
+				}
+				if requirement.MatchesEvidence != "" && !declared[requirement.MatchesEvidence] {
+					return refuse("%s compares against evidence %q, which no state declares in exit", where, requirement.MatchesEvidence)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // validateBudgets checks the client-declared step budgets and every
@@ -498,6 +549,56 @@ func validateEdge(name string, edge Edge) error {
 		if requirement.Check == "" {
 			return refuse("%s names no check", where)
 		}
+		if err := validateRequirement(where, requirement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRequirement(where string, requirement Requirement) error {
+	hasEvidenceFields := requirement.Evidence != "" || requirement.Field != "" ||
+		requirement.ArrayField != "" || len(requirement.Equals) > 0 ||
+		requirement.MatchesEvidence != "" || requirement.MatchesField != "" || requirement.MatchesHead
+	if requirement.Check != "evidence" {
+		if hasEvidenceFields {
+			return refuse("%s declares evidence assertion fields with check %q; those fields belong only to check \"evidence\"", where, requirement.Check)
+		}
+		return nil
+	}
+	if strings.TrimSpace(requirement.Evidence) == "" {
+		return refuse("%s check \"evidence\" names no evidence", where)
+	}
+	if strings.TrimSpace(requirement.Field) == "" {
+		return refuse("%s check \"evidence\" names no field", where)
+	}
+	if strings.TrimSpace(requirement.ArrayField) != requirement.ArrayField {
+		return refuse("%s arrayField must not have surrounding whitespace", where)
+	}
+	modes := 0
+	if len(requirement.Equals) > 0 {
+		modes++
+		if !json.Valid(requirement.Equals) {
+			return refuse("%s equals is not valid JSON", where)
+		}
+	}
+	if requirement.MatchesEvidence != "" || requirement.MatchesField != "" {
+		modes++
+		if strings.TrimSpace(requirement.MatchesEvidence) == "" || strings.TrimSpace(requirement.MatchesField) == "" {
+			return refuse("%s matchesEvidence and matchesField must be declared together", where)
+		}
+		if requirement.ArrayField != "" {
+			return refuse("%s cannot combine arrayField with matchesEvidence", where)
+		}
+	}
+	if requirement.MatchesHead {
+		modes++
+		if requirement.ArrayField != "" {
+			return refuse("%s cannot combine arrayField with matchesHead", where)
+		}
+	}
+	if modes != 1 {
+		return refuse("%s check \"evidence\" must declare exactly one of equals, matchesEvidence/matchesField, or matchesHead", where)
 	}
 	return nil
 }

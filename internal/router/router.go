@@ -342,6 +342,19 @@ var probes = map[string]Probe{
 	"delivery-none":        probeDeliveryNone,
 }
 
+// resolveRequirementProbe resolves one requirement. The "evidence" check is
+// declarative: its assertion lives in the requirement's own fields, so the
+// runtime needs no client-specific probe name.
+func resolveRequirementProbe(requirement machine.Requirement, env Env) (Probe, bool) {
+	if requirement.Check == "evidence" {
+		req := requirement
+		return func(ctx context.Context, env Env) error {
+			return probeEvidenceRequirement(ctx, env, req)
+		}, true
+	}
+	return resolveProbe(requirement.Check, env)
+}
+
 // resolveProbe returns the probe a requirement's check names. A "budget:<id>"
 // requirement is resolved from the loaded machine's client-declared budgets.
 func resolveProbe(name string, env Env) (Probe, bool) {
@@ -402,6 +415,9 @@ func probeBudget(_ context.Context, env Env, id string) error {
 // KnownCheck reports whether a requirement's check is one this router can
 // decide statically or as a client-declared budget identifier.
 func KnownCheck(name string) bool {
+	if name == "evidence" {
+		return true
+	}
 	if _, ok := probes[name]; ok {
 		return true
 	}
@@ -415,6 +431,9 @@ func KnownCheck(name string) bool {
 // KnownCheckFor reports whether machine can decide name: a built-in check or a
 // budget declared by that machine.
 func KnownCheckFor(m *machine.Machine, name string) bool {
+	if name == "evidence" {
+		return true
+	}
 	if id, ok := strings.CutPrefix(name, "budget:"); ok {
 		if m == nil {
 			return false
@@ -431,13 +450,14 @@ func KnownCheckFor(m *machine.Machine, name string) bool {
 
 // Checks lists the registered probes, sorted for a stable message.
 func Checks() []string {
-	names := make([]string, 0, len(probes)+len(legacyProbes))
+	names := make([]string, 0, len(probes)+len(legacyProbes)+1)
 	for name := range probes {
 		names = append(names, name)
 	}
 	for name := range legacyProbes {
 		names = append(names, name)
 	}
+	names = append(names, "evidence")
 	sortStrings(names)
 	return names
 }
@@ -447,7 +467,7 @@ func Checks() []string {
 // reported, never rerouted around.
 func Entry(ctx context.Context, edge machine.Edge, env Env) error {
 	for _, requirement := range edge.Requires {
-		probe, ok := resolveProbe(requirement.Check, env)
+		probe, ok := resolveRequirementProbe(requirement, env)
 		if !ok {
 			if requirement.Check == "judgement" && env.Judge != nil {
 				if err := env.Judge(ctx, requirement.Condition); err != nil {
@@ -489,7 +509,7 @@ func Explain(ctx context.Context, edge machine.Edge, env Env) []RequirementStatu
 	statuses := make([]RequirementStatus, 0, len(edge.Requires))
 	for _, requirement := range edge.Requires {
 		status := RequirementStatus{Condition: requirement.Condition, Check: requirement.Check}
-		switch probe, ok := resolveProbe(requirement.Check, env); {
+		switch probe, ok := resolveRequirementProbe(requirement, env); {
 		case ok:
 			if err := probe(ctx, env); errors.Is(err, errPlanCheckDeferred) {
 				status.Deferred = true
