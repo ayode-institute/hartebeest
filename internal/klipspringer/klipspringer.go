@@ -33,6 +33,109 @@ import (
 // ErrLaunch classifies every launch refusal.
 var ErrLaunch = errors.New("klipspringer launch refused")
 
+// processIdentity is a Linux process identity (PID, start ticks, boot id) that
+// survives PID reuse. Signals are sent only while the live process still matches
+// the identity this session recorded.
+type processIdentity struct {
+	PID   int
+	Ticks uint64
+	Boot  string
+}
+
+func readProcessIdentity(pid int) (processIdentity, error) {
+	if pid <= 0 {
+		return processIdentity{}, fmt.Errorf("%w: pid %d is not a process", ErrLaunch, pid)
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return processIdentity{}, fmt.Errorf("%w: read process %d: %v", ErrLaunch, pid, err)
+	}
+	text := string(data)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 {
+		return processIdentity{}, fmt.Errorf("%w: malformed stat for %d", ErrLaunch, pid)
+	}
+	fields := strings.Fields(text[end+1:])
+	if len(fields) < 20 {
+		return processIdentity{}, fmt.Errorf("%w: short stat for %d", ErrLaunch, pid)
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return processIdentity{}, fmt.Errorf("%w: non-numeric start ticks for %d", ErrLaunch, pid)
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || strings.TrimSpace(string(boot)) == "" {
+		return processIdentity{}, fmt.Errorf("%w: read boot id: %v", ErrLaunch, err)
+	}
+	return processIdentity{PID: pid, Ticks: ticks, Boot: strings.TrimSpace(string(boot))}, nil
+}
+
+func (p processIdentity) alive() bool {
+	if p.PID <= 0 || p.Ticks == 0 || p.Boot == "" {
+		return false
+	}
+	current, err := readProcessIdentity(p.PID)
+	if err != nil || current.Ticks != p.Ticks || current.Boot != p.Boot {
+		return false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.PID))
+	if err != nil {
+		return false
+	}
+	text := string(data)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 || end+2 >= len(text) {
+		return false
+	}
+	switch text[end+2] {
+	case 'Z', 'X', 'x':
+		return false
+	}
+	return true
+}
+
+func identityFromTicks(pid int, raw, boot string) processIdentity {
+	ticks, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ticks == 0 || pid <= 0 {
+		return processIdentity{}
+	}
+	if strings.TrimSpace(boot) == "" {
+		if data, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+			boot = strings.TrimSpace(string(data))
+		}
+	}
+	return processIdentity{PID: pid, Ticks: ticks, Boot: strings.TrimSpace(boot)}
+}
+
+func (r Ready) supervisorIdentity() processIdentity {
+	if len(r.Supervisor) > 0 {
+		var block struct {
+			PID            int    `json:"pid"`
+			TicksSinceBoot string `json:"ticksSinceBoot"`
+			BootID         string `json:"bootId"`
+		}
+		if json.Unmarshal(r.Supervisor, &block) == nil {
+			if id := identityFromTicks(block.PID, block.TicksSinceBoot, block.BootID); id.PID > 0 {
+				return id
+			}
+		}
+	}
+	return processIdentity{}
+}
+
+func (r Ready) gatewayIdentity() processIdentity {
+	boot := r.supervisorIdentity().Boot
+	return identityFromTicks(r.Gateway.PID, r.Gateway.StartTicks, boot)
+}
+
+func (r Ready) openCodeIdentity() processIdentity {
+	boot := r.OpenCode.BootID
+	if strings.TrimSpace(boot) == "" {
+		boot = r.supervisorIdentity().Boot
+	}
+	return identityFromTicks(r.OpenCode.PID, r.OpenCode.TicksSinceBoot, boot)
+}
+
 // EnvelopeVersion is the only run-configuration version Hartebeest writes.
 const EnvelopeVersion = 1
 
@@ -157,6 +260,10 @@ func Encode(options Options) ([]byte, error) {
 		"opencode":         defaultName(options.OpenCode, "opencode"),
 		"blesbok":          defaultName(options.Blesbok, "blesbok"),
 		"provider-id":      provider,
+		// A run whose launcher exits must tear down its owned tree and release
+		// its gateway claim instead of surviving as an orphan that keeps
+		// renewing the issue-scoped lock.
+		"parent-pid": os.Getpid(),
 	}
 	if options.StorageRoot != "" {
 		values["storage-root"] = options.StorageRoot
@@ -251,18 +358,26 @@ type Ready struct {
 	Configuration json.RawMessage `json:"configuration"`
 	PID           int             `json:"pid"`
 	Supervisor    json.RawMessage `json:"supervisor"`
+	// SupervisorIdentity is the parsed supervisor process identity from the
+	// ready file's `supervisor` block; it survives PID reuse.
+	SupervisorIdentity processIdentity `json:"-"`
 	// Gateway and OpenCode are the child processes the instance owns. They are
 	// recorded so a refusal can terminate them: the graceful path stops the
 	// Klipspringer process, and these survive it.
 	Gateway struct {
 		PID int `json:"pid"`
+		// StartTicks is the kernel start time reported by the gateway's own
+		// ready file; it identifies the concrete process with PID.
+		StartTicks string `json:"start_ticks"`
 		// TraceDir is where the gateway records its own journal. The reply reader
 		// reads its tail as transport liveness: the session snapshot cannot see a
 		// turn in flight, and a frame can.
 		TraceDir string `json:"trace_dir"`
 	} `json:"gateway"`
 	OpenCode struct {
-		PID int `json:"pid"`
+		PID            int    `json:"pid"`
+		TicksSinceBoot string `json:"ticksSinceBoot"`
+		BootID         string `json:"bootId"`
 	} `json:"opencode"`
 
 	Raw []byte `json:"-"`
@@ -289,6 +404,7 @@ func ParseReady(data []byte) (Ready, error) {
 	if !filepath.IsAbs(ready.RunDir) || filepath.Clean(ready.RunDir) != ready.RunDir {
 		return Ready{}, fmt.Errorf("%w: ready file names no absolute run directory: %q", ErrLaunch, ready.RunDir)
 	}
+	ready.SupervisorIdentity = ready.supervisorIdentity()
 	ready.Raw = append([]byte(nil), data...)
 	return ready, nil
 }
@@ -301,9 +417,10 @@ type Session struct {
 	Ready     Ready
 	PID       int
 
-	command *exec.Cmd
-	done    chan error
-	log     io.Closer
+	identity processIdentity
+	command  *exec.Cmd
+	done     chan error
+	log      io.Closer
 }
 
 // Launch starts `klipspringer run --run-config <envelope>` and waits for the
@@ -369,7 +486,16 @@ func Launch(ctx context.Context, options Options, envelopePath string) (*Session
 		}
 		return nil, fmt.Errorf("%w: %v", ErrLaunch, err)
 	}
-	session := &Session{Ready: Ready{}, PID: command.Process.Pid, command: command, done: make(chan error, 1), log: log}
+	identity, identityErr := readProcessIdentity(command.Process.Pid)
+	if identityErr != nil {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+		if log != nil {
+			log.Close()
+		}
+		return nil, identityErr
+	}
+	session := &Session{Ready: Ready{}, PID: command.Process.Pid, identity: identity, command: command, done: make(chan error, 1), log: log}
 	go func() { session.done <- command.Wait() }()
 	stop := func(cause error) (*Session, error) {
 		session.stop(5 * time.Second)
@@ -434,7 +560,14 @@ func (s *Session) stopContext(ctx context.Context) error {
 	if s.command == nil || s.command.Process == nil {
 		return nil
 	}
-	_ = syscall.Kill(-s.command.Process.Pid, syscall.SIGTERM)
+	if !s.identity.alive() {
+		s.closeLog()
+		return nil
+	}
+	if !s.signalGroup(syscall.SIGTERM) {
+		s.closeLog()
+		return nil
+	}
 	select {
 	case err := <-s.done:
 		s.done <- err
@@ -442,76 +575,124 @@ func (s *Session) stopContext(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 	}
-	_ = syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL)
+	if s.identity.alive() {
+		s.signalGroup(syscall.SIGKILL)
+	}
 	<-s.done
 	s.closeLog()
 	return nil
 }
 
+// signalGroup signals the session's process group only while its leader still
+// matches the recorded process identity and owns that group. A recycled PID or
+// a replacement process is never signalled.
+func (s *Session) signalGroup(sig syscall.Signal) bool {
+	if !s.identity.alive() {
+		return false
+	}
+	pid := s.identity.PID
+	group, err := syscall.Getpgid(pid)
+	if err != nil || group != pid {
+		return false
+	}
+	return syscall.Kill(-group, sig) == nil
+}
+
+// trackedProcess is one process identity ForceStop may signal.
+type trackedProcess struct {
+	identity processIdentity
+}
+
 // ForceStop terminates the instance even when the graceful path did not: a
 // refused step must not leave its gateway and runtime running against a run
-// nobody is reading. It signals the Klipspringer process group and the recorded
-// child PIDs, waits briefly, then kills whatever remains.
+// nobody is reading. Every signal is scoped to a recorded process identity
+// (PID + start ticks + boot id), so a recycled PID that now names a live
+// replacement process is never touched.
 func (s *Session) ForceStop(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	// The Klipspringer the launcher started is a supervisor that spawns the run
-	// process, which in turn owns the gateway and the runtime; those children
-	// escape the supervisor's process group. Kill the tree, not the group.
-	seeds := make([]int, 0, 3)
-	if s.command != nil && s.command.Process != nil {
-		seeds = append(seeds, s.command.Process.Pid)
-	}
-	for _, pid := range []int{s.Ready.Gateway.PID, s.Ready.OpenCode.PID} {
-		seeds = append(seeds, pid)
-	}
-	seen := map[int]bool{}
-	pids := make([]int, 0, 8)
-	add := func(pid int) {
-		if pid <= 1 || pid == os.Getpid() || seen[pid] {
+	entries := map[int]trackedProcess{}
+	addIdentity := func(id processIdentity) {
+		if id.PID <= 1 || id.PID == os.Getpid() || id.Ticks == 0 || id.Boot == "" {
 			return
 		}
-		seen[pid] = true
-		pids = append(pids, pid)
+		if _, exists := entries[id.PID]; exists {
+			return
+		}
+		entries[id.PID] = trackedProcess{identity: id}
 	}
-	for _, seed := range seeds {
-		add(seed)
-		for _, child := range descendants(seed) {
-			add(child)
+	if s.identity.PID > 0 {
+		addIdentity(s.identity)
+	}
+	if id := s.Ready.supervisorIdentity(); id.PID > 0 {
+		addIdentity(id)
+	}
+	addIdentity(s.Ready.gatewayIdentity())
+	addIdentity(s.Ready.openCodeIdentity())
+	refreshDescendants := func() {
+		seeds := make([]int, 0, len(entries))
+		for pid, item := range entries {
+			if item.identity.alive() {
+				seeds = append(seeds, pid)
+			}
+		}
+		for _, seed := range seeds {
+			for _, child := range descendants(seed) {
+				id, err := readProcessIdentity(child)
+				if err == nil {
+					addIdentity(id)
+				}
+			}
 		}
 	}
-	signal := func(sig syscall.Signal, direct bool) {
-		for _, pid := range pids {
-			if direct {
-				_ = syscall.Kill(pid, sig)
+	refreshDescendants()
+	alive := func() bool {
+		for _, item := range entries {
+			if item.identity.alive() {
+				return true
+			}
+		}
+		return false
+	}
+	signal := func(sig syscall.Signal) {
+		refreshDescendants()
+		for pid, item := range entries {
+			if !item.identity.alive() {
 				continue
 			}
-			_ = syscall.Kill(-pid, sig)
+			_ = syscall.Kill(pid, sig)
+			if group, err := syscall.Getpgid(pid); err == nil && group == pid {
+				_ = syscall.Kill(-group, sig)
+			}
 		}
 	}
-	signal(syscall.SIGTERM, false)
-	signal(syscall.SIGTERM, true)
+	signal(syscall.SIGTERM)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if !anyAlive(pids) {
+		if !alive() {
 			s.closeLog()
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	signal(syscall.SIGKILL, false)
-	signal(syscall.SIGKILL, true)
-	remaining := time.Since(deadline)
-	for time.Since(deadline) < 2*time.Second {
-		if !anyAlive(pids) {
+	signal(syscall.SIGKILL)
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if !alive() {
 			s.closeLog()
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	s.closeLog()
-	return fmt.Errorf("%w: instance processes still alive after %s: %v", ErrLaunch, timeout+remaining, pids)
+	remaining := make([]int, 0)
+	for pid, item := range entries {
+		if item.identity.alive() {
+			remaining = append(remaining, pid)
+		}
+	}
+	return fmt.Errorf("%w: instance processes still alive after %s: %v", ErrLaunch, timeout+2*time.Second, remaining)
 }
 
 // descendants lists every live descendant of one process, read from procfs. A
@@ -607,6 +788,25 @@ func SupervisorFor(pid int, runConfig, binary string) bool {
 			return filepath.Clean(args[index+1]) == expected
 		}
 	}
+	return false
+}
+
+// SupervisorForReady adds the ready file's recorded supervisor identity to the
+// command-line match, so a ready file cannot signal a replacement process that
+// merely reused the PID and runs the same launch envelope.
+func SupervisorForReady(ready Ready, runConfig, binary string) bool {
+	if !SupervisorFor(ready.PID, runConfig, binary) {
+		return false
+	}
+	id := ready.SupervisorIdentity
+	if id.PID == 0 {
+		id = ready.supervisorIdentity()
+	}
+	if id.PID > 0 {
+		return id.alive()
+	}
+	// A ready document without a supervisor identity cannot prove the process
+	// is the same instance; refuse rather than signal a possible replacement.
 	return false
 }
 

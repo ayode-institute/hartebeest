@@ -87,6 +87,11 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 			builder.WriteString("For a plan-check gate, the route gate runs the repository checker once on the final plan.accepted at entry and writes the authoritative steps/<step>/plan-check.result.json artifact. Agent plan-check.log and events.log PASS lines are advisory only and can never satisfy or be cited as authority for that gate.\n\n")
 		}
 		for _, edge := range state.Next {
+			if edge.Suspend != nil {
+				fmt.Fprintf(&builder, "- stay in %s (parked, no handoff) when %s", edge.To, renderGuards(edge.When))
+				builder.WriteString("\n")
+				continue
+			}
 			if len(edge.When) == 0 {
 				fmt.Fprintf(&builder, "- -> %s (unconditional)", edge.To)
 			} else {
@@ -119,9 +124,16 @@ func stepPrompt(id, stateName string, step route.Step, state machine.State, docu
 	if !terminal {
 		targets := make([]string, 0, len(state.Next))
 		for _, edge := range state.Next {
+			if edge.Suspend != nil {
+				continue
+			}
 			targets = append(targets, edge.To)
 		}
-		fmt.Fprintf(&builder, "- The handoff must address the state your evidence routes to (%s), and `for` must be exactly one of the agent names printed for that state. A brief for a phase this evidence does not reach stops the route.\n", strings.Join(targets, ", "))
+		if len(targets) > 0 {
+			fmt.Fprintf(&builder, "- The handoff must address the state your evidence routes to (%s), and `for` must be exactly one of the agent names printed for that state. A brief for a phase this evidence does not reach stops the route.\n", strings.Join(targets, ", "))
+		} else {
+			builder.WriteString("- A suspending edge leaves no next state to address and owes no handoff brief.\n")
+		}
 		fmt.Fprintf(&builder, "- The whole brief must be <= %d bytes, and that is the binding limit. Within it: summary <= %d chars, at most %d entries per list at %d characters each, at most %d artifact references. It is a brief, not a transcript.\n",
 			maxHandoffBytes, maxHandoffSummary, maxHandoffEntries, maxHandoffEntryChars, maxHandoffReads)
 	}
@@ -353,7 +365,11 @@ func renderArtifactContract(builder *strings.Builder, state machine.State) {
 			}
 			for _, value := range values {
 				item.values = append(item.values, value)
-				item.targets[value] = append(item.targets[value], edge.To)
+				target := edge.To
+				if edge.Suspend != nil {
+					target = "park (stay in " + edge.To + ")"
+				}
+				item.targets[value] = append(item.targets[value], target)
 			}
 		}
 	}
