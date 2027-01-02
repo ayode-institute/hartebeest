@@ -329,10 +329,34 @@ func stopFixture(t *testing.T) (readyPath, envelope string) {
 	return readyPath, envelope
 }
 
+func processIdentityFieldsForTest(t *testing.T, pid int) (string, string) {
+	t.Helper()
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 {
+		t.Fatalf("malformed stat for %d", pid)
+	}
+	fields := strings.Fields(text[end+1:])
+	if len(fields) < 20 {
+		t.Fatalf("short stat for %d", pid)
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fields[19], strings.TrimSpace(string(boot))
+}
+
 func writeReady(t *testing.T, path string, pid int) {
 	t.Helper()
+	ticks, boot := processIdentityFieldsForTest(t, pid)
 	body, _ := json.Marshal(map[string]any{
 		"url": "http://127.0.0.1:1", "sessionID": "ses_stop", "pid": pid,
+		"supervisor": map[string]any{"pid": pid, "ticksSinceBoot": ticks, "bootId": boot},
 	})
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)

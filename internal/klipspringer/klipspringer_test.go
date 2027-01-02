@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -351,9 +352,25 @@ func TestForceStopTerminatesTheRecordedChildren(t *testing.T) {
 			_, _ = command.Process.Wait()
 		}
 	})
-	session := &Session{command: primary}
+	primaryID, err := readProcessIdentity(primary.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayID, err := readProcessIdentity(gateway.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeID, err := readProcessIdentity(runtime.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &Session{command: primary, identity: primaryID}
 	session.Ready.Gateway.PID = gateway.Process.Pid
+	session.Ready.Gateway.StartTicks = strconv.FormatUint(gatewayID.Ticks, 10)
 	session.Ready.OpenCode.PID = runtime.Process.Pid
+	session.Ready.OpenCode.TicksSinceBoot = strconv.FormatUint(runtimeID.Ticks, 10)
+	session.Ready.OpenCode.BootID = runtimeID.Boot
+	session.Ready.SupervisorIdentity = primaryID
 
 	// Record the descendant BEFORE the kill: afterwards there is nothing to find.
 	var children []int
@@ -596,5 +613,33 @@ func TestEncodeCarriesTheHookedDeltaInTheChildEnvironment(t *testing.T) {
 		if counts[name] != 1 {
 			t.Errorf("%s occurs %d times in %v", name, counts[name], entries)
 		}
+	}
+}
+
+// A stale identity must never signal a live replacement process at the same PID.
+func TestForceStopRefusesARecycledPIDReplacement(t *testing.T) {
+	live := exec.Command("sleep", "300")
+	if err := live.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = live.Process.Kill()
+		_, _ = live.Process.Wait()
+	})
+	current, err := readProcessIdentity(live.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := current
+	stale.Ticks++
+	session := &Session{
+		command:  &exec.Cmd{Process: &os.Process{Pid: live.Process.Pid}},
+		identity: stale,
+	}
+	if err := session.ForceStop(time.Second); err != nil {
+		t.Fatalf("ForceStop with stale identity: %v", err)
+	}
+	if !current.alive() {
+		t.Fatal("ForceStop killed a live replacement process at a recycled PID")
 	}
 }

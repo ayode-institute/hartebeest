@@ -389,9 +389,10 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 		return printStopReport(stdout, report)
 	}
 	var ready struct {
-		URL       string `json:"url"`
-		SessionID string `json:"sessionID"`
-		PID       int    `json:"pid"`
+		URL        string          `json:"url"`
+		SessionID  string          `json:"sessionID"`
+		PID        int             `json:"pid"`
+		Supervisor json.RawMessage `json:"supervisor"`
 	}
 	if json.Unmarshal(body, &ready) != nil || ready.PID <= 0 || ready.URL == "" || ready.SessionID == "" {
 		report.Outcome = "not-found"
@@ -400,7 +401,7 @@ func stopCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	report.PID = ready.PID
 	envelope := filepath.Join(filepath.Dir(*readyFile), "launch.json")
-	if !klipspringer.SupervisorFor(ready.PID, envelope, binary) {
+	if !klipspringer.SupervisorForReady(klipspringer.Ready{PID: ready.PID, Supervisor: ready.Supervisor}, envelope, binary) {
 		report.Outcome = "refused"
 		report.Message = fmt.Sprintf("pid %d is not the Klipspringer for %s", ready.PID, envelope)
 		return printStopReport(stdout, report)

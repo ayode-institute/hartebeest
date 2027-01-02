@@ -937,6 +937,9 @@ func composePrompt(operator string, data request.Data, machineBytes, catalogByte
 		state := document.States[name]
 		for _, edge := range state.Next {
 			fmt.Fprintf(&builder, "- %s -> %s", name, edge.To)
+			if edge.Suspend != nil {
+				builder.WriteString(" (suspends in place)")
+			}
 			if len(edge.When) == 0 {
 				builder.WriteString(" (unconditional)")
 			} else {

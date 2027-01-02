@@ -156,12 +156,33 @@ type Requirement struct {
 	MatchesHead     bool            `json:"matchesHead,omitempty"`
 }
 
+// SuspendReasonDependency is the closed suspension reason a machine-declared
+// suspending edge may emit. It parks the route in the current state until the
+// named dependency reaches its wake condition.
+const SuspendReasonDependency = "dependency"
+
+// Suspend is the in-place suspension an edge declares instead of a transition.
+// The edge's destination is its own state; when the guards match, execution
+// stops in that state with this suspension and does not record a completed
+// visit. Evidence names the artifact document, and the remaining fields are
+// dotted field paths inside it.
+type Suspend struct {
+	Reason    string `json:"reason"`
+	Evidence  string `json:"evidence"`
+	DependsOn string `json:"dependsOn"`
+	WakeWhen  string `json:"wakeWhen"`
+	Finding   string `json:"finding,omitempty"`
+}
+
 // Edge is one declared transition: where it goes, when it may fire, and what
-// the target state requires. A bare state name is an unconditional edge.
+// the target state requires. A bare state name is an unconditional edge. An
+// edge carrying Suspend stays in its source state and parks the route instead
+// of transitioning.
 type Edge struct {
 	To       string        `json:"to"`
 	When     []Guard       `json:"when,omitempty"`
 	Requires []Requirement `json:"requires,omitempty"`
+	Suspend  *Suspend      `json:"suspend,omitempty"`
 }
 
 // guarded reports whether the edge carries any condition at all.
@@ -352,6 +373,16 @@ func (m *Machine) validateEvidenceRequirements() error {
 					return refuse("%s compares against evidence %q, which no state declares in exit", where, requirement.MatchesEvidence)
 				}
 			}
+			if edge.Suspend != nil {
+				if !declared[edge.Suspend.Evidence] {
+					return refuse("state %q suspending edge reads evidence %q, which no state declares in exit", name, edge.Suspend.Evidence)
+				}
+				for _, guard := range edge.When {
+					if !declared[guard.Evidence] {
+						return refuse("state %q suspending edge guard reads evidence %q, which no state declares in exit", name, guard.Evidence)
+					}
+				}
+			}
 		}
 	}
 	return nil
@@ -513,6 +544,17 @@ func validateState(name string, state State, states map[string]State, terminal m
 	seenTarget := map[string]bool{}
 	guarded := 0
 	for _, edge := range state.Next {
+		if edge.Suspend != nil {
+			if edge.To != name {
+				return refuse("state %q suspending edge must target its own state %q, got %q", name, name, edge.To)
+			}
+			if len(edge.When) == 0 {
+				return refuse("state %q suspending edge must be guarded by evidence", name)
+			}
+			if len(edge.Requires) > 0 {
+				return refuse("state %q suspending edge declares entry requirements; a suspension has no entry state", name)
+			}
+		}
 		if _, ok := states[edge.To]; !ok {
 			return refuse("state %q moves to undeclared state %q", name, edge.To)
 		}
@@ -563,6 +605,25 @@ func validateEdge(name string, edge Edge) error {
 		}
 		if err := validateRequirement(where, requirement); err != nil {
 			return err
+		}
+	}
+	if edge.Suspend != nil {
+		where := fmt.Sprintf("state %q suspending edge", name)
+		spec := edge.Suspend
+		if spec.Reason != SuspendReasonDependency {
+			return refuse("%s reason %q must be %q", where, spec.Reason, SuspendReasonDependency)
+		}
+		if strings.TrimSpace(spec.Evidence) == "" || spec.Evidence != strings.TrimSpace(spec.Evidence) {
+			return refuse("%s names no evidence document", where)
+		}
+		if strings.TrimSpace(spec.DependsOn) == "" || spec.DependsOn != strings.TrimSpace(spec.DependsOn) {
+			return refuse("%s names no dependsOn field", where)
+		}
+		if strings.TrimSpace(spec.WakeWhen) == "" || spec.WakeWhen != strings.TrimSpace(spec.WakeWhen) {
+			return refuse("%s names no wakeWhen field", where)
+		}
+		if spec.Finding != "" && spec.Finding != strings.TrimSpace(spec.Finding) {
+			return refuse("%s finding field has surrounding whitespace", where)
 		}
 	}
 	return nil

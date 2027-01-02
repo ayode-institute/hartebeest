@@ -476,6 +476,11 @@ func advance(m *machine.Machine, position *walk, from string, history []router.E
 	if err != nil {
 		return decision, "", err
 	}
+	// A suspending edge parks in place and spends none of the state's visit
+	// budget; exhaustion cannot redirect it to another state.
+	if decision.Edge.Suspend != nil {
+		return decision, decision.To, nil
+	}
 	next := decision.To
 	if position.visits[next] >= m.MaxVisits && m.OnExhausted != "" && m.OnExhausted != next {
 		next = m.OnExhausted
@@ -1439,7 +1444,7 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 				sessionClient{URL: session.URL, SessionID: session.SessionID, Password: password},
 				raw, answer.ID, id, current, state, planning.Cwd, instanceDir, runDir, journal,
 				Entry{RunID: planning.RunID, StepID: id, State: current, Agent: step.Agent, InstanceRunDir: instanceDir}, judge,
-				machineDocument.RequireHandoff, machineDocument.IsTerminal(current))
+				machineDocument.RequireHandoff && !stateAllowsSuspend(state), machineDocument.IsTerminal(current))
 		}
 		stopProgress()
 		stopWatch()
@@ -1544,9 +1549,6 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		if err != nil {
 			return halt(err)
 		}
-		if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
-			return halt(err)
-		}
 		// A refused question suspends the route at this state. The step does not
 		// advance: the operator's answer re-enters it. The evidence the agent
 		// produced is preserved beside the instance for the resume.
@@ -1593,6 +1595,21 @@ func Run(ctx context.Context, options Options) (*Outcome, error) {
 		} else {
 			decision, next, err = advance(machineDocument, position, current, position.history)
 			if err != nil {
+				return halt(err)
+			}
+			if decision.Edge.Suspend != nil {
+				suspension, suspendErr := suspensionForEdge(decision, position.history, now)
+				if suspendErr != nil {
+					return halt(suspendErr)
+				}
+				detail := suspension.Finding
+				if detail == "" && suspension.Dependency != nil {
+					detail = fmt.Sprintf("parked on dependency %s", suspension.Dependency.DependsOn)
+				}
+				return stopWithSuspension(outcome, journal, planning, now, current, step, position, id, instanceDir,
+					suspension, infrastructure(fmt.Errorf("state %s suspended in place: %s", current, detail)))
+			}
+			if err := requireBrief(machineDocument.RequireHandoff, handoff, machineDocument.IsTerminal(current)); err != nil {
 				return halt(err)
 			}
 			// A declared convergence policy wins over the verdict's edge: two

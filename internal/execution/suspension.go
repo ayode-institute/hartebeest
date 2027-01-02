@@ -7,7 +7,12 @@
 package execution
 
 import (
+	"fmt"
+	"time"
+
+	"github.com/ayode-institute/hartebeest/internal/machine"
 	"github.com/ayode-institute/hartebeest/internal/registrylink"
+	"github.com/ayode-institute/hartebeest/internal/router"
 )
 
 // markLive publishes the leaf while its step runs.
@@ -61,4 +66,66 @@ func clearFinished(planning planningRecord, leaf string) {
 	if err := registrylink.Clear(planning.RegistryRoot, leaf); err != nil {
 		warnState("registry link: %v", err)
 	}
+}
+
+// stateAllowsSuspend reports whether a state declares an in-place suspension
+// edge. Its reply may omit a handoff brief because the parked decision routes
+// nowhere; a non-suspending decision from the same state still owes one, checked
+// once the router selects its edge.
+func stateAllowsSuspend(state machine.State) bool {
+	for _, edge := range state.Next {
+		if edge.Suspend != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// suspensionForEdge builds the runtime suspension a machine-declared suspending
+// edge describes, reading its field paths from the evidence document that
+// selected the edge.
+func suspensionForEdge(decision router.Decision, history []router.Evidence, now func() time.Time) (Suspension, error) {
+	spec := decision.Edge.Suspend
+	if spec == nil {
+		return Suspension{}, fmt.Errorf("%w: decision carries no suspension", ErrExecution)
+	}
+	if spec.Reason != machine.SuspendReasonDependency {
+		return Suspension{}, fmt.Errorf("%w: suspension reason %q is not supported", ErrExecution, spec.Reason)
+	}
+	dependsOn, err := router.FieldValue(history, spec.Evidence, spec.DependsOn)
+	if err != nil {
+		return Suspension{}, fmt.Errorf("%w: suspension dependsOn: %v", ErrExecution, err)
+	}
+	wakeWhen, err := router.FieldValue(history, spec.Evidence, spec.WakeWhen)
+	if err != nil {
+		return Suspension{}, fmt.Errorf("%w: suspension wakeWhen: %v", ErrExecution, err)
+	}
+	dependsOn, wakeWhen, err = ValidateDependency(dependsOn, wakeWhen)
+	if err != nil {
+		return Suspension{}, fmt.Errorf("%w: suspension dependency: %v", ErrExecution, err)
+	}
+	if dependsOn == "" {
+		return Suspension{}, fmt.Errorf("%w: suspension %s names no dependency", ErrExecution, spec.Evidence)
+	}
+	finding := ""
+	if spec.Finding != "" {
+		if finding, err = router.FieldValue(history, spec.Evidence, spec.Finding); err != nil {
+			return Suspension{}, fmt.Errorf("%w: suspension finding: %v", ErrExecution, err)
+		}
+	}
+	if finding == "" {
+		finding = fmt.Sprintf("waiting for dependency %s to reach %s", dependsOn, wakeWhen)
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return Suspension{
+		Reason:  ReasonDependency,
+		Since:   now().UTC().Format(time.RFC3339Nano),
+		Finding: finding,
+		Dependency: &DependencySuspension{
+			DependsOn: dependsOn,
+			WakeWhen:  wakeWhen,
+		},
+	}, nil
 }

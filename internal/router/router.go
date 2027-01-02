@@ -174,6 +174,40 @@ func evaluate(edge machine.Edge, history []Evidence) (string, string, bool) {
 	return "satisfied", first, true
 }
 
+// FieldValue reads one dotted field from the newest artifact named evidenceName
+// in history and renders it as the scalar an @state decision records. It uses
+// the same artifact resolution and lookup as guards, so a machine-declared
+// suspension reads exactly what its guard read.
+func FieldValue(history []Evidence, evidenceName, field string) (string, error) {
+	document, err := newestEvidenceDocument(history, evidenceName)
+	if err != nil {
+		return "", err
+	}
+	value, err := evidenceField(document, evidenceName, field)
+	if err != nil {
+		return "", fmt.Errorf("evidence %q: field %s.%s: %v", evidenceName, evidenceName, field, err)
+	}
+	return render(value), nil
+}
+
+func newestEvidenceDocument(history []Evidence, evidenceName string) (any, error) {
+	var artifact string
+	for index := len(history) - 1; index >= 0; index-- {
+		if history[index].Name == evidenceName {
+			artifact = history[index].Path
+			break
+		}
+	}
+	if artifact == "" {
+		return nil, fmt.Errorf("evidence %q was not produced by this run", evidenceName)
+	}
+	document, err := readDocument(artifact)
+	if err != nil {
+		return nil, fmt.Errorf("evidence %q: %v", evidenceName, err)
+	}
+	return document, nil
+}
+
 // guardValue reads the guard's field out of the named evidence artifact.
 func guardValue(guard machine.Guard, history []Evidence) (any, error) {
 	var artifact string

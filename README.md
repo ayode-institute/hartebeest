@@ -730,6 +730,16 @@ journaled as `dependency-wait`, which replay ignores: it is not a visit and
 spends none of the entry state's budget. A dependency with no recorded workflow
 state is unrecorded, never assumed.
 
+A machine state may also declare an in-place **suspending edge**: an edge with
+`to` naming its own state, at least one `when` guard, no `requires`, and a
+`suspend` block naming `reason: "dependency"`, the `evidence` document and the
+dotted fields `dependsOn` and `wakeWhen` (plus optional `finding`). When its
+guards match, execution stops in that state with a `dependency` suspension built
+from those fields instead of transitioning or completing the visit: the route
+spends no state visit and replay re-enters the same state after the dependency
+wakes. `dependsOn` may name an existing issue workflow or an explicit
+`NEEDS-TRACKER` reference, which stays parked until an operator resumes it.
+
 A refused question from Klipspringer is read from the step's versioned
 `escalation.json` when present; that record is authoritative and carries the
 question, decision, reason, owner and a `correlationId`. The older
